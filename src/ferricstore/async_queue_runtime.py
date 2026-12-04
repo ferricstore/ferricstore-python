@@ -73,6 +73,7 @@ ASYNC_QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "complete_independent",
         "server_shards",
         "claim_values",
+        "claim_payload",
         "value_max_bytes",
         "block_ms",
         "idle_sleep_s",
@@ -126,6 +127,7 @@ ASYNC_WORKFLOW_CONFIG_KEYS = frozenset(
         "exception_policy",
         "priority",
         "claim_values",
+        "claim_payload",
         "value_max_bytes",
     }
 )
@@ -162,6 +164,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         claim_values: Sequence[str] | None = None,
+        claim_payload: bool = False,
         value_max_bytes: int | None = None,
         block_ms: int | None = None,
         idle_sleep_s: float = 0.1,
@@ -204,6 +207,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             claim_values=claim_values,
+            claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
             complete_independent=complete_independent,
             protocol_wake_hints=protocol_wake_hints,
@@ -249,6 +253,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.reclaim_expired = runtime_config.reclaim_expired
         self.reclaim_ratio = runtime_config.reclaim_ratio
         self.claim_values = runtime_config.claim_values
+        self.claim_payload = runtime_config.claim_payload
         self.value_max_bytes = runtime_config.value_max_bytes
         self.block_ms = runtime_config.block_ms
         self.idle_sleep_s = runtime_config.idle_sleep_s
@@ -592,7 +597,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             has_jobs=bool(handled.jobs),
             has_mixed_results=handled.mixed_results is not None,
             has_failures=bool(handled.failures),
-            claims_values=bool(self.claim_values),
+            claims_values=bool(self.claim_values) or self.claim_payload,
             supported=callable(fuse),
         ):
             if not callable(fuse):
@@ -628,7 +633,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         partition_keys: list[str | bytes] | None,
         limit: int,
     ) -> list[AsyncFlowJob]:
-        if self.claim_values:
+        if self.claim_values or self.claim_payload:
             return cast(
                 list[AsyncFlowJob],
                 await self.claim_client.claim_due(
@@ -644,7 +649,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
                     block_ms=self.block_ms,
-                    payload=False,
+                    payload=self.claim_payload,
                     values=self.claim_values,
                     value_max_bytes=self.value_max_bytes,
                 ),

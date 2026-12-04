@@ -41,6 +41,7 @@ class QueueWorkerRuntimeConfig:
     reclaim_expired: bool | None
     reclaim_ratio: int | None
     claim_values: list[str] | None
+    claim_payload: bool
     value_max_bytes: int | None
     complete_independent: bool
     protocol_wake_hints: bool
@@ -73,6 +74,7 @@ class QueueWorkerRuntimeConfig:
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         claim_values: Sequence[str] | None = None,
+        claim_payload: bool = False,
         value_max_bytes: int | None = None,
         complete_independent: bool = True,
         protocol_wake_hints: bool = False,
@@ -138,6 +140,7 @@ class QueueWorkerRuntimeConfig:
             if claim_values is not None
             else None
         )
+        claim_payload = validate_bool(claim_payload, name="claim_payload")
         value_max_bytes = validate_optional_nonnegative_int(
             value_max_bytes,
             name="value_max_bytes",
@@ -178,6 +181,7 @@ class QueueWorkerRuntimeConfig:
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             claim_values=resolved_claim_values,
+            claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
             complete_independent=complete_independent,
             protocol_wake_hints=protocol_wake_hints,

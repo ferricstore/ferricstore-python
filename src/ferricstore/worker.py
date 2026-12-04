@@ -67,6 +67,7 @@ QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "reclaim_expired",
         "reclaim_ratio",
         "claim_values",
+        "claim_payload",
         "value_max_bytes",
         "block_ms",
         "claim_scan_block_ms",
@@ -121,6 +122,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         claim_values: Sequence[str] | None = None,
+        claim_payload: bool = False,
         value_max_bytes: int | None = None,
         block_ms: int | None = None,
         claim_scan_block_ms: int | None = None,
@@ -166,16 +168,14 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             claim_values=claim_values,
+            claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
             complete_independent=complete_independent,
             protocol_wake_hints=protocol_wake_hints,
             scan_before_blocking=scan_before_blocking,
             fuse_complete_claim=fuse_complete_claim,
         )
-        claim_drain_batches = validate_positive_int(
-            claim_drain_batches,
-            name="claim_drain_batches",
-        )
+        claim_drain_batches = validate_positive_int(claim_drain_batches, name="claim_drain_batches")
         claim_prefetch = validate_nonnegative_int(claim_prefetch, name="claim_prefetch")
         complete_async_depth = validate_nonnegative_int(
             complete_async_depth,
@@ -267,6 +267,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         fuse_complete_claim: bool,
         runtime_config: QueueWorkerRuntimeConfig,
     ) -> None:
+        self.claim_payload = runtime_config.claim_payload
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -738,7 +739,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 has_jobs=bool(handled.jobs),
                 has_mixed_results=handled.mixed_results is not None,
                 has_failures=bool(handled.failures),
-                claims_values=bool(self.claim_values),
+                claims_values=bool(self.claim_values) or self.claim_payload,
                 supported=callable(getattr(self.client, "complete_flows_and_claim_flows", None)),
             )
         )
@@ -758,7 +759,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 has_jobs=bool(handled.jobs),
                 has_mixed_results=handled.mixed_results is not None,
                 has_failures=bool(handled.failures),
-                claims_values=bool(self.claim_values),
+                claims_values=bool(self.claim_values) or self.claim_payload,
                 supported=callable(
                     getattr(self.claim_client, "submit_complete_flows_and_claim_flows", None)
                 ),

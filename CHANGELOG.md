@@ -6,6 +6,22 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Queue workers never gave their handlers a payload: they claimed compact
+  jobs, so `job.payload` was `None` for every job, whatever the README showed.
+  `queue.worker()`, sync and async, now claims payloads by default
+  (`claim_payload=True`, as the sync workflow worker already did); pass
+  `claim_payload=False` for the compact claims. `QueueFlowWorker`,
+  `AsyncQueueFlowWorker` and `AsyncWorkflow` keep their compact claims and take
+  `claim_payload=True` to claim payloads.
+- Claims returned `None` for a payload above 64 KiB: the server returns such
+  payloads as a reference, and the SDK never read it. `claim_due`,
+  `claim_due_future` and `reclaim`, sync and async, now read every omitted
+  payload in one `FLOW.VALUE.MGET` per batch; a claim that sets
+  `payload_max_bytes` keeps its limit.
+- `FlowRecord.payload_ref`, `payload_size` and `payload_omitted` report where a
+  payload left out of a read is and how big it is.
+- README section on large payloads.
+
 ## 0.15.1 - 2026-11-14
 
 - The `compact` extra requires msgpack 1.2.3 or newer: earlier releases leak
