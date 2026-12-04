@@ -267,8 +267,10 @@ docs = client.queue(type="index-documents")
 # About 500 KB of text.
 docs.enqueue("doc-1", payload=handbook_text.encode())
 
+
 def index(job):
     return {"words": len(job.payload.split())}  # the whole document
+
 
 docs.worker(batch_size=10).run_once(index)
 ```
@@ -281,8 +283,9 @@ payload stays out, and the record names it by `payload_ref`, with
 `payload_size` and `payload_omitted`; `value_mget` reads it:
 
 ```python
-[record] = flow.claim_due("doc", state="queued", worker="w", include_record=True,
-                          payload_max_bytes=1_000)
+[record] = flow.claim_due(
+    "doc", state="queued", worker="w", include_record=True, payload_max_bytes=1_000
+)
 if record.payload_omitted:
     [payload] = flow.value_mget([record.payload_ref], max_bytes=record.payload_size)
 ```
