@@ -6,6 +6,8 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-04
+
 - Queue workers never gave their handlers a payload: they claimed compact
   jobs, so `job.payload` was `None` for every job, whatever the README showed.
   `queue.worker()`, sync and async, now claims payloads by default
