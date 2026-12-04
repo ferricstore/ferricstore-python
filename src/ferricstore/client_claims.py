@@ -50,6 +50,7 @@ from ferricstore.lifecycle_core import (
     try_set_future_exception,
     try_set_future_result,
 )
+from ferricstore.omitted_payloads import fill_omitted_from, settle_claim_future
 from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
@@ -113,7 +114,14 @@ class _ClientClaimsMixin(_ClientMixinBase):
             include_state=include_state,
             include_attributes=include_attributes,
         )
-        return self._decode_claim_due_response(self._execute_claim_command(args), include_record)
+        records = self._decode_claim_due_response(self._execute_claim_command(args), include_record)
+        return fill_omitted_from(
+            self.executor.execute_command,
+            records,
+            self.codec,
+            payload=payload,
+            payload_max_bytes=payload_max_bytes,
+        )
 
     def claim_due_future(
         self,
@@ -199,7 +207,14 @@ class _ClientClaimsMixin(_ClientMixinBase):
                     return
                 try_set_future_exception(future, error)
             else:
-                try_set_future_result(future, value)
+                settle_claim_future(
+                    future,
+                    value,
+                    submit_command,
+                    self.codec,
+                    payload=payload,
+                    payload_max_bytes=payload_max_bytes,
+                )
 
         source.add_done_callback(complete)
         return future
@@ -401,7 +416,14 @@ class _ClientClaimsMixin(_ClientMixinBase):
             include_attributes=include_attributes,
         )
         response = self._execute_claim_command(args)
-        return self._decode_claim_due_response(response, include_record)
+        records = self._decode_claim_due_response(response, include_record)
+        return fill_omitted_from(
+            self.executor.execute_command,
+            records,
+            self.codec,
+            payload=payload,
+            payload_max_bytes=payload_max_bytes,
+        )
 
     def extend_lease(
         self,

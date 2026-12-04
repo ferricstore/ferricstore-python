@@ -39,6 +39,7 @@ class SyncWorkerClaimMixin:
         claim_prefetch: int
         claim_scan_block_ms: int | None
         claim_values: list[str] | None
+        claim_payload: bool
         client: FlowClient
         concurrency: int
         lease_ms: int
@@ -98,7 +99,9 @@ class SyncWorkerClaimMixin:
     def _can_prefetch_claims(self) -> bool:
         if self.claim_prefetch <= 0 or self.block_ms is None:
             return False
-        method_name = "claim_due_future" if self.claim_values else "claim_flows_future"
+        method_name = (
+            "claim_due_future" if self.claim_values or self.claim_payload else "claim_flows_future"
+        )
         return callable(getattr(self.claim_client, method_name, None))
 
     def _fill_pending_claims(
@@ -157,7 +160,7 @@ class SyncWorkerClaimMixin:
         limit: int,
         block_ms: int | None,
     ) -> Future[list[FlowJob]]:
-        if self.claim_values:
+        if self.claim_values or self.claim_payload:
             return cast(
                 Future[list[FlowJob]],
                 self.claim_client.claim_due_future(
@@ -173,7 +176,7 @@ class SyncWorkerClaimMixin:
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
                     block_ms=block_ms,
-                    payload=False,
+                    payload=self.claim_payload,
                     values=self.claim_values,
                     value_max_bytes=self.value_max_bytes,
                 ),
@@ -244,7 +247,7 @@ class SyncWorkerClaimMixin:
         limit: int,
         block_ms: int | None,
     ) -> list[FlowJob]:
-        if self.claim_values:
+        if self.claim_values or self.claim_payload:
             return cast(
                 list[FlowJob],
                 self.claim_client.claim_due(
@@ -260,7 +263,7 @@ class SyncWorkerClaimMixin:
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
                     block_ms=block_ms,
-                    payload=False,
+                    payload=self.claim_payload,
                     values=self.claim_values,
                     value_max_bytes=self.value_max_bytes,
                 ),

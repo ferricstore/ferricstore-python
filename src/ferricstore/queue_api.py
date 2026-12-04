@@ -93,6 +93,8 @@ class Queue:
         if self.value_config.value_max_bytes is not None and "value_max_bytes" not in worker_kwargs:
             worker_kwargs["value_max_bytes"] = self.value_config.value_max_bytes
         worker_kwargs.update(kwargs)
+        # A queue's handlers get each job's payload unless the caller opts out.
+        worker_kwargs.setdefault("claim_payload", True)
         if "state" not in worker_kwargs and "states" not in worker_kwargs:
             worker_kwargs["state"] = self.state
         return QueueFlowWorker(

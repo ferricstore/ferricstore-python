@@ -17,6 +17,7 @@ from ferricstore.client_helpers import (
     _now_ms,
 )
 from ferricstore.errors import FerricStoreError
+from ferricstore.omitted_payloads import fill_omitted_payloads, omitted_payload_read
 from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
@@ -74,8 +75,24 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         )
         response = await self._execute_claim_command(args)
         if include_record:
-            return self._records(response)
+            return await self._fill_omitted_payloads(
+                self._records(response), payload=payload, payload_max_bytes=payload_max_bytes
+            )
         return ClaimedFlow.from_compact_rows(response)
+
+    async def _fill_omitted_payloads(
+        self,
+        records: builtins.list[FlowRecord],
+        *,
+        payload: bool | None,
+        payload_max_bytes: int | None,
+    ) -> builtins.list[FlowRecord]:
+        read = omitted_payload_read(records, payload=payload, payload_max_bytes=payload_max_bytes)
+        if read is None:
+            return records
+        indexes, args = read
+        response = await self.executor.execute_command(*args)
+        return fill_omitted_payloads(records, indexes, response, self.codec)
 
     async def _execute_claim_command(self, args: builtins.list[Any]) -> Any:
         try:
@@ -173,7 +190,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         )
         response = await self._execute_claim_command(args)
         if include_record:
-            return self._records(response)
+            return await self._fill_omitted_payloads(
+                self._records(response), payload=payload, payload_max_bytes=payload_max_bytes
+            )
         return ClaimedFlow.from_compact_rows(response)
 
     async def extend_lease(

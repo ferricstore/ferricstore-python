@@ -81,6 +81,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         complete_independent: bool = True,
         server_shards: int = 16,
         claim_values: Sequence[str] | None = None,
+        claim_payload: bool = False,
         value_max_bytes: int | None = None,
         idle_sleep_s: float = 0.1,
         max_idle_sleep_s: float | None = None,
@@ -173,6 +174,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self.complete_independent = complete_independent
         self.server_shards = server_shards
         self.claim_values = resolved_claim_values
+        self.claim_payload = validate_bool(claim_payload, name="claim_payload")
         self.value_max_bytes = value_max_bytes
         self.idle_sleep_s = idle_sleep_s
         self.max_idle_sleep_s = max_idle_sleep_s
@@ -436,6 +438,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             complete_independent=self.complete_independent,
             exception_policy=self.on_error,
             claim_values=self.claim_values,
+            claim_payload=self.claim_payload,
             value_max_bytes=self.value_max_bytes,
             auto_partitions=True,
             worker_index=worker_index,
@@ -530,6 +533,8 @@ class AsyncQueue:
             worker_kwargs["value_max_bytes"] = self.value_config.value_max_bytes
         worker_kwargs.update(kwargs)
         worker_kwargs.setdefault("state", self.state)
+        # A queue's handlers get each job's payload unless the caller opts out.
+        worker_kwargs.setdefault("claim_payload", True)
         return AsyncQueueFlow(
             self.client,
             claim_client=self.claim_client,

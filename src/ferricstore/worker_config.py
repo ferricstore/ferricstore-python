@@ -122,6 +122,7 @@ class WorkerConfig:
     reclaim_expired: bool | None = None
     reclaim_ratio: int | None = None
     claim_values: Sequence[str] | None = None
+    claim_payload: bool | None = None
     value_max_bytes: int | None = None
     block_ms: int | None = None
     claim_scan_block_ms: int | None = None

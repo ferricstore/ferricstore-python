@@ -819,6 +819,21 @@ class FlowRecord:
             return _optional_str(self.error.get("reason"))
         return None
 
+    @property
+    def payload_ref(self) -> str | None:
+        """Where a payload too large to return inline is, for ``value_mget``."""
+        return _optional_str(_get(self.raw or {}, "payload_ref"))
+
+    @property
+    def payload_size(self) -> int | None:
+        """The payload's size in bytes, when the read reported it."""
+        return _optional_int(_get(self.raw or {}, "payload_size"))
+
+    @property
+    def payload_omitted(self) -> bool:
+        """Whether the read left the payload out: above 64 KiB, or ``payload_max_bytes``."""
+        return _get(self.raw or {}, "payload_omitted") in (True, "true", b"true")
+
     @classmethod
     def from_resp(
         cls,

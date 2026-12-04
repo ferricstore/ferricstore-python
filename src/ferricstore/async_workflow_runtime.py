@@ -111,6 +111,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         value_config: ValueConfig | None = None,
         priority: int | None = None,
         claim_values: Sequence[str] | None = None,
+        claim_payload: bool = False,
         value_max_bytes: int | None = None,
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
@@ -216,6 +217,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self.value_config = resolved_value_config
         self.priority = priority
         self.claim_values = resolved_claim_values
+        self.claim_payload = validate_bool(claim_payload, name="claim_payload")
         self.value_max_bytes = (
             value_max_bytes if value_max_bytes is not None else self.value_config.value_max_bytes
         )
@@ -413,13 +415,13 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             "reclaim_expired": None,
             "block_ms": self.block_ms,
         }
-        if self.claim_values is not None:
+        if self.claim_values is not None or self.claim_payload:
             jobs = cast(
                 list[AsyncFlowJob],
                 await self.claim_client.claim_due(
                     self.type,
                     **cast(Any, claim_kwargs),
-                    payload=False,
+                    payload=self.claim_payload,
                     values=self.claim_values,
                     value_max_bytes=self.value_max_bytes,
                 ),
@@ -482,6 +484,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             bool(self.block_ms)
             and len(self.states) > 1
             and self.claim_values is None
+            and not self.claim_payload
             and all(state_name in self.handlers for state_name in self.states)
         )
 
