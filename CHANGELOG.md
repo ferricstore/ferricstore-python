@@ -6,6 +6,8 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.17.0 - 2026-12-05
+
 - Flow forks (FerricStore 0.12.25+): `fork(id, to_event=..., group=..., arm=..., count=...)`
   copies a Flow as it stood at a history event into isolated runs of a fork
   group's arm; `fork_get(group)` summarizes a group by arm and
