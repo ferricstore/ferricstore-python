@@ -63,7 +63,8 @@ _NATIVE_PROTOCOL_COMMANDS: set[str] = set(
     FLOW.CANCEL FLOW.CANCEL_MANY FLOW.CIRCUIT.CLOSE FLOW.CIRCUIT.GET FLOW.CIRCUIT.OPEN
     FLOW.CLAIM_DUE FLOW.COMPLETE FLOW.COMPLETE_MANY FLOW.CREATE FLOW.CREATE_MANY
     FLOW.EFFECT.COMPENSATE FLOW.EFFECT.CONFIRM FLOW.EFFECT.FAIL FLOW.EFFECT.GET
-    FLOW.EFFECT.RESERVE FLOW.EXTEND_LEASE FLOW.FAIL FLOW.FAIL_MANY
+    FLOW.EFFECT.RESERVE FLOW.EXTEND_LEASE FLOW.FAIL FLOW.FAIL_MANY FLOW.FORK FLOW.FORK.CANCEL
+    FLOW.FORK.GET
     FLOW.GET FLOW.GOVERNANCE.LEDGER FLOW.GOVERNANCE.OVERVIEW FLOW.HISTORY
     FLOW.INFO FLOW.LIMIT.GET FLOW.LIMIT.LEASE FLOW.LIMIT.LIST FLOW.LIMIT.RELEASE
     FLOW.LIMIT.SPEND FLOW.POLICY.GET FLOW.POLICY.SET FLOW.QUERY FLOW.QUERY.INDEXES FLOW.RECLAIM
@@ -854,7 +855,48 @@ def test_real_ferricstore_native_options_opcode_table_matches_sdk() -> None:
 
     client = _client()
     try:
-        assert _options_opcode_table(client.command("OPTIONS")) == protocol_module._OPCODES
+        server = _options_opcode_table(client.command("OPTIONS"))
+        sdk = {
+            name: opcode
+            for name, opcode in protocol_module._OPCODES.items()
+            if name in server or name not in _ADDED_IN_SERVER_0_12_25
+        }
+        assert server == sdk
+    finally:
+        client.close()
+
+
+# Native commands added in FerricStore 0.12.25; older servers neither advertise nor accept them.
+_ADDED_IN_SERVER_0_12_25 = frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL"})
+
+
+def test_real_ferricstore_flow_fork_lane() -> None:
+    _require_protocol_transport()
+    _require_native_transport("OPTIONS negotiation")
+    client = _client()
+    try:
+        if "FLOW.FORK" not in _options_opcode_table(client.command("OPTIONS")):
+            pytest.skip("server predates FLOW.FORK (0.12.25)")
+        suffix = _suffix()
+        flow_type = f"py-fork-{suffix}"
+        flow_id = f"py-fork:page:{suffix}"
+        group = f"bench-{suffix}"
+        client.create(flow_id, type=flow_type, state="lettering", payload=b"request-v1")
+        events = client.history(flow_id, count=10)
+        event_id = _event_id(events[0])
+
+        fork = client.fork(flow_id, to_event=event_id, group=group, arm="b", count=2)
+        assert fork["type"] == f"{flow_type}#fork:{group}:b"
+        assert len(fork["ids"]) == 2
+
+        assert client.claim_due(flow_type, state="lettering", worker="live", limit=10) == []
+        claimed = client.claim_due(
+            flow_type, state="lettering", worker="bench", limit=10, fork=(group, "b")
+        )
+        assert len(claimed) == 2
+
+        assert client.fork_get(group)["arms"]["b"]["counts"] == {"running": 2}
+        assert sorted(client.fork_cancel(group)["cancelled"]) == sorted(fork["ids"])
     finally:
         client.close()
 

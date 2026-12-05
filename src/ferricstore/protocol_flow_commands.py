@@ -195,6 +195,21 @@ _FLOW_ID_QUERY_ARGUMENTS = {
     "FLOW.SIGNAL": "id",
 }
 
+
+def _build_flow_fork_protocol_command(
+    name: str, args: tuple[Any, ...], opcode: int
+) -> ProtocolCommand:
+    if name == "FLOW.FORK":
+        payload = {"id": _require_arg(args, 0, name)}
+        payload.update(_option_map(args[1:]))
+        if "group_id" in payload:
+            payload["group"] = payload.pop("group_id")
+        return ProtocolCommand(opcode, payload)
+    payload = {"group": _require_arg(args, 0, name)}
+    payload.update(_option_map(args[1:]))
+    return ProtocolCommand(opcode, payload)
+
+
 _FLOW_RETRY_BACKOFF_FIELD_NAMES = {
     "BACKOFF": "kind",
     "BASE_MS": "base_ms",
@@ -401,6 +416,10 @@ _FLOW_COMMAND_FAMILIES: tuple[tuple[frozenset[str], _FlowCommandBuilder], ...] =
             }
         ),
         _build_flow_value_policy_protocol_command,
+    ),
+    (
+        frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL"}),
+        _build_flow_fork_protocol_command,
     ),
     (
         _FLOW_ID_SCOPED_COMMANDS

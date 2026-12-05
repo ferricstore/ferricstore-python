@@ -39,6 +39,7 @@ def _claim_due_command_args(
     block_ms: int | None = None,
     reclaim_expired: bool | None = None,
     reclaim_ratio: int | None = None,
+    fork: tuple[str, str] | None = None,
     include_record: bool = True,
     payload: bool | None = None,
     payload_max_bytes: int | None = None,
@@ -105,7 +106,24 @@ def _claim_due_command_args(
     _append_value_return(args, values=values, value_max_bytes=value_max_bytes)
     _append_bool(args, "RECLAIM_EXPIRED", reclaim_expired)
     _append(args, "RECLAIM_RATIO", reclaim_ratio)
+    _append_fork_lane(args, fork, partition_key, partition_keys)
     return args
+
+
+def _append_fork_lane(
+    args: builtins.list[Any],
+    fork: tuple[str, str] | None,
+    partition_key: str | bytes | None,
+    partition_keys: Sequence[str | bytes] | None,
+) -> None:
+    """Claim one arm of a fork group, given as (group, arm) (FerricStore 0.12.25+)."""
+    if fork is None:
+        return
+    if not (isinstance(fork, tuple) and len(fork) == 2 and all(isinstance(p, str) for p in fork)):
+        raise TypeError("fork must be a (group, arm) tuple of strings")
+    if partition_key is not None or partition_keys is not None:
+        raise ValueError("fork claims take the fork group's partition; drop partition_key")
+    args.extend(["FORK_GROUP", fork[0], "FORK_ARM", fork[1]])
 
 
 def _reclaim_command_args(
