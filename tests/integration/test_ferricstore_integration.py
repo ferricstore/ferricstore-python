@@ -889,7 +889,9 @@ def test_real_ferricstore_flow_fork_lane() -> None:
         assert fork["type"] == f"{flow_type}#fork:{group}:b"
         assert len(fork["ids"]) == 2
 
-        assert client.claim_due(flow_type, state="lettering", worker="live", limit=10) == []
+        # A live claim of the type takes the source, which is still due, and never a fork.
+        live = client.claim_due(flow_type, state="lettering", worker="live", limit=10)
+        assert [record.id for record in live] == [flow_id]
         claimed = client.claim_due(
             flow_type, state="lettering", worker="bench", limit=10, fork=(group, "b")
         )
