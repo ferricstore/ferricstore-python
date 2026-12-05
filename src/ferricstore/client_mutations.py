@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ferricstore.client_helpers import (
     _append,
@@ -20,6 +20,7 @@ from ferricstore.client_helpers import (
     _validate_fencing_token,
 )
 from ferricstore.client_state import _ClientMixinBase
+from ferricstore.flow_fork import _fork_cancel_args, _fork_command_args, _fork_response
 from ferricstore.mutation_core import JobMutation, MutationKind
 from ferricstore.types import (
     ClaimedFlow,
@@ -476,3 +477,27 @@ class _ClientMutationsMixin(_ClientMixinBase):
         if not return_record:
             return _flow_return(response)
         return self._record_or_get(response, id, partition_key)
+
+    def fork(
+        self, id: str, *, to_event: str, group: str, arm: str, **options: Any
+    ) -> dict[str, Any]:
+        """Copy Flow ``id`` as of history event ``to_event`` into isolated runs of ``group``'s
+        ``arm`` (FerricStore 0.12.25+); the source is not changed.
+
+        Options: ``count`` (1-100), ``partition_key`` of the source, ``expected_version``,
+        ``run_at_ms``, ``ttl_ms``, ``attributes``, ``now_ms``. Returns ``ids``, ``type`` and
+        ``partition_key``; claim the forks with ``claim_due(type, fork=(group, arm))``.
+        """
+        args = _fork_command_args(id, to_event=to_event, group=group, arm=arm, **options)
+        return cast(dict[str, Any], _fork_response(self.executor.execute_command(*args)))
+
+    def fork_get(self, group: str) -> dict[str, Any]:
+        """A fork group's runs by arm: each arm's type, counts by state and runs."""
+        return cast(
+            dict[str, Any], _fork_response(self.executor.execute_command("FLOW.FORK.GET", group))
+        )
+
+    def fork_cancel(self, group: str, *, reason: str | None = None) -> dict[str, Any]:
+        """Cancel every run of fork group ``group`` that is not terminal."""
+        response = self.executor.execute_command(*_fork_cancel_args(group, reason))
+        return cast(dict[str, Any], _fork_response(response))

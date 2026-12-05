@@ -49,6 +49,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         value_max_bytes: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
+        fork: tuple[str, str] | None = None,
     ) -> builtins.list[FlowRecord] | builtins.list[ClaimedFlow]:
         include_record = _resolve_include_record(include_record, job_only)
         args = _claim_due_command_args(
@@ -72,6 +73,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             value_max_bytes=value_max_bytes,
             include_state=include_state,
             include_attributes=include_attributes,
+            fork=fork,
         )
         response = await self._execute_claim_command(args)
         if include_record:
@@ -121,6 +123,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         reclaim_ratio: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
+        fork: tuple[str, str] | None = None,
     ) -> builtins.list[ClaimedFlow]:
         return cast(
             builtins.list[ClaimedFlow],
@@ -141,6 +144,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 include_record=False,
                 include_state=include_state,
                 include_attributes=include_attributes,
+                fork=fork,
             ),
         )
 

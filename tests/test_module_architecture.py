@@ -1348,7 +1348,8 @@ def test_flow_client_characterization_signatures_survive_decomposition() -> None
         "job_only: 'bool | None' = None, payload: 'bool | None' = None, "
         "payload_max_bytes: 'int | None' = None, "
         "values: 'builtins.list[str] | None' = None, value_max_bytes: 'int | None' = None, "
-        "include_state: 'bool' = False, include_attributes: 'bool' = True) "
+        "include_state: 'bool' = False, include_attributes: 'bool' = True, "
+        "fork: 'tuple[str, str] | None' = None) "
         "-> 'builtins.list[FlowRecord] | builtins.list[ClaimedFlow]'",
     }
 

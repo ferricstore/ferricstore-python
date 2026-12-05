@@ -408,6 +408,19 @@ for event in history:
 History is for debugging and audit. Handlers should use claimed job data and
 requested values, not history replay.
 
+To rerun a step under new code without touching the run, fork it at a history
+event (FerricStore 0.12.25+). Forks go to an isolated lane that only claims
+naming the fork group and arm see:
+
+```python
+fork = client.fork("email-1", to_event=event_id, group="bench-retry-fix", arm="b", count=5)
+
+jobs = client.claim_flows("email", state="sending", worker="bench-v2", fork=("bench-retry-fix", "b"))
+
+summary = client.fork_get("bench-retry-fix")   # counts and runs by arm
+client.fork_cancel("bench-retry-fix")
+```
+
 ### 8. Common errors
 
 | Error | Meaning | Usual fix |

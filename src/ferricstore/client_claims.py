@@ -90,6 +90,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         value_max_bytes: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
+        fork: tuple[str, str] | None = None,
     ) -> builtins.list[FlowRecord] | builtins.list[ClaimedFlow]:
         include_record = _resolve_include_record(include_record, job_only)
         args = self._claim_due_args(
@@ -113,6 +114,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             value_max_bytes=value_max_bytes,
             include_state=include_state,
             include_attributes=include_attributes,
+            fork=fork,
         )
         records = self._decode_claim_due_response(self._execute_claim_command(args), include_record)
         return fill_omitted_from(
@@ -219,52 +221,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         source.add_done_callback(complete)
         return future
 
-    def _claim_due_args(
-        self,
-        type: str,
-        *,
-        state: str | None = None,
-        states: builtins.list[str] | None = None,
-        worker: str,
-        partition_key: str | bytes | None = None,
-        partition_keys: Sequence[str | bytes] | None = None,
-        lease_ms: int = 30_000,
-        limit: int = 1,
-        priority: int | None = None,
-        now_ms: int | None = None,
-        block_ms: int | None = None,
-        reclaim_expired: bool | None = None,
-        reclaim_ratio: int | None = None,
-        include_record: bool = True,
-        payload: bool | None = None,
-        payload_max_bytes: int | None = None,
-        values: builtins.list[str] | None = None,
-        value_max_bytes: int | None = None,
-        include_state: bool = False,
-        include_attributes: bool = True,
-    ) -> builtins.list[Any]:
-        return _claim_due_command_args(
-            type,
-            state=state,
-            states=states,
-            worker=worker,
-            partition_key=partition_key,
-            partition_keys=partition_keys,
-            lease_ms=lease_ms,
-            limit=limit,
-            priority=priority,
-            now_ms=now_ms,
-            block_ms=block_ms,
-            reclaim_expired=reclaim_expired,
-            reclaim_ratio=reclaim_ratio,
-            include_record=include_record,
-            payload=payload,
-            payload_max_bytes=payload_max_bytes,
-            values=values,
-            value_max_bytes=value_max_bytes,
-            include_state=include_state,
-            include_attributes=include_attributes,
-        )
+    def _claim_due_args(self, type: str, **options: Any) -> builtins.list[Any]:
+        return _claim_due_command_args(type, **options)
 
     def _execute_claim_command(self, args: builtins.list[Any]) -> Any:
         try:
@@ -302,6 +260,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_ratio: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
+        fork: tuple[str, str] | None = None,
     ) -> builtins.list[ClaimedFlow]:
         """Claim due flows with the optimized claimed-flow response shape."""
         return cast(
@@ -323,6 +282,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 include_record=False,
                 include_state=include_state,
                 include_attributes=include_attributes,
+                fork=fork,
             ),
         )
 

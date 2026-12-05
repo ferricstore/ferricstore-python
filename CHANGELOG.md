@@ -6,6 +6,13 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Flow forks (FerricStore 0.12.25+): `fork(id, to_event=..., group=..., arm=..., count=...)`
+  copies a Flow as it stood at a history event into isolated runs of a fork
+  group's arm; `fork_get(group)` summarizes a group by arm and
+  `fork_cancel(group)` closes it, on `FlowClient` and `AsyncFlowClient`.
+  `claim_due` and `claim_flows` take `fork=(group, arm)` to claim one arm (not
+  with a partition). Native opcodes 0x0259-0x025B.
+
 ## 0.16.0 - 2026-12-04
 
 - Queue workers never gave their handlers a payload: they claimed compact
