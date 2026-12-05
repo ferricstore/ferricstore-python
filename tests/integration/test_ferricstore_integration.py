@@ -881,7 +881,7 @@ def test_real_ferricstore_flow_fork_lane() -> None:
         flow_type = f"py-fork-{suffix}"
         flow_id = f"py-fork:page:{suffix}"
         group = f"bench-{suffix}"
-        client.create(flow_id, type=flow_type, state="lettering", payload=b"request-v1")
+        client.create(flow_id, type=flow_type, state="lettering", payload={"request": "v1"})
         events = client.history(flow_id, count=10)
         event_id = _event_id(events[0])
 
