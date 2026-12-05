@@ -871,6 +871,8 @@ _ADDED_IN_SERVER_0_12_25 = frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.C
 
 
 def test_real_ferricstore_flow_fork_lane() -> None:
+    _require_protocol_transport()
+    _require_native_transport("OPTIONS negotiation")
     client = _client()
     try:
         if "FLOW.FORK" not in _options_opcode_table(client.command("OPTIONS")):

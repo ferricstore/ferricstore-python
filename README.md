@@ -415,9 +415,11 @@ naming the fork group and arm see:
 ```python
 fork = client.fork("email-1", to_event=event_id, group="bench-retry-fix", arm="b", count=5)
 
-jobs = client.claim_flows("email", state="sending", worker="bench-v2", fork=("bench-retry-fix", "b"))
+jobs = client.claim_flows(
+    "email", state="sending", worker="bench-v2", fork=("bench-retry-fix", "b")
+)
 
-summary = client.fork_get("bench-retry-fix")   # counts and runs by arm
+summary = client.fork_get("bench-retry-fix")  # counts and runs by arm
 client.fork_cancel("bench-retry-fix")
 ```
 
