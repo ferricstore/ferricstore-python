@@ -6,6 +6,18 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Push delivery (ferricstore2 releases after 0.2.1, which advertise
+  `flow_push_batch_v1`): `open_push_subscription(type, worker=...,
+  initial_credits=..., max_batch=...)` on `FlowClient` and `AsyncFlowClient`.
+  The server claims for you and pushes at most as many Flows as you granted
+  credits; read batches of `ClaimedFlow` with `recv(timeout)`, add credits
+  with `grant_credits(n)` (no reply by default) and stop with `close()` or a
+  `with` block. Other servers raise `FerricStoreError`. Native opcodes
+  0x025D-0x0260.
+- A pipeline of exactly `FLOW.COMPLETE_MANY` then a compact `FLOW.CLAIM_DUE`
+  goes out as one `FLOW.COMPLETE_AND_CLAIM` (0x025C) when the server
+  advertises `flow_complete_and_claim_v1`, and as two commands otherwise.
+
 ## 0.17.0 - 2026-12-05
 
 - Flow forks (FerricStore 0.12.25+): `fork(id, to_event=..., group=..., arm=..., count=...)`
