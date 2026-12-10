@@ -6,7 +6,9 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
-- Push delivery (ferricstore2 releases after 0.2.1, which advertise
+## 0.18.0 - 2026-12-10
+
+- Push delivery (ferricstore2 0.2.2 or newer, which advertises
   `flow_push_batch_v1`): `open_push_subscription(type, worker=...,
   initial_credits=..., max_batch=...)` on `FlowClient` and `AsyncFlowClient`.
   The server claims for you and pushes at most as many Flows as you granted
