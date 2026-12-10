@@ -26,11 +26,13 @@ from ferricstore.protocol_constants import (
     _FLAG_CUSTOM_PAYLOAD,
     _HEADER,
     _MAGIC,
+    _OP_FLOW_COMPLETE_AND_CLAIM,
     _OP_PIPELINE,
     _REQUEST_VERSION,
     ProtocolCommand,
     ProtocolResponse,
 )
+from ferricstore.protocol_flow_codec import _compact_complete_and_claim_payload
 from ferricstore.protocol_framing import ResponseIdentity, frame_parts
 from ferricstore.protocol_framing import send_frames as _send_frames
 from ferricstore.protocol_lifecycle import (
@@ -52,6 +54,52 @@ from ferricstore.protocol_responses import (
     _pipeline_pair_list,
 )
 from ferricstore.protocol_retry import request_may_mutate
+
+
+def _is_complete_and_claim_pair(commands: list[tuple[Any, ...]]) -> bool:
+    if len(commands) != 2 or not commands[0] or not commands[1]:
+        return False
+    first = commands[0][0]
+    second = commands[1][0]
+    if isinstance(first, bytes):
+        first = first.decode("ascii", errors="ignore")
+    if isinstance(second, bytes):
+        second = second.decode("ascii", errors="ignore")
+    return (
+        isinstance(first, str)
+        and isinstance(second, str)
+        and first.upper() == "FLOW.COMPLETE_MANY"
+        and second.upper() == "FLOW.CLAIM_DUE"
+    )
+
+
+def _try_complete_and_claim_payload(
+    host: Any,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand] | None,
+) -> bytes | None:
+    if not _is_complete_and_claim_pair(commands):
+        return None
+    codecs = getattr(host, "_compact_response_codecs", None)
+    if not isinstance(codecs, dict) or codecs.get(_OP_FLOW_COMPLETE_AND_CLAIM) != (
+        "flow_complete_and_claim_v1"
+    ):
+        return None
+    if protocol_commands is not None and len(protocol_commands) == 2:
+        complete_cmd, claim_cmd = protocol_commands
+    else:
+        complete_cmd = host._build_protocol_command(*commands[0])
+        claim_cmd = host._build_protocol_command(*commands[1])
+    return _compact_complete_and_claim_payload(complete_cmd, claim_cmd)
+
+
+def _unpack_complete_and_claim_value(value: Any) -> tuple[Any, Any]:
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise FerricStoreError(
+            "unexpected FLOW.COMPLETE_AND_CLAIM response payload",
+            raw=value,
+        )
+    return value[0], value[1]
 
 
 class SyncProtocolBatchHost(Protocol):
@@ -673,6 +721,25 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             if prepared_commands is not None
             else None
         )
+        if _is_complete_and_claim_pair(commands):
+            self._ensure_connected()
+            fused_payload = _try_complete_and_claim_payload(self, commands, protocol_commands)
+            if fused_payload is not None:
+                response = request(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    lane_id,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                )
+                complete_value, claim_value = _unpack_complete_and_claim_value(
+                    self._response_value(response)
+                )
+                if isinstance(complete_value, BaseException):
+                    raise complete_value
+                if isinstance(claim_value, BaseException):
+                    raise claim_value
+                return [complete_value, claim_value]
+
         flow_many_payloads = self._compact_flow_many_payloads(commands, protocol_commands)
         if flow_many_payloads is not None:
             values: list[Any] = []
@@ -782,6 +849,59 @@ def _submit_commands_on_host(
         if prepared_commands is not None
         else None
     )
+    if _is_complete_and_claim_pair(commands):
+        host._ensure_connected()
+        fused_payload = _try_complete_and_claim_payload(host, commands, protocol_commands)
+        if fused_payload is not None:
+            blocks_forever = (
+                prepared_commands[1].blocks_forever
+                if prepared_commands is not None and len(prepared_commands) == 2
+                else _blocks_forever(commands[1])
+            )
+            if routed_lane is None:
+                _req_id, response_future = host._submit_request(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    1,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    _expire_at_adapter_timeout=not blocks_forever,
+                )
+            else:
+                _req_id, response_future = host._submit_request_on_lane(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    routed_lane,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    _expire_at_adapter_timeout=not blocks_forever,
+                )
+            complete_future: Future[Any] = DeferredCallbackFuture()
+            claim_future: Future[Any] = DeferredCallbackFuture()
+            complete_future.set_running_or_notify_cancel()
+            claim_future.set_running_or_notify_cancel()
+
+            def _resolve_fused(source: Future[ProtocolResponse]) -> None:
+                try:
+                    complete_val, claim_val = _unpack_complete_and_claim_value(
+                        host._response_value(source.result())
+                    )
+                except BaseException as exc:
+                    try_set_future_exception(complete_future, exc)
+                    try_set_future_exception(claim_future, exc)
+                    return
+                if isinstance(complete_val, BaseException):
+                    try_set_future_exception(complete_future, complete_val)
+                else:
+                    try_set_future_result(complete_future, complete_val)
+                if isinstance(claim_val, BaseException):
+                    try_set_future_exception(claim_future, claim_val)
+                else:
+                    try_set_future_result(claim_future, claim_val)
+
+            response_future.add_done_callback(_resolve_fused)
+            _set_wire_future_sources(complete_future, [response_future])
+            _set_wire_future_sources(claim_future, [response_future])
+            return [complete_future, claim_future]
+
     compact_payload = host._build_compact_raw_pipeline(
         commands,
         values_only=False,

@@ -11,10 +11,16 @@ from ferricstore.protocol_common import _compact_payload_budget
 from ferricstore.protocol_constants import (
     _ASYNC_ADAPTER_FANOUT_LIMIT,
     _FLAG_CUSTOM_PAYLOAD,
+    _OP_FLOW_COMPLETE_AND_CLAIM,
     _OP_PIPELINE,
     _USE_ADAPTER_TIMEOUT,
     ProtocolCommand,
     ProtocolResponse,
+)
+from ferricstore.protocol_sync_batch import (
+    _is_complete_and_claim_pair,
+    _try_complete_and_claim_payload,
+    _unpack_complete_and_claim_value,
 )
 from ferricstore.protocol_lifecycle import (
     DEFAULT_MAX_BATCH_ITEMS,
@@ -183,6 +189,27 @@ class AsyncProtocolBatchMixin:
             if prepared_commands is not None
             else None
         )
+        if _is_complete_and_claim_pair(commands):
+            ensure_connected = getattr(self, "_ensure_connected", None)
+            if callable(ensure_connected):
+                await ensure_connected()
+            fused_payload = _try_complete_and_claim_payload(self, commands, protocol_commands)
+            if fused_payload is not None:
+                response = await request(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    lane_id,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                )
+                complete_value, claim_value = _unpack_complete_and_claim_value(
+                    self._response_value(response)
+                )
+                if isinstance(complete_value, BaseException):
+                    raise complete_value
+                if isinstance(claim_value, BaseException):
+                    raise claim_value
+                return [complete_value, claim_value]
+
         flow_many_payloads = self._compact_flow_many_payloads(commands, protocol_commands)
         if flow_many_payloads is not None:
 

@@ -13,6 +13,7 @@ from ferricstore.protocol_constants import (
     _COMPACT_FLOW_CANCEL_MANY_OK_REQUEST,
     _COMPACT_FLOW_CANCEL_MANY_REQUEST,
     _COMPACT_FLOW_CLAIM_DUE_REQUEST,
+    _COMPACT_FLOW_COMPLETE_AND_CLAIM_REQUEST,
     _COMPACT_FLOW_COMPLETE_MANY_OK_REQUEST,
     _COMPACT_FLOW_COMPLETE_MANY_REQUEST,
     _COMPACT_FLOW_CREATE_MANY_MIXED_REQUEST,
@@ -24,8 +25,12 @@ from ferricstore.protocol_constants import (
     _COMPACT_I64,
     _COMPACT_PIPELINE_REQUEST,
     _COMPACT_U32,
+    _FLAG_CUSTOM_PAYLOAD,
     _I64_MIN,
     _NULL_U32,
+    _OP_FLOW_CLAIM_DUE,
+    _OP_FLOW_COMPLETE_MANY,
+    ProtocolCommand,
 )
 
 _I64_MAX = (1 << 63) - 1
@@ -198,6 +203,30 @@ def _compact_flow_claim_due_payload(payload: dict[str, Any]) -> bytes | None:
             partition_body,
         ]
     )
+
+
+def _compact_complete_and_claim_payload(
+    complete_command: ProtocolCommand,
+    claim_command: ProtocolCommand,
+) -> bytes | None:
+    if (
+        complete_command.opcode != _OP_FLOW_COMPLETE_MANY
+        or claim_command.opcode != _OP_FLOW_CLAIM_DUE
+        or complete_command.flags != _FLAG_CUSTOM_PAYLOAD
+        or claim_command.flags != _FLAG_CUSTOM_PAYLOAD
+        or not isinstance(complete_command.payload, (bytes, bytearray))
+        or not isinstance(claim_command.payload, (bytes, bytearray))
+    ):
+        return None
+    total = 1 + len(complete_command.payload) + len(claim_command.payload)
+    if _new_compact_budget(total) is None:
+        return None
+    out = bytearray(total)
+    out[0] = _COMPACT_FLOW_COMPLETE_AND_CLAIM_REQUEST
+    complete_end = 1 + len(complete_command.payload)
+    out[1:complete_end] = complete_command.payload
+    out[complete_end:] = claim_command.payload
+    return bytes(out)
 
 
 def _compact_flow_complete_many_payload(payload: dict[str, Any]) -> bytes | None:

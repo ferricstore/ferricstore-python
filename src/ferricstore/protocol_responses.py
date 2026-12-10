@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
-from ferricstore.errors import FerricStoreError
+from ferricstore.errors import FerricStoreError, classify_server_error
 from ferricstore.protocol_codec import (
     DecodeBudget,
     DecodedCollectionLimitError,
@@ -25,6 +25,7 @@ from ferricstore.protocol_constants import (
     _COMPACT_COLLECTION_MIN_ITEM_BYTES,
     _COMPACT_F64,
     _COMPACT_FLOW_CLAIM_JOBS,
+    _COMPACT_FLOW_COMPLETE_AND_CLAIM,
     _COMPACT_FLOW_RECORD,
     _COMPACT_FLOW_RECORD_LIST,
     _COMPACT_I64,
@@ -259,6 +260,96 @@ def _try_fast_claim(data: bytes, offset: int, budget: DecodeBudget) -> Any | Non
     if offset < len(data) and data[offset] == _COMPACT_FLOW_CLAIM_JOBS:
         return _try_decode_custom_claim_jobs(data, offset, budget=budget)
     return _try_decode_claim_jobs_compact(data, offset, budget=budget)
+
+
+def _try_fast_complete_and_claim(
+    data: bytes,
+    offset: int,
+    budget: DecodeBudget,
+) -> tuple[Any, Any] | None:
+    if offset >= len(data) or data[offset] != _COMPACT_FLOW_COMPLETE_AND_CLAIM:
+        return None
+    try:
+        offset += 1
+        _require_available(data, offset, 1)
+        complete_kind = data[offset]
+        offset += 1
+        complete_value: Any
+        if complete_kind == 0:
+            count = _read_u32(data, offset)
+            offset += 4
+            complete_value = [] if count == 0 else b"OK"
+        elif complete_kind == 1:
+            count = _read_u32(data, offset)
+            offset += 4
+            budget.consume(count)
+            outcomes: list[Any] = []
+            for _ in range(count):
+                _require_available(data, offset, 1)
+                item_status = data[offset]
+                offset += 1
+                if item_status == 0:
+                    outcomes.append(b"ok")
+                elif item_status == 1:
+                    msg, offset = _read_compact_binary(data, offset)
+                    outcomes.append([b"error", msg])
+                else:
+                    return None
+            complete_value = outcomes
+        elif complete_kind == 2:
+            _require_available(data, offset, 2)
+            offset += 2
+            msg, offset = _read_compact_binary(data, offset)
+            complete_value = classify_server_error(msg.decode("utf-8", errors="replace"))
+        else:
+            return None
+
+        _require_available(data, offset, 1)
+        claim_kind = data[offset]
+        offset += 1
+        claim_value: Any
+        if claim_kind == 0:
+            count = _read_u32(data, offset)
+            offset += 4
+            budget.consume(count)
+            checkpoint = budget.checkpoint()
+            limit_error: DecodedCollectionLimitError | None = None
+            decoded_jobs: list[list[Any]] | None = None
+            for width in (6, 5, 4):
+                budget.restore(checkpoint)
+                try:
+                    decoded_jobs = _try_decode_custom_claim_jobs_width(
+                        data,
+                        offset,
+                        count,
+                        width,
+                        budget=budget,
+                    )
+                except DecodedCollectionLimitError as exc:
+                    if limit_error is None:
+                        limit_error = exc
+                    continue
+                if decoded_jobs is not None:
+                    break
+            if decoded_jobs is None:
+                if limit_error is not None:
+                    raise limit_error
+                return None
+            claim_value = decoded_jobs
+        elif claim_kind == 1:
+            _require_available(data, offset, 2)
+            offset += 2
+            msg, offset = _read_compact_binary(data, offset)
+            if offset != len(data):
+                return None
+            claim_value = classify_server_error(msg.decode("utf-8", errors="replace"))
+        else:
+            return None
+        return (complete_value, claim_value)
+    except (DecodedCollectionLimitError, DuplicateProtocolMapKeyError):
+        raise
+    except (IndexError, struct.error, FerricStoreError):
+        return None
 
 
 def _try_fast_many(data: bytes, offset: int, budget: DecodeBudget) -> Any | None:
@@ -772,6 +863,7 @@ _COMPACT_RESPONSE_CODEC_DECODERS.update(
         "flow_record_v1": _try_fast_flow_record,
         "flow_record_list_v1": _try_fast_flow_record_list,
         "flow_claim_jobs_v1": _try_fast_claim,
+        "flow_complete_and_claim_v1": _try_fast_complete_and_claim,
         "flow_query_result_v1": decode_compact_flow_query_result,
         "ok_list_v1": _try_fast_many,
     }
