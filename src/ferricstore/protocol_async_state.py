@@ -39,14 +39,6 @@ from ferricstore.protocol_constants import (
 )
 from ferricstore.protocol_events import append_expanded_pubsub_events
 from ferricstore.protocol_framing import ResponseFrameAssembler, ResponseIdentity
-from ferricstore.protocol_push import adapter_supports_flow_push
-from ferricstore.protocol_push_async import (
-    AsyncFlowPushSubscription,
-    async_dispatch_push_batch,
-    async_fail_push_subscriptions,
-    async_open_push_subscription,
-    async_push_registry,
-)
 from ferricstore.protocol_lifecycle import (
     DEFAULT_MAX_BATCH_ITEMS,
     DEFAULT_MAX_INFLIGHT_REQUESTS,
@@ -55,6 +47,14 @@ from ferricstore.protocol_lifecycle import (
     PendingRequestCapacityError,
 )
 from ferricstore.protocol_negotiation import reset_hello_negotiation
+from ferricstore.protocol_push import adapter_supports_flow_push
+from ferricstore.protocol_push_async import (
+    AsyncFlowPushSubscription,
+    async_dispatch_push_batch,
+    async_fail_push_subscriptions,
+    async_open_push_subscription,
+    async_push_registry,
+)
 from ferricstore.protocol_tls import ProtocolTLSContextMixin
 
 _StateAdapter = TypeVar("_StateAdapter", bound="_AsyncProtocolStateMixin")
@@ -255,7 +255,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         async_fail_push_subscriptions(self, exc)
 
     async def supports_flow_push_delivery(self) -> bool:
-        await self._ensure_connected()
+        await cast(Any, self)._ensure_connected()
         return adapter_supports_flow_push(self)
 
     async def open_flow_push_subscription(self, **kwargs: Any) -> AsyncFlowPushSubscription:

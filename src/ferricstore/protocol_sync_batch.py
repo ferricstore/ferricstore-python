@@ -4,6 +4,7 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -32,7 +33,6 @@ from ferricstore.protocol_constants import (
     ProtocolCommand,
     ProtocolResponse,
 )
-from ferricstore.protocol_flow_codec import _compact_complete_and_claim_payload
 from ferricstore.protocol_framing import ResponseIdentity, frame_parts
 from ferricstore.protocol_framing import send_frames as _send_frames
 from ferricstore.protocol_lifecycle import (
@@ -48,16 +48,16 @@ from ferricstore.protocol_pipeline_codec import (
     _pipeline_frame_supported,
 )
 from ferricstore.protocol_planning import PreparedCommand
-from ferricstore.protocol_responses import (
-    _flow_many_group_values,
-    _ok_scalar,
-    _pipeline_pair_list,
-)
 from ferricstore.protocol_push import (
     _is_complete_and_claim_pair,
     _try_complete_and_claim_payload,
     _try_execute_complete_and_claim,
     _unpack_complete_and_claim_value,
+)
+from ferricstore.protocol_responses import (
+    _flow_many_group_values,
+    _ok_scalar,
+    _pipeline_pair_list,
 )
 from ferricstore.protocol_retry import request_may_mutate
 
@@ -812,7 +812,7 @@ def _submit_commands_on_host(
                 else _blocks_forever(commands[1])
             )
             if routed_lane is None:
-                _req_id, response_future = host._submit_request(
+                _req_id, fused_response_future = host._submit_request(
                     _OP_FLOW_COMPLETE_AND_CLAIM,
                     1,
                     fused_payload,
@@ -820,7 +820,7 @@ def _submit_commands_on_host(
                     _expire_at_adapter_timeout=not blocks_forever,
                 )
             else:
-                _req_id, response_future = host._submit_request_on_lane(
+                _req_id, fused_response_future = host._submit_request_on_lane(
                     _OP_FLOW_COMPLETE_AND_CLAIM,
                     routed_lane,
                     fused_payload,
@@ -850,9 +850,9 @@ def _submit_commands_on_host(
                 else:
                     try_set_future_result(claim_future, claim_val)
 
-            response_future.add_done_callback(_resolve_fused)
-            _set_wire_future_sources(complete_future, [response_future])
-            _set_wire_future_sources(claim_future, [response_future])
+            fused_response_future.add_done_callback(_resolve_fused)
+            _set_wire_future_sources(complete_future, [fused_response_future])
+            _set_wire_future_sources(claim_future, [fused_response_future])
             return [complete_future, claim_future]
 
     compact_payload = host._build_compact_raw_pipeline(

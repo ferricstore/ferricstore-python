@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
-from ferricstore.errors import FerricStoreError, classify_server_error
+from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_codec import (
     DecodeBudget,
     DecodedCollectionLimitError,

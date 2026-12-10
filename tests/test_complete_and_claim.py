@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import struct
 
-import pytest
-
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_codec import DecodeBudget
 from ferricstore.protocol_constants import (

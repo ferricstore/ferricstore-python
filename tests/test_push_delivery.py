@@ -138,7 +138,12 @@ def test_sync_push_subscription_recv_credit_and_close() -> None:
     ]
     assert adapter.requests == [
         (_OP_FLOW_PUSH_CREDIT, 1, _compact_flow_push_credit_payload(7, 4), _FLAG_CUSTOM_PAYLOAD),
-        (_OP_FLOW_PUSH_UNSUBSCRIBE, 1, _compact_flow_push_unsubscribe_payload(7), _FLAG_CUSTOM_PAYLOAD),
+        (
+            _OP_FLOW_PUSH_UNSUBSCRIBE,
+            1,
+            _compact_flow_push_unsubscribe_payload(7),
+            _FLAG_CUSTOM_PAYLOAD,
+        ),
     ]
     assert adapter.unregistered == [7]
 
