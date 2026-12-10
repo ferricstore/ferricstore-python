@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import contextlib
+import queue
+import threading
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from ferricstore.errors import FerricStoreError
+from ferricstore.protocol_common import (
+    _sync_adapter_deadline,
+    _timeout_with_deadline,
+)
+from ferricstore.protocol_constants import (
+    _FLAG_CUSTOM_PAYLOAD,
+    _FLAG_NO_REPLY,
+    _HEADER,
+    _MAGIC,
+    _OP_FLOW_COMPLETE_AND_CLAIM,
+    _OP_FLOW_PUSH_BATCH,
+    _OP_FLOW_PUSH_CREDIT,
+    _OP_FLOW_PUSH_SUBSCRIBE,
+    _OP_FLOW_PUSH_UNSUBSCRIBE,
+    _REQUEST_VERSION,
+    ProtocolCommand,
+    ProtocolResponse,
+)
+from ferricstore.protocol_flow_codec import (
+    _compact_complete_and_claim_payload,
+    _compact_flow_push_credit_payload,
+    _compact_flow_push_subscribe_payload,
+    _compact_flow_push_unsubscribe_payload,
+)
+from ferricstore.protocol_framing import frame_parts
+from ferricstore.protocol_framing import send_frames as _send_frames
+
+
+def adapter_supports_flow_push(adapter: Any) -> bool:
+    codecs = getattr(adapter, "_compact_response_codecs", None)
+    return isinstance(codecs, dict) and codecs.get(_OP_FLOW_PUSH_BATCH) == "flow_push_batch_v1"
+
+
+def _is_complete_and_claim_pair(commands: list[tuple[Any, ...]]) -> bool:
+    if len(commands) != 2 or not commands[0] or not commands[1]:
+        return False
+    first = commands[0][0]
+    second = commands[1][0]
+    if isinstance(first, bytes):
+        first = first.decode("ascii", errors="ignore")
+    if isinstance(second, bytes):
+        second = second.decode("ascii", errors="ignore")
+    return (
+        isinstance(first, str)
+        and isinstance(second, str)
+        and first.upper() == "FLOW.COMPLETE_MANY"
+        and second.upper() == "FLOW.CLAIM_DUE"
+    )
+
+
+def _try_complete_and_claim_payload(
+    host: Any,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand] | None,
+) -> bytes | None:
+    if not _is_complete_and_claim_pair(commands):
+        return None
+    codecs = getattr(host, "_compact_response_codecs", None)
+    if not isinstance(codecs, dict) or codecs.get(_OP_FLOW_COMPLETE_AND_CLAIM) != (
+        "flow_complete_and_claim_v1"
+    ):
+        return None
+    if protocol_commands is not None and len(protocol_commands) == 2:
+        complete_cmd, claim_cmd = protocol_commands
+    else:
+        complete_cmd = host._build_protocol_command(*commands[0])
+        claim_cmd = host._build_protocol_command(*commands[1])
+    return _compact_complete_and_claim_payload(complete_cmd, claim_cmd)
+
+
+def _unpack_complete_and_claim_value(value: Any) -> tuple[Any, Any]:
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise FerricStoreError(
+            "unexpected FLOW.COMPLETE_AND_CLAIM response payload",
+            raw=value,
+        )
+    return value[0], value[1]
+
+
+def _try_execute_complete_and_claim(
+    host: Any,
+    request: Callable[..., ProtocolResponse],
+    lane_id: int,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand] | None,
+) -> list[Any] | None:
+    if not _is_complete_and_claim_pair(commands):
+        return None
+    host._ensure_connected()
+    fused_payload = _try_complete_and_claim_payload(host, commands, protocol_commands)
+    if fused_payload is None:
+        return None
+    response = request(
+        _OP_FLOW_COMPLETE_AND_CLAIM,
+        lane_id,
+        fused_payload,
+        _FLAG_CUSTOM_PAYLOAD,
+    )
+    complete_value, claim_value = _unpack_complete_and_claim_value(host._response_value(response))
+    if isinstance(complete_value, BaseException):
+        raise complete_value
+    if isinstance(claim_value, BaseException):
+        raise claim_value
+    return [complete_value, claim_value]
+
+
+def sync_handle_unsolicited(adapter: Any, response: ProtocolResponse) -> None:
+    if response.opcode == _OP_FLOW_PUSH_BATCH:
+        sync_dispatch_push_batch(adapter, response.value)
+    else:
+        adapter._enqueue_event(response.value)
+
+
+def sync_send_no_reply(
+    adapter: Any,
+    opcode: int,
+    lane_id: int,
+    payload: bytes,
+    flags: int = 0,
+) -> None:
+    custom = getattr(adapter, "_send_no_reply", None)
+    if custom is not None:
+        custom(opcode, lane_id, payload, flags)
+        return
+    adapter._ensure_connected()
+    with adapter._lock:
+        sock = adapter._require_socket()
+        request_id = adapter._next_request_id()
+        header = _HEADER.pack(
+            _MAGIC,
+            _REQUEST_VERSION,
+            flags | _FLAG_NO_REPLY,
+            lane_id,
+            opcode,
+            request_id,
+            len(payload),
+        )
+        write_timeout = _timeout_with_deadline(
+            adapter.timeout,
+            _sync_adapter_deadline(adapter),
+        )
+        _send_frames(sock, frame_parts(header, payload), timeout=write_timeout)
+        adapter._last_activity = time.monotonic()
+
+
+def sync_unregister_push_subscription(adapter: Any, subscription_id: int) -> None:
+    custom = getattr(adapter, "_unregister_push_subscription", None)
+    if custom is not None:
+        custom(subscription_id)
+        return
+    lock, subs = sync_push_registry(adapter)
+    with lock:
+        subs.pop(subscription_id, None)
+
+
+def build_push_claim_payload(
+    *,
+    flow_type: str,
+    worker: str,
+    max_batch: int,
+    state: str | None = None,
+    lease_ms: int = 30_000,
+    partition_key: str | bytes | None = None,
+    partition_keys: Sequence[str | bytes] | None = None,
+    return_mode: str = "JOBS_COMPACT",
+    reclaim_expired: bool = False,
+    reclaim_ratio: int = 25,
+    priority: int | None = None,
+) -> dict[str, Any]:
+    claim_payload: dict[str, Any] = {
+        "type": flow_type,
+        "worker": worker,
+        "lease_ms": lease_ms,
+        "limit": max_batch,
+        "return": return_mode,
+        "reclaim_expired": reclaim_expired,
+        "reclaim_ratio": reclaim_ratio,
+    }
+    if state is not None:
+        claim_payload["state"] = state
+    if partition_key is not None:
+        claim_payload["partition_key"] = partition_key
+    if partition_keys is not None:
+        claim_payload["partition_keys"] = list(partition_keys)
+    if priority is not None:
+        claim_payload["priority"] = priority
+    return claim_payload
+
+
+def push_return_mode(*, include_state: bool, include_attributes: bool) -> str:
+    if include_state and include_attributes:
+        return "JOBS_COMPACT_STATE_ATTRS"
+    if include_state:
+        return "JOBS_COMPACT_STATE"
+    if include_attributes:
+        return "JOBS_COMPACT_ATTRS"
+    return "JOBS_COMPACT"
+
+
+def sync_push_registry(
+    adapter: Any,
+) -> tuple[threading.Lock, dict[int, queue.Queue[tuple[str, Any]]]]:
+    lock = getattr(adapter, "_push_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        adapter._push_lock = lock
+    subs = getattr(adapter, "_push_subscriptions", None)
+    if subs is None:
+        subs = {}
+        adapter._push_subscriptions = subs
+    return lock, subs
+
+
+def sync_dispatch_push_batch(adapter: Any, value: Any) -> None:
+    if not isinstance(value, tuple) or len(value) != 3:
+        return
+    sub_id, kind, payload = value
+    lock, subs = sync_push_registry(adapter)
+    with lock:
+        inbox = subs.pop(sub_id, None) if kind == "terminated" else subs.get(sub_id)
+    if inbox is not None:
+        inbox.put((kind, payload))
+
+
+def sync_fail_push_subscriptions(adapter: Any, exc: BaseException) -> None:
+    lock = getattr(adapter, "_push_lock", None)
+    subs = getattr(adapter, "_push_subscriptions", None)
+    if not subs:
+        return
+    if lock is not None:
+        with lock:
+            inboxes = list(subs.values())
+            subs.clear()
+    else:
+        inboxes = list(subs.values())
+        subs.clear()
+    for inbox in inboxes:
+        inbox.put(("closed", exc))
+
+
+def sync_open_push_subscription(
+    adapter: Any,
+    *,
+    flow_type: str,
+    worker: str,
+    initial_credits: int,
+    max_batch: int = 32,
+    state: str | None = None,
+    lease_ms: int = 30_000,
+    partition_key: str | bytes | None = None,
+    partition_keys: Sequence[str | bytes] | None = None,
+    return_mode: str = "JOBS_COMPACT",
+    reclaim_expired: bool = False,
+    reclaim_ratio: int = 25,
+    priority: int | None = None,
+    decoder: Callable[[list[list[Any]]], Any] | None = None,
+) -> SyncFlowPushSubscription:
+    adapter._ensure_connected()
+    if not adapter_supports_flow_push(adapter):
+        raise FerricStoreError("server does not support flow_push_batch_v1")
+    claim_payload = build_push_claim_payload(
+        flow_type=flow_type,
+        worker=worker,
+        max_batch=max_batch,
+        state=state,
+        lease_ms=lease_ms,
+        partition_key=partition_key,
+        partition_keys=partition_keys,
+        return_mode=return_mode,
+        reclaim_expired=reclaim_expired,
+        reclaim_ratio=reclaim_ratio,
+        priority=priority,
+    )
+    lock, subs = sync_push_registry(adapter)
+    with lock:
+        sub_id = int(getattr(adapter, "_push_subscription_seq", 0)) + 1
+        adapter._push_subscription_seq = sub_id
+    body = _compact_flow_push_subscribe_payload(sub_id, initial_credits, max_batch, claim_payload)
+    if body is None:
+        raise ValueError("invalid flow push subscribe parameters")
+    inbox: queue.Queue[tuple[str, Any]] = queue.Queue()
+    with lock:
+        subs[sub_id] = inbox
+    lane_id = 1
+    try:
+        response = adapter._request(
+            _OP_FLOW_PUSH_SUBSCRIBE,
+            lane_id,
+            body,
+            _FLAG_CUSTOM_PAYLOAD,
+        )
+        adapter._response_value(response)
+    except Exception:
+        with lock:
+            subs.pop(sub_id, None)
+        raise
+    return SyncFlowPushSubscription(adapter, sub_id, lane_id, inbox, decoder=decoder)
+
+
+class SyncFlowPushSubscription:
+    """Credit-based push subscription backed by a sync `ProtocolAdapter` (ADR-037)."""
+
+    def __init__(
+        self,
+        adapter: Any,
+        subscription_id: int,
+        lane_id: int,
+        inbox: queue.Queue[tuple[str, Any]],
+        *,
+        decoder: Callable[[list[list[Any]]], Any] | None = None,
+    ) -> None:
+        self._adapter = adapter
+        self.subscription_id = subscription_id
+        self._lane_id = lane_id
+        self._inbox = inbox
+        self._decoder = decoder
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def recv(self, timeout: float | None = None) -> Any | None:
+        if self._closed and self._inbox.empty():
+            raise FerricStoreError("flow push subscription is closed")
+        try:
+            kind, payload = self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if kind == "jobs":
+            return self._decoder(payload) if self._decoder is not None else payload
+        self._closed = True
+        if isinstance(payload, BaseException):
+            raise payload
+        raise FerricStoreError(str(payload))
+
+    def grant_credits(self, credits: int, *, no_reply: bool = True) -> None:
+        if self._closed:
+            raise FerricStoreError("flow push subscription is closed")
+        if credits <= 0:
+            return
+        body = _compact_flow_push_credit_payload(self.subscription_id, credits)
+        if no_reply:
+            sync_send_no_reply(
+                self._adapter,
+                _OP_FLOW_PUSH_CREDIT,
+                self._lane_id,
+                body,
+                _FLAG_CUSTOM_PAYLOAD,
+            )
+            return
+        response = self._adapter._request(
+            _OP_FLOW_PUSH_CREDIT,
+            self._lane_id,
+            body,
+            _FLAG_CUSTOM_PAYLOAD,
+        )
+        self._adapter._response_value(response)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        sync_unregister_push_subscription(self._adapter, self.subscription_id)
+        body = _compact_flow_push_unsubscribe_payload(self.subscription_id)
+        with contextlib.suppress(Exception):
+            response = self._adapter._request(
+                _OP_FLOW_PUSH_UNSUBSCRIBE,
+                self._lane_id,
+                body,
+                _FLAG_CUSTOM_PAYLOAD,
+            )
+            self._adapter._response_value(response)
+
+    def __enter__(self) -> SyncFlowPushSubscription:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+__all__ = [
+    "SyncFlowPushSubscription",
+    "_is_complete_and_claim_pair",
+    "_try_complete_and_claim_payload",
+    "_try_execute_complete_and_claim",
+    "_unpack_complete_and_claim_value",
+    "adapter_supports_flow_push",
+    "build_push_claim_payload",
+    "push_return_mode",
+    "sync_dispatch_push_batch",
+    "sync_fail_push_subscriptions",
+    "sync_handle_unsolicited",
+    "sync_open_push_subscription",
+    "sync_push_registry",
+    "sync_send_no_reply",
+    "sync_unregister_push_subscription",
+]

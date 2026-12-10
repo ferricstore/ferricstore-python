@@ -47,6 +47,14 @@ from ferricstore.protocol_lifecycle import (
     PendingRequestCapacityError,
 )
 from ferricstore.protocol_negotiation import reset_hello_negotiation
+from ferricstore.protocol_push import adapter_supports_flow_push
+from ferricstore.protocol_push_async import (
+    AsyncFlowPushSubscription,
+    async_dispatch_push_batch,
+    async_fail_push_subscriptions,
+    async_open_push_subscription,
+    async_push_registry,
+)
 from ferricstore.protocol_tls import ProtocolTLSContextMixin
 
 _StateAdapter = TypeVar("_StateAdapter", bound="_AsyncProtocolStateMixin")
@@ -237,6 +245,22 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         with contextlib.suppress(ValueError):
             self._idle_listeners.remove(listener)
 
+    def _unregister_push_subscription(self, subscription_id: int) -> None:
+        async_push_registry(self).pop(subscription_id, None)
+
+    def _dispatch_push_batch(self, value: Any) -> None:
+        async_dispatch_push_batch(self, value)
+
+    def _fail_push_subscriptions(self, exc: BaseException) -> None:
+        async_fail_push_subscriptions(self, exc)
+
+    async def supports_flow_push_delivery(self) -> bool:
+        await cast(Any, self)._ensure_connected()
+        return adapter_supports_flow_push(self)
+
+    async def open_flow_push_subscription(self, **kwargs: Any) -> AsyncFlowPushSubscription:
+        return await async_open_push_subscription(self, **kwargs)
+
     async def _enqueue_event(self, value: Any) -> None:
         limit = self.max_event_queue_size
         error: FerricStoreError | None = None
@@ -377,6 +401,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         if reader_task is not None and reader_task is not current_task:
             reader_task.cancel()
         close_error = exc or FerricStoreError("protocol connection is closed")
+        self._fail_push_subscriptions(close_error)
         self._fail_pending(close_error)
 
         cleanup_task = asyncio.create_task(

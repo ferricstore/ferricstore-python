@@ -30,6 +30,7 @@ from ferricstore.protocol_common import (
 )
 from ferricstore.protocol_constants import (
     _FLAG_COMPRESSED,
+    _FLAG_NO_REPLY,
     _FLAG_TRACE,
     _HEADER,
     _MAGIC,
@@ -605,6 +606,36 @@ class AsyncProtocolAdapter(
                 _response_identity_map(self).pop(request_id, None)
                 self._release_pending_request(request_id)
                 self._notify_idle_if_needed()
+
+    async def _send_no_reply(
+        self,
+        opcode: int,
+        lane_id: int,
+        payload: bytes,
+        flags: int = 0,
+    ) -> None:
+        if hasattr(self, "_connect_lock"):
+            await self._ensure_connected()
+        async with self._write_lock:
+            writer = self._require_writer()
+            request_id = self._next_request_id()
+            header = _HEADER.pack(
+                _MAGIC,
+                _REQUEST_VERSION,
+                flags | _FLAG_NO_REPLY,
+                lane_id,
+                opcode,
+                request_id,
+                len(payload),
+            )
+            writer.write(header)
+            if payload:
+                writer.write(payload)
+            self._queued_write_bytes += len(header) + len(payload)
+            self._last_activity = time.monotonic()
+            if self.write_drain_bytes == 0 or self._queued_write_bytes >= self.write_drain_bytes:
+                self._queued_write_bytes = 0
+                await writer.drain()
 
     def _require_writer(self) -> asyncio.StreamWriter:
         if self._writer is None:

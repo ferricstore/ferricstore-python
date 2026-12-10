@@ -45,6 +45,10 @@ from ferricstore.protocol_lifecycle import (
     SyncDeadlineScheduler,
 )
 from ferricstore.protocol_negotiation import reset_hello_negotiation
+from ferricstore.protocol_push import (
+    sync_fail_push_subscriptions,
+    sync_open_push_subscription,
+)
 from ferricstore.protocol_sync_pending import SyncPendingRequestRegistry
 from ferricstore.protocol_tls import ProtocolTLSContextMixin
 
@@ -212,6 +216,8 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
     def remove_idle_listener(self, listener: Callable[[], None]) -> None:
         with self._events_cv, contextlib.suppress(ValueError):
             self._idle_listeners.remove(listener)
+
+    open_flow_push_subscription = sync_open_push_subscription
 
     def _enqueue_event(self, value: Any) -> None:
         listeners: list[Callable[[], None]]
@@ -439,6 +445,7 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
             self._events_cv.notify_all()
         _notify_event_listeners(listeners)
         close_error = exc or FerricStoreError("protocol connection is closed")
+        sync_fail_push_subscriptions(self, close_error)
 
         def close_socket(resource: Any) -> None:
             with contextlib.suppress(OSError):

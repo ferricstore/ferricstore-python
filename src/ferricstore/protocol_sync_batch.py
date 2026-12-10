@@ -4,6 +4,7 @@ import socket
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -26,6 +27,7 @@ from ferricstore.protocol_constants import (
     _FLAG_CUSTOM_PAYLOAD,
     _HEADER,
     _MAGIC,
+    _OP_FLOW_COMPLETE_AND_CLAIM,
     _OP_PIPELINE,
     _REQUEST_VERSION,
     ProtocolCommand,
@@ -46,6 +48,12 @@ from ferricstore.protocol_pipeline_codec import (
     _pipeline_frame_supported,
 )
 from ferricstore.protocol_planning import PreparedCommand
+from ferricstore.protocol_push import (
+    _is_complete_and_claim_pair,
+    _try_complete_and_claim_payload,
+    _try_execute_complete_and_claim,
+    _unpack_complete_and_claim_value,
+)
 from ferricstore.protocol_responses import (
     _flow_many_group_values,
     _ok_scalar,
@@ -673,19 +681,11 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             if prepared_commands is not None
             else None
         )
-        flow_many_payloads = self._compact_flow_many_payloads(commands, protocol_commands)
-        if flow_many_payloads is not None:
-            values: list[Any] = []
-            for opcode, payload, count in flow_many_payloads:
-                response = request(
-                    opcode,
-                    lane_id,
-                    payload,
-                    _FLAG_CUSTOM_PAYLOAD,
-                )
-                group_values = self._response_value(response)
-                values.extend(_flow_many_group_values(group_values, count))
-            return values
+        fast_flow = _try_execute_fast_flow_pipeline(
+            self, request, lane_id, commands, protocol_commands
+        )
+        if fast_flow is not None:
+            return fast_flow
 
         compact_payload = self._build_compact_raw_pipeline(
             commands,
@@ -765,6 +765,26 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         return [self._batch_item_value(item) for item in values]
 
 
+def _try_execute_fast_flow_pipeline(
+    host: Any,
+    request: Callable[..., ProtocolResponse],
+    lane_id: int,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand] | None,
+) -> list[Any] | None:
+    fused = _try_execute_complete_and_claim(host, request, lane_id, commands, protocol_commands)
+    if fused is not None:
+        return fused
+    flow_many_payloads = host._compact_flow_many_payloads(commands, protocol_commands)
+    if flow_many_payloads is None:
+        return None
+    values: list[Any] = []
+    for opcode, payload, count in flow_many_payloads:
+        response = request(opcode, lane_id, payload, _FLAG_CUSTOM_PAYLOAD)
+        values.extend(_flow_many_group_values(host._response_value(response), count))
+    return values
+
+
 def _submit_commands_on_host(
     host: SyncProtocolBatchHost,
     commands: list[tuple[Any, ...]],
@@ -782,6 +802,59 @@ def _submit_commands_on_host(
         if prepared_commands is not None
         else None
     )
+    if _is_complete_and_claim_pair(commands):
+        host._ensure_connected()
+        fused_payload = _try_complete_and_claim_payload(host, commands, protocol_commands)
+        if fused_payload is not None:
+            blocks_forever = (
+                prepared_commands[1].blocks_forever
+                if prepared_commands is not None and len(prepared_commands) == 2
+                else _blocks_forever(commands[1])
+            )
+            if routed_lane is None:
+                _req_id, fused_response_future = host._submit_request(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    1,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    _expire_at_adapter_timeout=not blocks_forever,
+                )
+            else:
+                _req_id, fused_response_future = host._submit_request_on_lane(
+                    _OP_FLOW_COMPLETE_AND_CLAIM,
+                    routed_lane,
+                    fused_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    _expire_at_adapter_timeout=not blocks_forever,
+                )
+            complete_future: Future[Any] = DeferredCallbackFuture()
+            claim_future: Future[Any] = DeferredCallbackFuture()
+            complete_future.set_running_or_notify_cancel()
+            claim_future.set_running_or_notify_cancel()
+
+            def _resolve_fused(source: Future[ProtocolResponse]) -> None:
+                try:
+                    complete_val, claim_val = _unpack_complete_and_claim_value(
+                        host._response_value(source.result())
+                    )
+                except BaseException as exc:
+                    try_set_future_exception(complete_future, exc)
+                    try_set_future_exception(claim_future, exc)
+                    return
+                if isinstance(complete_val, BaseException):
+                    try_set_future_exception(complete_future, complete_val)
+                else:
+                    try_set_future_result(complete_future, complete_val)
+                if isinstance(claim_val, BaseException):
+                    try_set_future_exception(claim_future, claim_val)
+                else:
+                    try_set_future_result(claim_future, claim_val)
+
+            fused_response_future.add_done_callback(_resolve_fused)
+            _set_wire_future_sources(complete_future, [fused_response_future])
+            _set_wire_future_sources(claim_future, [fused_response_future])
+            return [complete_future, claim_future]
+
     compact_payload = host._build_compact_raw_pipeline(
         commands,
         values_only=False,

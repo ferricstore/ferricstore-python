@@ -48,6 +48,7 @@ from ferricstore.protocol_negotiation import (
 from ferricstore.protocol_pipeline_codec import (
     _expected_payload_collection_items,
 )
+from ferricstore.protocol_push import sync_handle_unsolicited
 from ferricstore.protocol_responses import (
     _decode_protocol_response,
 )
@@ -552,7 +553,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
                 response = self._recv_response(sock)
                 self._last_activity = time.monotonic()
                 if response.request_id == 0:
-                    self._enqueue_event(response.value)
+                    sync_handle_unsolicited(self, response)
                     continue
                 future, client_trace = self._take_pending_response(response.request_id, sock)
                 if future is not None:
@@ -582,7 +583,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             if response.request_id == request_id:
                 return response
             if response.request_id == 0:
-                self._enqueue_event(response.value)
+                sync_handle_unsolicited(self, response)
                 continue
             raise FerricStoreError(
                 "protocol response request_id mismatch: "

@@ -52,6 +52,12 @@ from ferricstore.protocol_constants import (
     _STATUS_OK,
     ProtocolResponse,
 )
+from ferricstore.protocol_flow_compact_responses import (
+    decode_fast_complete_and_claim as _decode_fast_complete_and_claim,
+)
+from ferricstore.protocol_flow_compact_responses import (
+    decode_fast_push_batch as _decode_fast_push_batch,
+)
 from ferricstore.protocol_flow_query_result import decode_compact_flow_query_result
 from ferricstore.protocol_framing import (
     decompress_response as _decompress_response,
@@ -259,6 +265,28 @@ def _try_fast_claim(data: bytes, offset: int, budget: DecodeBudget) -> Any | Non
     if offset < len(data) and data[offset] == _COMPACT_FLOW_CLAIM_JOBS:
         return _try_decode_custom_claim_jobs(data, offset, budget=budget)
     return _try_decode_claim_jobs_compact(data, offset, budget=budget)
+
+
+def _try_fast_complete_and_claim(
+    data: bytes, offset: int, budget: DecodeBudget
+) -> tuple[Any, Any] | None:
+    return _decode_fast_complete_and_claim(
+        data,
+        offset,
+        budget,
+        lambda d, o, c, w, b: _try_decode_custom_claim_jobs_width(d, o, c, w, budget=b),
+    )
+
+
+def _try_fast_push_batch(
+    data: bytes, offset: int, budget: DecodeBudget
+) -> tuple[int, str, Any] | None:
+    return _decode_fast_push_batch(
+        data,
+        offset,
+        budget,
+        lambda d, o, c, w, b: _try_decode_custom_claim_jobs_width(d, o, c, w, budget=b),
+    )
 
 
 def _try_fast_many(data: bytes, offset: int, budget: DecodeBudget) -> Any | None:
@@ -772,6 +800,8 @@ _COMPACT_RESPONSE_CODEC_DECODERS.update(
         "flow_record_v1": _try_fast_flow_record,
         "flow_record_list_v1": _try_fast_flow_record_list,
         "flow_claim_jobs_v1": _try_fast_claim,
+        "flow_complete_and_claim_v1": _try_fast_complete_and_claim,
+        "flow_push_batch_v1": _try_fast_push_batch,
         "flow_query_result_v1": decode_compact_flow_query_result,
         "ok_list_v1": _try_fast_many,
     }
