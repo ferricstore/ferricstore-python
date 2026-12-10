@@ -37,6 +37,11 @@ from ferricstore.protocol_constants import (
 )
 from ferricstore.protocol_events import append_expanded_pubsub_events
 from ferricstore.protocol_framing import ResponseFrameAssembler, ResponseIdentity
+from ferricstore.protocol_push import (
+    SyncFlowPushSubscription,
+    sync_fail_push_subscriptions,
+    sync_open_push_subscription,
+)
 from ferricstore.protocol_lifecycle import (
     DEFAULT_MAX_BATCH_ITEMS,
     DEFAULT_MAX_INFLIGHT_REQUESTS,
@@ -212,6 +217,8 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
     def remove_idle_listener(self, listener: Callable[[], None]) -> None:
         with self._events_cv, contextlib.suppress(ValueError):
             self._idle_listeners.remove(listener)
+
+    open_flow_push_subscription = sync_open_push_subscription
 
     def _enqueue_event(self, value: Any) -> None:
         listeners: list[Callable[[], None]]
@@ -439,6 +446,7 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
             self._events_cv.notify_all()
         _notify_event_listeners(listeners)
         close_error = exc or FerricStoreError("protocol connection is closed")
+        sync_fail_push_subscriptions(self, close_error)
 
         def close_socket(resource: Any) -> None:
             with contextlib.suppress(OSError):

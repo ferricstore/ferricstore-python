@@ -18,6 +18,7 @@ from ferricstore.client_helpers import (
 )
 from ferricstore.errors import FerricStoreError
 from ferricstore.omitted_payloads import fill_omitted_payloads, omitted_payload_read
+from ferricstore.protocol_push_async import AsyncFlowPushSubscription
 from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
@@ -25,6 +26,54 @@ from ferricstore.types import (
 
 
 class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
+    async def open_push_subscription(
+        self,
+        type: str,
+        *,
+        worker: str,
+        initial_credits: int,
+        max_batch: int = 32,
+        state: str | None = None,
+        lease_ms: int = 30_000,
+        partition_key: str | bytes | None = None,
+        partition_keys: Sequence[str | bytes] | None = None,
+        reclaim_expired: bool = False,
+        reclaim_ratio: int = 25,
+        priority: int | None = None,
+        include_state: bool = False,
+        include_attributes: bool = False,
+    ) -> AsyncFlowPushSubscription:
+        """Open an async credit-based push delivery subscription (ADR-037)."""
+        opener = getattr(self.executor, "open_flow_push_subscription", None)
+        if opener is None:
+            raise FerricStoreError("transport executor does not support flow push delivery")
+        if include_state and include_attributes:
+            return_mode = "JOBS_COMPACT_STATE_ATTRS"
+        elif include_state:
+            return_mode = "JOBS_COMPACT_STATE"
+        elif include_attributes:
+            return_mode = "JOBS_COMPACT_ATTRS"
+        else:
+            return_mode = "JOBS_COMPACT"
+        return cast(
+            AsyncFlowPushSubscription,
+            await opener(
+                flow_type=type,
+                worker=worker,
+                initial_credits=initial_credits,
+                max_batch=max_batch,
+                state=state,
+                lease_ms=lease_ms,
+                partition_key=partition_key,
+                partition_keys=list(partition_keys) if partition_keys is not None else None,
+                return_mode=return_mode,
+                reclaim_expired=reclaim_expired,
+                reclaim_ratio=reclaim_ratio,
+                priority=priority,
+                decoder=ClaimedFlow.from_compact_rows,
+            ),
+        )
+
     async def claim_due(
         self,
         type: str,

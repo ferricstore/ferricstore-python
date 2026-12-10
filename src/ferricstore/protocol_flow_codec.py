@@ -19,6 +19,9 @@ from ferricstore.protocol_constants import (
     _COMPACT_FLOW_CREATE_MANY_MIXED_REQUEST,
     _COMPACT_FLOW_CREATE_MANY_PARTITION_REQUEST,
     _COMPACT_FLOW_CREATE_MANY_REQUEST,
+    _COMPACT_FLOW_PUSH_CREDIT_REQUEST,
+    _COMPACT_FLOW_PUSH_SUBSCRIBE_REQUEST,
+    _COMPACT_FLOW_PUSH_UNSUBSCRIBE_REQUEST,
     _COMPACT_FLOW_TRANSITION_MANY_OK_REQUEST,
     _COMPACT_FLOW_TRANSITION_MANY_REQUEST,
     _COMPACT_FLOW_VALUE_MGET_REQUEST,
@@ -227,6 +230,53 @@ def _compact_complete_and_claim_payload(
     out[1:complete_end] = complete_command.payload
     out[complete_end:] = claim_command.payload
     return bytes(out)
+
+
+def _compact_flow_push_subscribe_payload(
+    subscription_id: int,
+    initial_credits: int,
+    max_batch: int,
+    claim_payload: dict[str, Any],
+) -> bytes | None:
+    if (
+        subscription_id <= 0
+        or subscription_id > 0xFFFFFFFFFFFFFFFF
+        or initial_credits < 0
+        or initial_credits > 0xFFFFFFFF
+        or max_batch <= 0
+        or max_batch > 0xFFFFFFFF
+    ):
+        return None
+    claim_copy = dict(claim_payload)
+    claim_copy["limit"] = max_batch
+    claim_copy.setdefault("block_ms", -1)
+    claim_bytes = _compact_flow_claim_due_payload(claim_copy)
+    if claim_bytes is None:
+        return None
+    return (
+        struct.pack(
+            ">BQII",
+            _COMPACT_FLOW_PUSH_SUBSCRIBE_REQUEST,
+            subscription_id,
+            initial_credits,
+            max_batch,
+        )
+        + claim_bytes
+    )
+
+
+def _compact_flow_push_credit_payload(subscription_id: int, grant_credits: int) -> bytes:
+    if subscription_id <= 0 or subscription_id > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("subscription_id must be a positive u64")
+    if grant_credits < 0 or grant_credits > 0xFFFFFFFF:
+        raise ValueError("grant_credits must fit in u32")
+    return struct.pack(">BQI", _COMPACT_FLOW_PUSH_CREDIT_REQUEST, subscription_id, grant_credits)
+
+
+def _compact_flow_push_unsubscribe_payload(subscription_id: int) -> bytes:
+    if subscription_id <= 0 or subscription_id > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("subscription_id must be a positive u64")
+    return struct.pack(">BQ", _COMPACT_FLOW_PUSH_UNSUBSCRIBE_REQUEST, subscription_id)
 
 
 def _compact_flow_complete_many_payload(payload: dict[str, Any]) -> bytes | None:

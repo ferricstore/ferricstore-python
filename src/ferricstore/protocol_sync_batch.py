@@ -53,53 +53,13 @@ from ferricstore.protocol_responses import (
     _ok_scalar,
     _pipeline_pair_list,
 )
+from ferricstore.protocol_push import (
+    _is_complete_and_claim_pair,
+    _try_complete_and_claim_payload,
+    _try_execute_complete_and_claim,
+    _unpack_complete_and_claim_value,
+)
 from ferricstore.protocol_retry import request_may_mutate
-
-
-def _is_complete_and_claim_pair(commands: list[tuple[Any, ...]]) -> bool:
-    if len(commands) != 2 or not commands[0] or not commands[1]:
-        return False
-    first = commands[0][0]
-    second = commands[1][0]
-    if isinstance(first, bytes):
-        first = first.decode("ascii", errors="ignore")
-    if isinstance(second, bytes):
-        second = second.decode("ascii", errors="ignore")
-    return (
-        isinstance(first, str)
-        and isinstance(second, str)
-        and first.upper() == "FLOW.COMPLETE_MANY"
-        and second.upper() == "FLOW.CLAIM_DUE"
-    )
-
-
-def _try_complete_and_claim_payload(
-    host: Any,
-    commands: list[tuple[Any, ...]],
-    protocol_commands: list[ProtocolCommand] | None,
-) -> bytes | None:
-    if not _is_complete_and_claim_pair(commands):
-        return None
-    codecs = getattr(host, "_compact_response_codecs", None)
-    if not isinstance(codecs, dict) or codecs.get(_OP_FLOW_COMPLETE_AND_CLAIM) != (
-        "flow_complete_and_claim_v1"
-    ):
-        return None
-    if protocol_commands is not None and len(protocol_commands) == 2:
-        complete_cmd, claim_cmd = protocol_commands
-    else:
-        complete_cmd = host._build_protocol_command(*commands[0])
-        claim_cmd = host._build_protocol_command(*commands[1])
-    return _compact_complete_and_claim_payload(complete_cmd, claim_cmd)
-
-
-def _unpack_complete_and_claim_value(value: Any) -> tuple[Any, Any]:
-    if not isinstance(value, tuple) or len(value) != 2:
-        raise FerricStoreError(
-            "unexpected FLOW.COMPLETE_AND_CLAIM response payload",
-            raw=value,
-        )
-    return value[0], value[1]
 
 
 class SyncProtocolBatchHost(Protocol):
@@ -721,38 +681,11 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             if prepared_commands is not None
             else None
         )
-        if _is_complete_and_claim_pair(commands):
-            self._ensure_connected()
-            fused_payload = _try_complete_and_claim_payload(self, commands, protocol_commands)
-            if fused_payload is not None:
-                response = request(
-                    _OP_FLOW_COMPLETE_AND_CLAIM,
-                    lane_id,
-                    fused_payload,
-                    _FLAG_CUSTOM_PAYLOAD,
-                )
-                complete_value, claim_value = _unpack_complete_and_claim_value(
-                    self._response_value(response)
-                )
-                if isinstance(complete_value, BaseException):
-                    raise complete_value
-                if isinstance(claim_value, BaseException):
-                    raise claim_value
-                return [complete_value, claim_value]
-
-        flow_many_payloads = self._compact_flow_many_payloads(commands, protocol_commands)
-        if flow_many_payloads is not None:
-            values: list[Any] = []
-            for opcode, payload, count in flow_many_payloads:
-                response = request(
-                    opcode,
-                    lane_id,
-                    payload,
-                    _FLAG_CUSTOM_PAYLOAD,
-                )
-                group_values = self._response_value(response)
-                values.extend(_flow_many_group_values(group_values, count))
-            return values
+        fast_flow = _try_execute_fast_flow_pipeline(
+            self, request, lane_id, commands, protocol_commands
+        )
+        if fast_flow is not None:
+            return fast_flow
 
         compact_payload = self._build_compact_raw_pipeline(
             commands,
@@ -830,6 +763,26 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         )
 
         return [self._batch_item_value(item) for item in values]
+
+
+def _try_execute_fast_flow_pipeline(
+    host: Any,
+    request: Callable[..., ProtocolResponse],
+    lane_id: int,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand] | None,
+) -> list[Any] | None:
+    fused = _try_execute_complete_and_claim(host, request, lane_id, commands, protocol_commands)
+    if fused is not None:
+        return fused
+    flow_many_payloads = host._compact_flow_many_payloads(commands, protocol_commands)
+    if flow_many_payloads is None:
+        return None
+    values: list[Any] = []
+    for opcode, payload, count in flow_many_payloads:
+        response = request(opcode, lane_id, payload, _FLAG_CUSTOM_PAYLOAD)
+        values.extend(_flow_many_group_values(host._response_value(response), count))
+    return values
 
 
 def _submit_commands_on_host(

@@ -16,6 +16,7 @@ from ferricstore.protocol_constants import (
     _HEADER,
     _MAGIC,
     _OP_AUTH,
+    _OP_FLOW_PUSH_BATCH,
     _RESPONSE_VERSION,
     ProtocolResponse,
 )
@@ -54,6 +55,8 @@ class AsyncProtocolResponseMixin:
 
         async def _enqueue_event(self, event: Any) -> None: ...
 
+        def _dispatch_push_batch(self, value: Any) -> None: ...
+
         def _notify_idle_if_needed(self) -> None: ...
 
         def _pending_request_budget(self) -> Any: ...
@@ -74,7 +77,10 @@ class AsyncProtocolResponseMixin:
                 response = await self._recv_response(reader)
                 self._last_activity = time.monotonic()
                 if response.request_id == 0:
-                    await self._enqueue_event(response.value)
+                    if response.opcode == _OP_FLOW_PUSH_BATCH:
+                        self._dispatch_push_batch(response.value)
+                    else:
+                        await self._enqueue_event(response.value)
                     continue
                 future = self._pending.pop(response.request_id, None)
                 client_trace = self._pending_traces.pop(response.request_id, None)
@@ -124,7 +130,10 @@ class AsyncProtocolResponseMixin:
             if response.request_id == request_id:
                 return response
             if response.request_id == 0:
-                await self._enqueue_event(response.value)
+                if response.opcode == _OP_FLOW_PUSH_BATCH:
+                    self._dispatch_push_batch(response.value)
+                else:
+                    await self._enqueue_event(response.value)
                 continue
             raise FerricStoreError(
                 "protocol response request_id mismatch: "
