@@ -315,7 +315,7 @@ class DrainProgress:
 
     def __init__(self) -> None:
         self.released = 0
-        self._error: Exception | None = None
+        self._errors: list[Exception] = []
 
     def release_waiting(self, drain: WorkerDrain, client: Any) -> None:
         """Hand back the jobs whose handler has not started."""
@@ -340,11 +340,11 @@ class DrainProgress:
                 self.failed(exc)
 
     def failed(self, error: Exception) -> None:
-        self._error = self._error or error
+        self._errors.append(error)
 
     def raise_if_failed(self) -> None:
-        if self._error is not None:
-            raise self._error
+        if self._errors:
+            raise self._errors[0]
 
 
 class AsyncDrainHost(Protocol):
