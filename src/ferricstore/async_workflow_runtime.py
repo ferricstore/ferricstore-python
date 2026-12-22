@@ -67,8 +67,6 @@ from ferricstore.types import (
 from ferricstore.worker_core import (
     AsyncWorkerInvocationTracker,
     CloseDeadline,
-    CloseTimeoutError,
-    raise_task_errors,
     task_terminal_error,
     validate_worker_idle_timing,
 )
@@ -76,8 +74,8 @@ from ferricstore.worker_drain import (
     DEFAULT_DRAIN_TIMEOUT_S,
     HeldJobs,
     WorkerDrain,
+    drain_async_worker,
     release_held_async,
-    settle_each_async,
 )
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
@@ -576,18 +574,14 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         and the other Flows released.
         """
         deadline = CloseDeadline.start(timeout)
-        message = "async workflow drain timed out"
         self._drain.begin(reason)
         self.stop()
         if asyncio.current_task() in self._tasks:
             return self._totals
-        try:
-            await deadline.wait_tasks(self._tasks, message)
-            await self._invocations.wait_for_idle(deadline, message)
-        except CloseTimeoutError:
-            await settle_each_async(self._drain.take_all(), self._settle_drained)
-            return self._totals
-        raise_task_errors(self._tasks)
+        progress = await drain_async_worker(self, self._tasks, deadline)
+        handed_back = AsyncWorkflowWorkerResult(released=progress.released)
+        self._totals = self._merge(self._totals, handed_back)
+        progress.raise_if_failed()
         return self._totals
 
     async def _settle_drained(self, held: HeldJobs) -> None:

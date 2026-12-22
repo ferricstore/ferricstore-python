@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Protocol, cast
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from typing import Final, Protocol, cast
 
 from ferricstore.client_core import FlowClient
 from ferricstore.lifecycle_core import SyncCloseTaskRegistry
@@ -15,8 +15,10 @@ from ferricstore.worker_core import (
     WorkerInvocationTracker,
     WorkerTerminalState,
 )
-from ferricstore.worker_drain import HeldJobs, WorkerDrain, settle_each
+from ferricstore.worker_drain import DrainProgress, HeldJobs, WorkerDrain
 from ferricstore.worker_models import QueueFlowWorkerResult
+
+_DRAIN_TIMED_OUT: Final = "worker drain timed out"
 
 
 class QueueWorkerRunLifecycleHost(Protocol):
@@ -279,25 +281,32 @@ class QueueWorkerDrainHost(QueueWorkerRunLifecycleHost, Protocol):
 
 def wait_for_worker(self: QueueWorkerRunLifecycleHost, deadline: CloseDeadline) -> None:
     """Wait for a stopped worker's loop and calls to end."""
-    message = "worker drain timed out"
     threads = self._run_gate.synchronized(
         lambda: [thread for thread in (self._thread, self._active_thread) if thread is not None]
     )
     for thread in dict.fromkeys(threads):
-        deadline.join_thread(thread, message)
-    self._invocations.wait_for_idle(deadline, message)
+        deadline.join_thread(thread, _DRAIN_TIMED_OUT)
+    self._invocations.wait_for_idle(deadline, _DRAIN_TIMED_OUT)
 
 
-def _hold_claimed_ahead(self: QueueWorkerDrainHost) -> None:
-    """Hold what was claimed ahead and still waits behind a running handler.
+def _release_claimed_ahead(
+    self: QueueWorkerDrainHost, deadline: CloseDeadline, progress: DrainProgress
+) -> None:
+    """Hand back what was claimed ahead, and claims still open as they answer.
 
-    The worker's thread may take such a batch at the same moment. It then hands
-    it back too, and the second release finds the lease gone.
+    A running handler keeps the worker's thread from them. The thread waits for
+    these claims before it ends, so waiting for them here takes no longer.
     """
-    for pending in tuple(self._pending_claims):
-        future = pending.future
-        if future.done() and not future.cancelled() and future.exception() is None:
-            self._drain.hold(future.result())
+    claims = {pending.future: pending for pending in tuple(self._pending_claims)}
+    while claims:
+        done, _open = wait(
+            claims, deadline.remaining(_DRAIN_TIMED_OUT), return_when=FIRST_COMPLETED
+        )
+        for future in done:
+            pending = claims.pop(future)
+            if not future.cancelled() and future.exception() is None:
+                pending.hold(self._drain)
+        progress.release_waiting(self._drain, self.client)
 
 
 def drain_queue_worker(
@@ -308,20 +317,26 @@ def drain_queue_worker(
     self.stop()
     if threading.current_thread() is self._active_thread:
         return self._totals
+    progress = DrainProgress()
+    progress.release_waiting(self._drain, self.client)
     try:
+        _release_claimed_ahead(self, deadline, progress)
         wait_for_worker(self, deadline)
         result = self._drain_pending_completions(block=True, deadline=deadline)
         self._totals = self._merge_results(self._totals, result)
+        self._terminal_state.raise_if_failed()
     except CloseTimeoutError:
-        _hold_claimed_ahead(self)
 
         def settle(held: HeldJobs) -> None:
             result = self._finish_batch(_HandledBatch.of(held, held.outcomes), self.client)
             self._totals = self._merge_results(self._totals, result)
 
-        settle_each(self._drain.take_all(), settle)
-        return self._totals
-    self._terminal_state.raise_if_failed()
+        progress.settle(self._drain, settle)
+    finally:
+        self._totals = self._merge_results(
+            self._totals, QueueFlowWorkerResult(released=progress.released)
+        )
+    progress.raise_if_failed()
     return self._totals
 
 

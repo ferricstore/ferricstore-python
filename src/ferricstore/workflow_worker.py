@@ -34,10 +34,10 @@ from ferricstore.worker_core import (
 )
 from ferricstore.worker_drain import (
     DEFAULT_DRAIN_TIMEOUT_S,
+    DrainProgress,
     HeldJobs,
     WorkerDrain,
     release_held,
-    settle_each,
 )
 from ferricstore.worker_execution import wait_for_worker
 from ferricstore.workflow_execution import apply_taken_batch
@@ -286,10 +286,13 @@ class WorkflowWorker:
         self.stop()
         if threading.current_thread() is self._active_thread:
             return self._totals
+        progress = DrainProgress()
+        progress.release_waiting(self._drain, self.workflow.client)
         try:
             wait_for_worker(self, deadline)
             result = self._drain_pending_applies(block=True, deadline=deadline)
             self._totals = self._merge_results(self._totals, result)
+            self._terminal_state.raise_if_failed()
         except CloseTimeoutError:
 
             def settle(held: HeldJobs) -> None:
@@ -298,9 +301,12 @@ class WorkflowWorker:
                     self._totals, WorkflowWorkerResult(applied=applied, released=released)
                 )
 
-            settle_each(self._drain.take_all(), settle)
-            return self._totals
-        self._terminal_state.raise_if_failed()
+            progress.settle(self._drain, settle)
+        finally:
+            self._totals = self._merge_results(
+                self._totals, WorkflowWorkerResult(released=progress.released)
+            )
+        progress.raise_if_failed()
         return self._totals
 
     def close(self, timeout: float | None = 5.0) -> WorkflowWorkerResult:
@@ -393,13 +399,14 @@ class WorkflowWorker:
 
         claimed = len(jobs)
         result = self._merge_results(result, WorkflowWorkerResult(claimed=claimed))
-        if self._apply_executor is not None and not self.workflow._states[state_name].return_record:
+        executor = self._executor_for(state_name)
+        if executor is not None:
             while len(self._pending_applies) >= self.apply_async_depth:
                 result = self._merge_results(
                     result, self._drain_pending_applies(block=True, limit=1)
                 )
             self._pending_applies.append(
-                self._apply_executor.submit(
+                executor.submit(
                     self._handle_held,
                     self._drain.hold(jobs, state_name),
                 )
@@ -433,16 +440,14 @@ class WorkflowWorker:
         result = self._merge_results(result, WorkflowWorkerResult(claimed=len(jobs)))
 
         for held in self._drain.hold_states(self._group_jobs_by_run_state(jobs)):
-            if (
-                self._apply_executor is not None
-                and not self.workflow._states[held.state_name].return_record
-            ):
+            executor = self._executor_for(held.state_name)
+            if executor is not None:
                 while len(self._pending_applies) >= self.apply_async_depth:
                     result = self._merge_results(
                         result, self._drain_pending_applies(block=True, limit=1)
                     )
                 self._pending_applies.append(
-                    self._apply_executor.submit(
+                    executor.submit(
                         self._handle_held,
                         held,
                     )
@@ -451,6 +456,12 @@ class WorkflowWorker:
                 result = self._merge_results(result, self._handle_held(held))
 
         return result
+
+    def _executor_for(self, state_name: str) -> ThreadPoolExecutor | None:
+        """What runs the batch apart, unless a drain hands it back right here."""
+        if self._drain.draining or self.workflow._states[state_name].return_record:
+            return None
+        return self._apply_executor
 
     def _handle_held(self, held: HeldJobs) -> WorkflowWorkerResult:
         """Handle claimed jobs, and hand back those a drain kept from starting."""

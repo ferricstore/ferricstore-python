@@ -573,3 +573,184 @@ def test_one_batch_that_fails_does_not_keep_a_drain_from_the_others() -> None:
         await workflow.close()
 
     asyncio.run(scenario())
+
+
+class ClaimAheadClient(FakeClient):
+    """Answers claims made ahead at once, or when ``answer`` is called."""
+
+    def __init__(self, *batches: list[str], hold_from: int | None = None) -> None:
+        super().__init__(*batches)
+        self.hold_from = hold_from
+        self.waiting: list[Future[list[ClaimedFlow]]] = []
+        self.asked = 0
+
+    def claim_flows_future(self, type: str, **kwargs: Any) -> Future[list[ClaimedFlow]]:
+        future: Future[list[ClaimedFlow]] = Future()
+        if self.hold_from is not None and self.asked >= self.hold_from:
+            self.waiting.append(future)
+        else:
+            future.set_result(self.claim_flows(type))
+        self.asked += 1
+        return future
+
+    def answer(self) -> None:
+        for future in self.waiting:
+            future.set_result(self.claim_flows("t"))
+
+
+class Draining:
+    """A drain on its own thread, so that a test can look while it waits."""
+
+    def __init__(self, worker: Any, timeout: float = 5) -> None:
+        self.result: Any = None
+        self.thread = threading.Thread(target=self._run, args=(worker, timeout))
+        self.thread.start()
+
+    def _run(self, worker: Any, timeout: float) -> None:
+        self.result = worker.drain(timeout=timeout)
+
+    def finish(self) -> Any:
+        self.thread.join(5)
+        assert not self.thread.is_alive()
+        return self.result
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_drain_releases_what_did_not_start_while_a_handler_still_runs(
+    concurrency: int, gate: threading.Event
+) -> None:
+    client = FakeClient(["a", "b", "c", "d"])
+    worker = queue_worker(client, concurrency=concurrency)
+    started: list[str] = []
+
+    def handler(held: Any) -> None:
+        started.append(held.id)
+        gate.wait(5)
+
+    worker.start(handler)
+    wait_until(lambda: len(started) == concurrency)
+    draining = Draining(worker)
+    wait_until(lambda: len(client.released) == 4 - concurrency)
+    assert client.completed == []
+    gate.set()
+    result = draining.finish()
+    assert (result.completed, result.released) == (concurrency, 4 - concurrency)
+    assert len(client.released) == 4 - concurrency
+    assert sorted(client.completed) == sorted(started)
+    worker.close()
+
+
+@pytest.mark.parametrize("held_back", [False, True])
+def test_drain_releases_a_batch_claimed_ahead_once(held_back: bool, gate: threading.Event) -> None:
+    client = ClaimAheadClient(["a"], ["b"], hold_from=1 if held_back else None)
+    worker = queue_worker(client, claim_prefetch=2, block_ms=10)
+    running = threading.Event()
+
+    def handler(held: Any) -> None:
+        running.set()
+        gate.wait(5)
+
+    worker.start(handler)
+    assert running.wait(5)
+    draining = Draining(worker)
+    if held_back:
+        time.sleep(0.02)
+        assert client.released == []
+        client.answer()
+    wait_until(lambda: released_ids(client) == ["b"])
+    assert client.completed == []
+    gate.set()
+    assert draining.finish().released == 1
+    worker.close()
+    assert released_ids(client) == ["b"], "the batch was handed back twice"
+    assert client.completed == ["a"]
+
+
+def test_a_batch_claimed_ahead_and_released_in_time_is_not_released_again(
+    gate: threading.Event,
+) -> None:
+    client = ClaimAheadClient(["a"], ["b"])
+    worker = queue_worker(client, claim_prefetch=2, block_ms=10)
+    running = threading.Event()
+
+    def handler(held: Any) -> None:
+        running.set()
+        gate.wait(5)
+
+    worker.start(handler)
+    assert running.wait(5)
+    assert worker.drain(timeout=0.05).released == 2
+    gate.set()
+    worker.close()
+    assert released_ids(client) == ["a", "b"]
+
+
+@pytest.mark.parametrize("apply_async_depth", [0, 1])
+def test_a_workflow_worker_releases_other_states_while_a_handler_still_runs(
+    apply_async_depth: int, gate: threading.Event
+) -> None:
+    client = FakeClient()
+    two_states(client)
+    workflow = FlowWorkflow(client, type="t")  # type: ignore[arg-type]
+    running = threading.Event()
+
+    def handler(ctx: Any) -> Any:
+        running.set()
+        gate.wait(5)
+        return complete()
+
+    for name in ("queued", "ready"):
+        workflow.state(name, claim_payload=False, claim_record=False)(handler)
+    worker = WorkflowWorker(
+        workflow, idle_sleep_s=0.001, block_ms=10, apply_async_depth=apply_async_depth
+    )
+    worker.start()
+    assert running.wait(5)
+    draining = Draining(worker)
+    wait_until(lambda: released_ids(client) == ["b", "c"])
+    assert client.completed == []
+    gate.set()
+    result = draining.finish()
+    assert (result.applied, result.released) == (1, 2)
+    worker.close()
+    assert released_ids(client) == ["b", "c"]
+    assert client.completed == ["a"]
+
+
+@pytest.mark.parametrize("kind", ["queue", "workflow"])
+def test_an_async_drain_releases_what_did_not_start_while_a_handler_still_runs(kind: str) -> None:
+    async def scenario() -> None:
+        client = AsyncFakeClient(["a", "b", "c"])
+        running = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def handler(held: Any) -> Any:
+            running.set()
+            await gate.wait()
+            return complete() if kind == "workflow" else None
+
+        worker: Any
+        if kind == "queue":
+            worker = async_worker(client, concurrency=1)
+            worker.start(handler)
+        else:
+            worker = AsyncWorkflow(
+                client, type="t", concurrency=1, idle_sleep_s=0.001, claim_payload=False
+            )
+            worker.state("queued")(handler)
+            worker.start_workers()
+        await asyncio.wait_for(running.wait(), 5)
+        draining = asyncio.create_task(worker.drain(timeout=5))
+        for _ in range(1000):
+            if client.released:
+                break
+            await asyncio.sleep(0.001)
+        assert released_ids(client) == ["b", "c"]
+        assert client.completed == []
+        gate.set()
+        assert (await draining).released == 2
+        assert client.completed == ["a"]
+        assert released_ids(client) == ["b", "c"]
+        await worker.close()
+
+    asyncio.run(scenario())

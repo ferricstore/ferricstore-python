@@ -5,14 +5,14 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from ferricstore.batch_core import run_sync_fanout_on_executor
 from ferricstore.client_core import FlowClient
 from ferricstore.worker_completion import FlowJob, _HandledBatch
 from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
-from ferricstore.worker_drain import WorkerDrain
+from ferricstore.worker_drain import HeldJobs, WorkerDrain
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 FlowHandler = Callable[[FlowJob], Any]
@@ -26,6 +26,15 @@ class _PendingClaim:
     partition_keys: list[str | bytes] | None
     handler: FlowHandler | FlowBatchHandler
     batch_handler: bool
+    held: HeldJobs | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def hold(self, drain: WorkerDrain) -> HeldJobs:
+        """Hold what the claim answered, once for the worker and a drain together."""
+        with self._lock:
+            if self.held is None:
+                self.held = drain.hold(self.future.result())
+            return self.held
 
 
 class SyncWorkerClaimMixin:
@@ -336,7 +345,7 @@ class SyncWorkerClaimMixin:
         held = self._drain.hold(jobs)
 
         def run_one(index: int) -> None:
-            if self._drain.draining:
+            if not held.start(index):
                 return
             try:
                 held.answer(index, (True, handler(jobs[index])))
@@ -365,9 +374,9 @@ class SyncWorkerClaimMixin:
         handler: FlowBatchHandler,
     ) -> _HandledBatch:
         held = self._drain.hold(jobs)
-        if not self._drain.draining:
+        if held.start_all():
             try:
-                held.answer_all((True, handler(jobs)))
+                held.answer_all((True, handler(list(jobs))))
             except Exception as exc:
                 held.answer_all((False, exc))
             except BaseException:

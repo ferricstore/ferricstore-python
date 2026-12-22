@@ -10,7 +10,7 @@ from ferricstore.errors import FerricStoreError
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan
 from ferricstore.types import ClaimedFlow, FencedItem, FlowRecord
 from ferricstore.worker_core import validate_many_result
-from ferricstore.worker_drain import UNFINISHED, HeldJobs, release_held
+from ferricstore.worker_drain import HeldJobs, is_finished, release_held
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_mutations import complete_mutation_options
 from ferricstore.workflow_types import (
@@ -211,7 +211,7 @@ def handle_known_state_batch(
     first_outcome: Outcome | None = None
 
     for idx, job in enumerate(jobs):
-        if held is not None and held.drain.draining:
+        if held is not None and not held.start(idx):
             break
         ctx = self.context(job, state_name)
         try:
@@ -250,7 +250,7 @@ def handle_known_state_batch(
         outcomes = held.settle()
         if outcomes is None:
             return [] if materialize else 0
-        jobs = held[: sum(outcome is not UNFINISHED for outcome in outcomes)]
+        jobs = held[: sum(map(is_finished, outcomes))]
         if not jobs:
             return [] if materialize else 0
 
@@ -345,7 +345,7 @@ def apply_taken_batch(self: WorkflowExecutionHost, held: HeldJobs) -> tuple[int,
     applied = 0
     error: BaseException | None = None
     for job, outcome in zip(held, held.outcomes, strict=True):
-        if outcome is UNFINISHED:
+        if not is_finished(outcome):
             continue
         try:
             if isinstance(outcome, AppliedWorkflowStep):

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, cast
+from collections.abc import Callable, Mapping, Sequence
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from ferricstore.batch_core import BatchValueMatcher
 from ferricstore.config_validation import validate_release_reason
 from ferricstore.flow_release import released_count
 from ferricstore.types import ClaimedFlow, FlowRecord
+from ferricstore.worker_core import (
+    AsyncWorkerInvocationTracker,
+    CloseDeadline,
+    CloseTimeoutError,
+    raise_task_errors,
+)
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
 
 if TYPE_CHECKING:
@@ -22,19 +29,24 @@ DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 HeldJob = ClaimedFlow | FlowRecord
 
 
-class _Unfinished:
-    def __repr__(self) -> str:
-        return "UNFINISHED"
+class _Unfinished(Enum):
+    """What stands for a job's outcome until its handler answers."""
+
+    WAITING = "waiting"
+    RUNNING = "running"
+    HANDED_BACK = "handed back"
 
 
-UNFINISHED: Final = _Unfinished()
+def is_finished(outcome: Any) -> bool:
+    return not isinstance(outcome, _Unfinished)
 
 
 class HeldJobs(list[HeldJob]):
     """Jobs claimed together, with what their handler answered for each.
 
-    One side settles them, once: the worker when its handlers are done, or a
-    drain that ran out of time. The other side then leaves them alone.
+    A drain hands back at once those whose handler has not started. One side
+    settles the others, once: the worker when its handlers are done, or a drain
+    that ran out of time. The other side then leaves them alone.
     """
 
     def __init__(self, drain: WorkerDrain, jobs: Sequence[HeldJob], state_name: str = "") -> None:
@@ -42,11 +54,39 @@ class HeldJobs(list[HeldJob]):
         self.drain = drain
         self.state_name = state_name
         # Handlers answer here, late ones too; ``outcomes`` is what was settled.
-        self._answers: list[Any] = [UNFINISHED] * len(self)
+        self._answers: list[Any] = [_Unfinished.WAITING] * len(self)
         self.outcomes: list[Any] = []
         self.tasks: set[asyncio.Task[Any]] = set()
         self.settled = False
         self.taken = False
+
+    def start(self, index: int) -> bool:
+        """Whether the job's handler may start."""
+        with self.drain.lock:
+            if self.drain.draining or self.settled:
+                return False
+            self._answers[index] = _Unfinished.RUNNING
+            return True
+
+    def start_all(self) -> bool:
+        """Whether the one handler for all the jobs may start."""
+        with self.drain.lock:
+            if self.drain.draining or self.settled:
+                return False
+            self.answer_all(_Unfinished.RUNNING)
+            return True
+
+    def hand_back_waiting(self) -> list[HeldJob]:
+        """The jobs whose handler never started, now the drain's to release.
+
+        The caller holds the drain's lock.
+        """
+        waiting: list[HeldJob] = []
+        for index, job in enumerate(self):
+            if self._answers[index] is _Unfinished.WAITING:
+                self._answers[index] = _Unfinished.HANDED_BACK
+                waiting.append(job)
+        return waiting
 
     def answer(self, index: int, outcome: Any) -> None:
         self._answers[index] = outcome
@@ -72,16 +112,18 @@ class HeldJobs(list[HeldJob]):
         return [
             (job, handed_back)
             for job, outcome in zip(self, self.outcomes, strict=True)
-            if outcome is UNFINISHED
+            if outcome is _Unfinished.WAITING or outcome is _Unfinished.RUNNING
         ]
 
     async def run(self, index: int, operation: Callable[[Any], Any]) -> None:
         """Run one async handler, which a drain that ran out of time cancels."""
-        await self._run(operation, self[index], lambda outcome: self.answer(index, outcome))
+        if self.start(index):
+            await self._run(operation, self[index], lambda outcome: self.answer(index, outcome))
 
     async def run_whole(self, operation: Callable[[Any], Any]) -> None:
         """Run one async handler for all the jobs together."""
-        await self._run(operation, self, self.answer_all)
+        if self.start_all():
+            await self._run(operation, self, self.answer_all)
 
     async def _run(
         self,
@@ -91,8 +133,6 @@ class HeldJobs(list[HeldJob]):
     ) -> None:
         import asyncio
 
-        if self.drain.draining:
-            return
         task = asyncio.current_task()
         if task is not None:
             self.tasks.add(task)
@@ -140,14 +180,28 @@ class WorkerDrain:
             self._held.clear()
 
     def hold(self, jobs: Sequence[HeldJob], state_name: str = "") -> HeldJobs:
+        """Hold jobs claimed together, unless they were held as they were claimed ahead."""
+        if isinstance(jobs, HeldJobs):
+            return jobs
         held = HeldJobs(self, jobs, state_name)
-        with self.lock:
-            self._held[id(held)] = held
+        if held:
+            with self.lock:
+                self._held[id(held)] = held
         return held
 
     def hold_states(self, grouped: Mapping[str, Sequence[HeldJob]]) -> list[HeldJobs]:
         """Hold every state's jobs before the first of them runs."""
         return [self.hold(jobs, state_name) for state_name, jobs in grouped.items()]
+
+    def hand_back_waiting(self) -> list[tuple[HeldJob, Release]]:
+        """Every job whose handler never started, now the caller's to release."""
+        handed_back = Release(reason=self.reason)
+        with self.lock:
+            return [
+                (job, handed_back)
+                for held in self._held.values()
+                for job in held.hand_back_waiting()
+            ]
 
     def forget(self, held: HeldJobs) -> None:
         self._held.pop(id(held), None)
@@ -159,38 +213,12 @@ class WorkerDrain:
         return [held for held in batches if held.take()]
 
 
-def settle_each(batches: Sequence[HeldJobs], settle: Callable[[HeldJobs], None]) -> None:
-    """Settle every batch, and only then raise what the first failure was."""
-    error: Exception | None = None
-    for held in batches:
-        try:
-            settle(held)
-        except Exception as exc:
-            error = error or exc
-    if error is not None:
-        raise error
-
-
-async def settle_each_async(
-    batches: Sequence[HeldJobs], settle: Callable[[HeldJobs], Awaitable[None]]
-) -> None:
-    """Async counterpart to :func:`settle_each`."""
-    error: Exception | None = None
-    for held in batches:
-        try:
-            await settle(held)
-        except Exception as exc:
-            error = error or exc
-    if error is not None:
-        raise error
-
-
 def finished_jobs(held: HeldJobs) -> tuple[list[HeldJob], list[Any]]:
     """The settled jobs a handler answered, with their outcomes."""
     finished = [
         (job, outcome)
         for job, outcome in zip(held, held.outcomes, strict=True)
-        if outcome is not UNFINISHED
+        if is_finished(outcome)
     ]
     return [job for job, _outcome in finished], [outcome for _job, outcome in finished]
 
@@ -211,7 +239,7 @@ class HandledOutcomes:
         self.released.extend(held.unfinished())
         matcher: BatchValueMatcher | None = None
         for job, outcome in zip(held, outcomes, strict=True):
-            if outcome is UNFINISHED:
+            if not is_finished(outcome):
                 continue
             succeeded, value = outcome
             if not succeeded:
@@ -274,15 +302,87 @@ async def release_held_async(client: Any, released: Sequence[tuple[HeldJob, Rele
     return count
 
 
+class DrainProgress:
+    """What one drain has released itself, and the first thing that went wrong.
+
+    A failure waits until every batch had its turn.
+    """
+
+    def __init__(self) -> None:
+        self.released = 0
+        self._error: Exception | None = None
+
+    def release_waiting(self, drain: WorkerDrain, client: Any) -> None:
+        """Hand back the jobs whose handler has not started."""
+        try:
+            self.released += release_held(client, drain.hand_back_waiting())
+        except Exception as exc:
+            self.failed(exc)
+
+    async def release_waiting_async(self, drain: WorkerDrain, client: Any) -> None:
+        """Async counterpart to :meth:`release_waiting`."""
+        try:
+            self.released += await release_held_async(client, drain.hand_back_waiting())
+        except Exception as exc:
+            self.failed(exc)
+
+    def settle(self, drain: WorkerDrain, settle: Callable[[HeldJobs], None]) -> None:
+        """Settle every batch still with its handlers."""
+        for held in drain.take_all():
+            try:
+                settle(held)
+            except Exception as exc:
+                self.failed(exc)
+
+    def failed(self, error: Exception) -> None:
+        self._error = self._error or error
+
+    def raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+
+class AsyncDrainHost(Protocol):
+    """What a drain needs of an async worker."""
+
+    client: Any
+    _drain: WorkerDrain
+    _invocations: AsyncWorkerInvocationTracker
+
+    async def _settle_drained(self, held: HeldJobs) -> None: ...
+
+
+async def drain_async_worker(
+    self: AsyncDrainHost, tasks: list[asyncio.Task[Any]], deadline: CloseDeadline
+) -> DrainProgress:
+    """Hand back what has not started, wait for the rest, and settle it out of time."""
+    message = "async worker drain timed out"
+    progress = DrainProgress()
+    await progress.release_waiting_async(self._drain, self.client)
+    try:
+        await deadline.wait_tasks(tasks, message)
+        await self._invocations.wait_for_idle(deadline, message)
+        raise_task_errors(tasks)
+    except CloseTimeoutError:
+        for held in self._drain.take_all():
+            try:
+                await self._settle_drained(held)
+            except Exception as exc:
+                progress.failed(exc)
+    except Exception as exc:
+        progress.failed(exc)
+    return progress
+
+
 __all__ = [
     "DEFAULT_DRAIN_TIMEOUT_S",
-    "UNFINISHED",
+    "DrainProgress",
     "HandledOutcomes",
     "HeldJobs",
     "WorkerDrain",
+    "drain_async_worker",
     "finished_jobs",
+    "is_finished",
     "release_held",
     "release_held_async",
-    "settle_each",
-    "settle_each_async",
 ]

@@ -490,7 +490,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             pending = self._take_pending_claim(block=True)
             if pending is None:
                 break
-            jobs = pending.future.result()
+            jobs = pending.hold(self._drain)
             result = self._merge_results(result, QueueFlowWorkerResult(claim_calls=1))
             if jobs:
                 result = self._process_claimed_jobs(
@@ -689,7 +689,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         if pending is None:
             return result
 
-        jobs = pending.future.result()
+        jobs = pending.hold(self._drain)
         result = self._merge_results(result, QueueFlowWorkerResult(claim_calls=1))
         if not jobs:
             self._cool_claim_keys(
