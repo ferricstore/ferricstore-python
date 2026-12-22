@@ -40,6 +40,7 @@ _FLOW_POSITIONAL_PARTITION_COMMANDS = frozenset(
         "FLOW.COMPLETE_MANY",
         "FLOW.CREATE_MANY",
         "FLOW.FAIL_MANY",
+        "FLOW.RELEASE_MANY",
         "FLOW.RETRY_MANY",
         "FLOW.TRANSITION_MANY",
     }
@@ -61,6 +62,7 @@ _FLOW_STATE_ID_COMMANDS = frozenset(
         "FLOW.GET",
         "FLOW.GOVERNANCE.LEDGER",
         "FLOW.HISTORY",
+        "FLOW.RELEASE",
         "FLOW.RETRY",
         "FLOW.REWIND",
         "FLOW.SIGNAL",
@@ -135,6 +137,7 @@ _FLOW_OPTION_STARTS = {
     "FLOW.INFO": 1,
     "FLOW.LIMIT.LIST": 0,
     "FLOW.RECLAIM": 1,
+    "FLOW.RELEASE": 2,
     "FLOW.RETRY": 2,
     "FLOW.REWIND": 1,
     "FLOW.RUN_STEPS_MANY": 0,

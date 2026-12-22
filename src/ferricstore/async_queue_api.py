@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any
+from typing import Any, cast
 
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_ownership import (
@@ -59,6 +59,7 @@ from ferricstore.worker_core import (
     CloseDeadline,
     validate_worker_idle_timing,
 )
+from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 
@@ -262,6 +263,19 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
     def stop(self) -> None:
         for worker in self._workers:
             worker.stop()
+
+    async def drain(
+        self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
+    ) -> list[QueueFlowWorkerResult]:
+        """Drain every worker together: see :meth:`AsyncQueueFlowWorker.drain`."""
+        results = await asyncio.gather(
+            *(worker.drain(timeout, reason=reason) for worker in self._workers),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return cast(list[QueueFlowWorkerResult], results)
 
     async def close(self, timeout: float | None = 5.0) -> None:
         deadline = CloseDeadline.start(timeout)

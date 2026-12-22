@@ -50,6 +50,24 @@ def validate_optional_policy_generation(value: object | None) -> int | None:
     )
 
 
+def validate_optional_max_releases(value: object | None) -> int | None:
+    """Validate how many releases a Flow may take before one counts as a retry."""
+    if value is None:
+        return None
+    return validate_bounded_nonnegative_int(value, name="max_releases", maximum=1_000_000)
+
+
+def validate_release_reason(value: object | None) -> str | None:
+    """Validate the short text a release leaves in a Flow's history."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("reason must be a string")
+    if not 1 <= len(value.encode("utf-8")) <= 64:
+        raise ValueError("reason must be 1 to 64 bytes")
+    return value
+
+
 def normalize_optional_max_active_ms(value: object | None) -> int | str | None:
     """Normalize FerricFlow's positive duration-or-infinity contract."""
     if value is None:

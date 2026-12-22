@@ -57,6 +57,7 @@ from ferricstore.workflow_types import (
     Fail,
     Handler,
     Outcome,
+    Release,
     Retry,
     StateConfig,
     Transition,
@@ -600,9 +601,9 @@ class Workflow(_WorkflowProducerMixin):
 
     @staticmethod
     def _merge_governance_attributes(outcome: Any, attributes: dict[str, Any]) -> Outcome:
-        if not isinstance(outcome, (Transition, Complete, Retry, Fail)):
+        if not isinstance(outcome, (Transition, Complete, Retry, Fail, Release)):
             outcome = complete(result=outcome)
-        if not attributes:
+        if not attributes or isinstance(outcome, Release):
             return cast(Outcome, outcome)
         merged = dict(outcome.attributes_merge or {})
         merged.update(attributes)

@@ -419,6 +419,21 @@ client.retry(
 )
 ```
 
+## `release`
+
+Hands a claimed job back with no attempt spent (ferricstore2 0.2.11+).
+`release_many(partition_key, jobs, ...)` does it for a batch.
+
+```python
+client.release(
+    job.id,
+    lease_token=job.lease_token,
+    fencing_token=job.fencing_token,
+    partition_key=job.partition_key,
+    reason="spot",
+)
+```
+
 ## `fail`
 
 Closes a flow as failed.

@@ -14,6 +14,7 @@ from ferricstore.async_client_management import _AsyncClientManagementMixin
 from ferricstore.async_client_mutations import _AsyncClientMutationsMixin
 from ferricstore.async_client_producer import _AsyncClientProducerMixin
 from ferricstore.async_client_queries import _AsyncClientQueriesMixin
+from ferricstore.async_client_releases import _AsyncClientReleasesMixin
 from ferricstore.async_client_schedules import _AsyncClientSchedulesMixin
 from ferricstore.async_client_sessions import (
     AsyncCommandPipeline,
@@ -475,6 +476,7 @@ class AsyncFlowClient(
     _AsyncClientProducerMixin,
     _AsyncClientClaimsMixin,
     _AsyncClientMutationsMixin,
+    _AsyncClientReleasesMixin,
     _AsyncClientQueriesMixin,
     _AsyncClientSchedulesMixin,
     _AsyncClientEffectsMixin,

@@ -52,6 +52,44 @@ Long timers do not require a different worker. FerricStore may hibernate
 far-future `run_at_ms` flows out of hot memory; normal workers promote and claim
 them when due.
 
+## Shutting Down
+
+`drain()` stops a worker and hands back what it does not finish, so another
+worker takes it at once instead of after the lease:
+
+```python
+import signal
+import threading
+
+stopping = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+
+worker.start(handler)
+stopping.wait()
+worker.drain(timeout=25, reason="deploy")
+worker.close()
+```
+
+* No more Flows are claimed.
+* Claimed Flows whose handler has not started are released at once.
+* Running handlers may finish until `timeout` (25 seconds by default, under the
+  30 that Kubernetes gives).
+* After that, finished Flows are settled and the others are released. An async
+  handler is cancelled. Python cannot stop a thread, so a sync handler runs on,
+  but nothing it still sends for its Flow is taken.
+
+A release spends no attempt. `drain()` returns the worker's totals, with the
+Flows handed back in `released`, and the worker can be started again.
+`queue.worker()` and `workflow.worker()` have it, and so do the async queue and
+workflow, where it is awaited. The `Worker` loop above only has `stop()`.
+
+It needs ferricstore2 0.2.11 or newer. Another server refuses the release:
+`drain()` then raises after it settled what was finished, and the other Flows
+wait for their lease to end.
+
+A handler hands its own Flow back with `return release(reason="spot")`, see
+[Retry and Errors](retry.md#handing-a-flow-back).
+
 ## Production Notes
 
 Use multiple worker processes for parallelism. Partition keys decide ordering:
@@ -72,7 +110,7 @@ Production checklist:
 | Idle queues | Set `block_ms=1000-5000` instead of aggressive local polling. |
 | Many partitions | Start with `claim_partition_batch_size=16`; increase if claim batches are underfilled. |
 | Payloads | Use `claim_values` and `value_max_bytes` instead of hydrating everything. |
-| Shutdown | Call `stop()`, `join()`, then `close()` to flush completions. |
+| Shutdown | Call `drain()`, then `close()`. Before ferricstore2 0.2.11: `stop()`, `join()`, then `close()`. |
 | Metrics | Count claimed, completed, retried, failed, empty claims, and handler latency. |
 
 For the full production checklist, see [Production Readiness](production.md).

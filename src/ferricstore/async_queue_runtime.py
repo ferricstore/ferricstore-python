@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -24,7 +25,7 @@ from ferricstore.async_worker_completion import (
     AsyncWorkerCompletionMixin,
     _AsyncHandledBatch,
 )
-from ferricstore.batch_core import BatchValueMatcher, run_async_fanout
+from ferricstore.batch_core import run_async_fanout
 from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.lifecycle_core import (
     AsyncCloseCoordinator,
@@ -43,6 +44,12 @@ from ferricstore.worker_core import (
     WorkerIdleScheduler,
     can_fuse_complete_claim,
     task_terminal_error,
+)
+from ferricstore.worker_drain import (
+    DEFAULT_DRAIN_TIMEOUT_S,
+    HeldJobs,
+    WorkerDrain,
+    drain_async_worker,
 )
 from ferricstore.worker_models import QueueFlowWorkerResult
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
@@ -281,6 +288,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._task: asyncio.Task[None] | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._phase = "stopped"
+        self._drain = WorkerDrain()
         self._totals = QueueFlowWorkerResult()
         self._prefetched_jobs: list[AsyncFlowJob] = []
         self._protocol_wake_hints_enabled = False
@@ -349,6 +357,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         if self._active_task is not None and not self._active_task.done():
             raise RuntimeError("worker already running")
         self._stop_event.clear()
+        self._drain.reset()
         self._running = True
 
     async def _run_loop(
@@ -376,6 +385,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     retried=self._totals.retried + result.retried,
                     failed=self._totals.failed + result.failed,
                     claim_calls=self._totals.claim_calls + result.claim_calls,
+                    released=self._totals.released + result.released,
                 )
                 if result.claimed == 0:
                     delay = idle.after_batch(0)
@@ -408,6 +418,38 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             and self._phase in {"subscribe", "idle"}
         ):
             task.cancel()
+
+    async def drain(
+        self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
+    ) -> QueueFlowWorkerResult:
+        """Stop, and hand back every Flow this worker does not finish in ``timeout``.
+
+        No more Flows are claimed. Claimed Flows whose handler has not started
+        are released at once, and running handlers may finish. When the time is
+        up, handlers still running are cancelled, finished Flows are settled
+        and the others released.
+        """
+        deadline = CloseDeadline.start(timeout)
+        self._drain.begin(reason)
+        self.stop()
+        tasks = [task for task in (self._task, self._active_task) if task is not None]
+        if asyncio.current_task() in tasks:
+            return self._totals
+        progress = await drain_async_worker(self, tasks, deadline)
+        released = self._totals.released + progress.released
+        self._totals = replace(self._totals, released=released)
+        progress.raise_if_failed()
+        return self._totals
+
+    async def _settle_drained(self, held: HeldJobs) -> None:
+        finished = await self._finish_batch(_AsyncHandledBatch.of(held, held.outcomes))
+        self._totals = replace(
+            self._totals,
+            completed=self._totals.completed + finished.completed,
+            retried=self._totals.retried + finished.retried,
+            failed=self._totals.failed + finished.failed,
+            released=self._totals.released + finished.released,
+        )
 
     async def close(self, timeout: float | None = 5.0) -> None:
         deadline = CloseDeadline.start(timeout)
@@ -531,6 +573,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             retried=finished.retried,
             failed=finished.failed,
             claim_calls=claim_calls + fused_claims,
+            released=finished.released,
         )
 
     async def run_batch_once(self, handler: AsyncFlowBatchHandler) -> QueueFlowWorkerResult:
@@ -564,6 +607,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             retried=finished.retried,
             failed=finished.failed,
             claim_calls=claim_calls + fused_claims,
+            released=finished.released,
         )
 
     async def _next_jobs(self) -> tuple[list[AsyncFlowJob], int]:
@@ -596,7 +640,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             ),
             has_jobs=bool(handled.jobs),
             has_mixed_results=handled.mixed_results is not None,
-            has_failures=bool(handled.failures),
+            has_failures=bool(handled.failures or handled.released),
             claims_values=bool(self.claim_values) or self.claim_payload,
             supported=callable(fuse),
         ):
@@ -678,77 +722,51 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         jobs: list[AsyncFlowJob],
         handler: AsyncFlowHandler,
     ) -> _AsyncHandledBatch:
-        async def run_one(job: AsyncFlowJob) -> tuple[AsyncFlowJob, bool, Any]:
+        held = self._drain.hold(jobs)
+
+        async def handle(job: Any) -> tuple[bool, Any]:
             try:
                 value = handler(job)
                 if inspect.isawaitable(value):
                     value = await value
-                return job, True, value
+                return True, value
             except Exception as exc:
-                return job, False, exc
+                return False, exc
 
-        results = await run_async_fanout(
-            jobs,
-            run_one,
-            concurrent=True,
-            max_concurrency=self.concurrency,
-        )
-        return self._handled_from_results(results)
+        try:
+            await run_async_fanout(
+                range(len(jobs)),
+                lambda index: held.run(index, handle),
+                concurrent=True,
+                max_concurrency=self.concurrency,
+            )
+        except BaseException:
+            held.settle()
+            raise
+        return _AsyncHandledBatch.of(held, held.settle())
 
     async def _run_batch_handler(
         self,
         jobs: list[AsyncFlowJob],
         handler: AsyncFlowBatchHandler,
     ) -> _AsyncHandledBatch:
+        held = self._drain.hold(jobs)
+
+        async def handle(_job: Any) -> tuple[bool, Any]:
+            try:
+                value = handler(jobs)
+                if inspect.isawaitable(value):
+                    value = await value
+                return True, value
+            except Exception as exc:
+                return False, exc
+
         try:
-            value = handler(jobs)
-            if inspect.isawaitable(value):
-                value = await value
-        except Exception as exc:
-            return _AsyncHandledBatch(jobs=[], failures=[(job, exc) for job in jobs])
-
-        return _AsyncHandledBatch(jobs=jobs, first_result=value)
-
-    @staticmethod
-    def _handled_from_results(
-        results: list[tuple[AsyncFlowJob, bool, Any]],
-    ) -> _AsyncHandledBatch:
-        success_jobs: list[AsyncFlowJob] = []
-        failures: list[tuple[AsyncFlowJob, Exception]] = []
-        first_result: Any = None
-        first_result_set = False
-        first_result_matcher: BatchValueMatcher | None = None
-        mixed_results: list[tuple[AsyncFlowJob, Any]] | None = None
-
-        for job, ok, value in results:
-            if not ok:
-                failures.append((job, value))
-                continue
-
-            if not first_result_set:
-                first_result = value
-                first_result_set = True
-                first_result_matcher = BatchValueMatcher(value)
-                success_jobs.append(job)
-                continue
-
-            if (
-                mixed_results is None
-                and first_result_matcher is not None
-                and not first_result_matcher.matches(value)
-            ):
-                mixed_results = [(existing, first_result) for existing in success_jobs]
-
-            success_jobs.append(job)
-            if mixed_results is not None:
-                mixed_results.append((job, value))
-
-        return _AsyncHandledBatch(
-            jobs=success_jobs,
-            first_result=first_result,
-            mixed_results=mixed_results,
-            failures=failures,
-        )
+            await held.run_whole(handle)
+        except BaseException:
+            held.settle()
+            raise
+        return _AsyncHandledBatch.of(held, held.settle())
 
     def _next_claim_partition(self) -> tuple[str | bytes | None, list[str | bytes] | None]:
         if self.partition_key is not None:

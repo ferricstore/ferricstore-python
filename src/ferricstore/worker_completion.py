@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -9,7 +10,9 @@ from ferricstore.client_core import FlowClient
 from ferricstore.mutation_core import MutationBatchPlan, MutationKind
 from ferricstore.types import ClaimedFlow, FlowRecord
 from ferricstore.worker_core import CloseDeadline, CloseTimeoutError, validate_many_result
+from ferricstore.worker_drain import HandledOutcomes, HeldJobs, release_held
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.workflow_types import Release
 
 FlowJob = ClaimedFlow | FlowRecord
 
@@ -20,6 +23,19 @@ class _HandledBatch:
     first_result: Any = None
     mixed_results: list[tuple[FlowJob, Any]] | None = None
     failures: list[tuple[FlowJob, Exception]] | None = None
+    released: list[tuple[FlowJob, Release]] | None = None
+
+    @classmethod
+    def of(cls, held: HeldJobs, outcomes: list[Any] | None) -> _HandledBatch:
+        """Sort settled outcomes; ``None`` means a drain has the jobs."""
+        handled = HandledOutcomes(held, outcomes)
+        return cls(
+            jobs=handled.jobs,
+            first_result=handled.first_result,
+            mixed_results=handled.mixed_results,
+            failures=handled.failures,
+            released=handled.released,
+        )
 
 
 class SyncWorkerCompletionMixin:
@@ -38,9 +54,19 @@ class SyncWorkerCompletionMixin:
         handled: _HandledBatch,
         client: FlowClient,
     ) -> QueueFlowWorkerResult:
-        completed = self._complete_successes(handled, client)
-        retried, failed = self._handle_failures(handled.failures or [], client)
-        return QueueFlowWorkerResult(completed=completed, retried=retried, failed=failed)
+        try:
+            completed = self._complete_successes(handled, client)
+            retried, failed = self._handle_failures(handled.failures or [], client)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                release_held(client, handled.released or [])
+            raise
+        return QueueFlowWorkerResult(
+            completed=completed,
+            retried=retried,
+            failed=failed,
+            released=release_held(client, handled.released or []),
+        )
 
     def _next_completion_client(self) -> FlowClient:
         client = self._completion_clients[
@@ -59,7 +85,7 @@ class SyncWorkerCompletionMixin:
         if not self._pending_completions:
             return QueueFlowWorkerResult()
 
-        claimed = completed = retried = failed = claim_calls = 0
+        claimed = completed = retried = failed = claim_calls = released = 0
         if block:
             remaining = (
                 len(self._pending_completions)
@@ -85,6 +111,7 @@ class SyncWorkerCompletionMixin:
                 retried += value.retried
                 failed += value.failed
                 claim_calls += value.claim_calls
+                released += value.released
         else:
             retained: deque[Future[QueueFlowWorkerResult]] = deque()
             count = 0
@@ -102,6 +129,7 @@ class SyncWorkerCompletionMixin:
                     retried += value.retried
                     failed += value.failed
                     claim_calls += value.claim_calls
+                    released += value.released
                     count += 1
                 else:
                     retained.append(future)
@@ -112,6 +140,7 @@ class SyncWorkerCompletionMixin:
             retried=retried,
             failed=failed,
             claim_calls=claim_calls,
+            released=released,
         )
 
     @staticmethod
@@ -124,6 +153,7 @@ class SyncWorkerCompletionMixin:
             retried=left.retried + right.retried,
             failed=left.failed + right.failed,
             claim_calls=left.claim_calls + right.claim_calls,
+            released=left.released + right.released,
         )
 
     def _complete_successes(

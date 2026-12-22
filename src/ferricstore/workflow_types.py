@@ -78,6 +78,7 @@ class WorkflowWorkerResult:
     applied: int = 0
     claim_calls: int = 0
     empty_claims: int = 0
+    released: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,14 +134,22 @@ class Fail:
     state_meta: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Release:
+    """Hand the Flow back to the state it ran from, without spending an attempt."""
+
+    reason: str | None = None
+    run_at_ms: int | None = None
+
+
 # These public value objects were originally defined in ferricstore.workflow.
 # Keep that identity so pickles remain readable across the module split.
-for _pickle_type in (StateConfig, WorkflowWorkerResult, Transition, Complete, Retry, Fail):
+for _pickle_type in (StateConfig, WorkflowWorkerResult, Transition, Complete, Retry, Fail, Release):
     _pickle_type.__module__ = "ferricstore.workflow"
 del _pickle_type
 
 
-Outcome = Transition | Complete | Retry | Fail
+Outcome = Transition | Complete | Retry | Fail | Release
 Handler = Callable[[Any], Outcome]
 
 
@@ -246,6 +255,17 @@ def fail(
     )
 
 
+def release(*, reason: str | None = None, run_at_ms: int | None = None) -> Release:
+    """Hand the Flow back without spending an attempt (ferricstore2 0.2.11+).
+
+    ``reason`` is kept in the Flow's history: 1 to 64 bytes. A Flow released
+    too often without moving on is retried instead (``max_releases``).
+    """
+    from ferricstore.config_validation import validate_release_reason
+
+    return Release(reason=validate_release_reason(reason), run_at_ms=run_at_ms)
+
+
 def state(
     name: str,
     *,
@@ -300,12 +320,14 @@ __all__ = [
     "Fail",
     "Handler",
     "Outcome",
+    "Release",
     "Retry",
     "StateConfig",
     "Transition",
     "WorkflowWorkerResult",
     "complete",
     "fail",
+    "release",
     "retry",
     "state",
     "transition",

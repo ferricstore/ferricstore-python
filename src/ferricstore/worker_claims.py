@@ -5,13 +5,14 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from ferricstore.batch_core import BatchValueMatcher, run_sync_fanout_on_executor
+from ferricstore.batch_core import run_sync_fanout_on_executor
 from ferricstore.client_core import FlowClient
 from ferricstore.worker_completion import FlowJob, _HandledBatch
 from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
+from ferricstore.worker_drain import HeldJobs, WorkerDrain
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 FlowHandler = Callable[[FlowJob], Any]
@@ -25,6 +26,15 @@ class _PendingClaim:
     partition_keys: list[str | bytes] | None
     handler: FlowHandler | FlowBatchHandler
     batch_handler: bool
+    held: HeldJobs | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def hold(self, drain: WorkerDrain) -> HeldJobs:
+        """Hold what the claim answered, once for the worker and a drain together."""
+        with self._lock:
+            if self.held is None:
+                self.held = drain.hold(self.future.result())
+            return self.held
 
 
 class SyncWorkerClaimMixin:
@@ -57,6 +67,7 @@ class SyncWorkerClaimMixin:
         _claim_cooldown_until: dict[str | bytes, float]
         _complete_async_depth: int
         _completion_executor: ThreadPoolExecutor | None
+        _drain: WorkerDrain
         _executor: ThreadPoolExecutor | None
         _partition_cursor: int
         _pending_claims: list[_PendingClaim]
@@ -331,81 +342,47 @@ class SyncWorkerClaimMixin:
         jobs: list[FlowJob],
         handler: FlowHandler,
     ) -> _HandledBatch:
-        success_jobs: list[FlowJob] = []
-        failures: list[tuple[FlowJob, Exception]] = []
-        first_result: Any = None
-        first_result_set = False
-        first_result_matcher: BatchValueMatcher | None = None
-        mixed_results: list[tuple[FlowJob, Any]] | None = None
+        held = self._drain.hold(jobs)
 
-        def record_success(job: FlowJob, result: Any) -> None:
-            nonlocal first_result, first_result_matcher, first_result_set, mixed_results
-            if not first_result_set:
-                first_result = result
-                first_result_set = True
-                first_result_matcher = BatchValueMatcher(result)
-                success_jobs.append(job)
+        def run_one(index: int) -> None:
+            if not held.start(index):
                 return
-
-            if (
-                mixed_results is None
-                and first_result_matcher is not None
-                and not first_result_matcher.matches(result)
-            ):
-                mixed_results = [(existing, first_result) for existing in success_jobs]
-
-            success_jobs.append(job)
-            if mixed_results is not None:
-                mixed_results.append((job, result))
-
-        if self._executor is None:
-            for job in jobs:
-                try:
-                    record_success(job, handler(job))
-                except Exception as exc:
-                    failures.append((job, exc))
-            return _HandledBatch(
-                jobs=success_jobs,
-                first_result=first_result,
-                mixed_results=mixed_results,
-                failures=failures,
-            )
-
-        def run_one(job: FlowJob) -> tuple[FlowJob, bool, Any]:
             try:
-                return job, True, handler(job)
+                held.answer(index, (True, handler(jobs[index])))
             except Exception as exc:
-                return job, False, exc
+                held.answer(index, (False, exc))
 
-        results = run_sync_fanout_on_executor(
-            jobs,
-            run_one,
-            executor=self._executor,
-            max_concurrency=self.concurrency,
-        )
-        for job, succeeded, value in results:
-            if succeeded:
-                record_success(job, value)
+        try:
+            if self._executor is None:
+                for index in range(len(jobs)):
+                    run_one(index)
             else:
-                failures.append((job, cast(Exception, value)))
-        return _HandledBatch(
-            jobs=success_jobs,
-            first_result=first_result,
-            mixed_results=mixed_results,
-            failures=failures,
-        )
+                run_sync_fanout_on_executor(
+                    range(len(jobs)),
+                    run_one,
+                    executor=self._executor,
+                    max_concurrency=self.concurrency,
+                )
+        except BaseException:
+            held.settle()
+            raise
+        return _HandledBatch.of(held, held.settle())
 
     def _run_batch_handler(
         self,
         jobs: list[FlowJob],
         handler: FlowBatchHandler,
     ) -> _HandledBatch:
-        try:
-            result = handler(jobs)
-        except Exception as exc:
-            return _HandledBatch(jobs=[], failures=[(job, exc) for job in jobs])
-
-        return _HandledBatch(jobs=jobs, first_result=result)
+        held = self._drain.hold(jobs)
+        if held.start_all():
+            try:
+                held.answer_all((True, handler(list(jobs))))
+            except Exception as exc:
+                held.answer_all((False, exc))
+            except BaseException:
+                held.settle()
+                raise
+        return _HandledBatch.of(held, held.settle())
 
     def _next_claim_partition(self) -> tuple[str | bytes | None, list[str | bytes] | None]:
         if self.partition_key is not None:

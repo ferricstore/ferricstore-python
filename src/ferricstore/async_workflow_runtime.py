@@ -27,7 +27,11 @@ from ferricstore.async_queue_runtime import (
     _client_from,
     _close_async_resource,
 )
-from ferricstore.async_workflow_execution import apply_uniform, handle_claimed_batch
+from ferricstore.async_workflow_execution import (
+    apply_taken_batch,
+    apply_uniform,
+    handle_claimed_batch,
+)
 from ferricstore.async_workflow_producer import _AsyncWorkflowProducerMixin
 from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
 from ferricstore.client_core import FlowClient
@@ -66,11 +70,19 @@ from ferricstore.worker_core import (
     task_terminal_error,
     validate_worker_idle_timing,
 )
+from ferricstore.worker_drain import (
+    DEFAULT_DRAIN_TIMEOUT_S,
+    HeldJobs,
+    WorkerDrain,
+    drain_async_worker,
+    release_held_async,
+)
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
 from ferricstore.workflow_types import (
     Complete,
     Fail,
+    Release,
     Retry,
     Transition,
     complete,
@@ -232,6 +244,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
         self._task_phases: dict[asyncio.Task[Any], str] = {}
+        self._drain = WorkerDrain()
         self._totals = AsyncWorkflowWorkerResult()
         self._close_started = False
         self._closed = False
@@ -441,11 +454,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             object.__setattr__(job, "run_state", state_name)
 
         self._set_current_phase("handle")
-        applied = await self._handle_claimed_batch(state_name, jobs)
-        return self._merge(
-            result,
-            AsyncWorkflowWorkerResult(claimed=len(jobs), applied=applied),
-        )
+        handled = await self._handle_held(self._drain.hold(jobs, state_name))
+        return self._merge(result, replace(handled, claimed=len(jobs)))
 
     async def _run_once_any_state(self, worker_index: int) -> AsyncWorkflowWorkerResult:
         self._set_current_phase("claim")
@@ -470,14 +480,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             object.__setattr__(job, "state", "running")
 
         self._set_current_phase("handle")
-        applied = 0
-        for state_name, state_jobs in self._group_jobs_by_run_state(jobs).items():
-            applied += await self._handle_claimed_batch(state_name, state_jobs)
+        for held in self._drain.hold_states(self._group_jobs_by_run_state(jobs)):
+            result = self._merge(result, await self._handle_held(held))
 
-        return self._merge(
-            result,
-            AsyncWorkflowWorkerResult(claimed=len(jobs), applied=applied),
-        )
+        return self._merge(result, AsyncWorkflowWorkerResult(claimed=len(jobs)))
 
     def _should_claim_any_state(self) -> bool:
         return (
@@ -507,6 +513,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         if self._tasks:
             raise RuntimeError("workflow already started")
         self._stop_event.clear()
+        self._drain.reset()
         self._running = True
         self._tasks = [asyncio.create_task(self._run_loop(index)) for index in range(self.workers)]
         return self._tasks
@@ -555,6 +562,31 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
                 and self._task_phases.get(task, "scheduled") in {"scheduled", "idle"}
             ):
                 task.cancel()
+
+    async def drain(
+        self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
+    ) -> AsyncWorkflowWorkerResult:
+        """Stop, and hand back every Flow not finished in ``timeout``.
+
+        No more Flows are claimed. Claimed Flows whose handler has not started
+        are released at once, and running handlers may finish. When the time is
+        up, handlers still running are cancelled, finished outcomes are applied
+        and the other Flows released.
+        """
+        deadline = CloseDeadline.start(timeout)
+        self._drain.begin(reason)
+        self.stop()
+        if asyncio.current_task() in self._tasks:
+            return self._totals
+        progress = await drain_async_worker(self, self._tasks, deadline)
+        handed_back = AsyncWorkflowWorkerResult(released=progress.released)
+        self._totals = self._merge(self._totals, handed_back)
+        progress.raise_if_failed()
+        return self._totals
+
+    async def _settle_drained(self, held: HeldJobs) -> None:
+        result = await apply_taken_batch(self, held)
+        self._totals = self._merge(self._totals, result)
 
     async def close(self, timeout: float | None = 5.0) -> None:
         deadline = CloseDeadline.start(timeout)
@@ -699,10 +731,20 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
     ) -> int:
         return await handle_claimed_batch(self, state_name, jobs)
 
+    async def _handle_held(self, held: HeldJobs) -> AsyncWorkflowWorkerResult:
+        """Handle claimed jobs, and hand back those a drain kept from starting."""
+        try:
+            applied = await self._handle_claimed_batch(held.state_name, held)
+        except BaseException:
+            held.settle()
+            raise
+        released = 0 if held.taken else await release_held_async(self.client, held.unfinished())
+        return AsyncWorkflowWorkerResult(applied=applied, released=released)
+
     def _job_mutation(
         self,
         job: AsyncFlowJob,
-        outcome: Transition | Complete | Retry | Fail,
+        outcome: Transition | Complete | Retry | Fail | Release,
     ) -> JobMutation:
         return build_job_mutation(
             job,
@@ -717,16 +759,16 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         ):
             raise ValueError("priority is not supported for fifo state")
 
-    def _normalize_outcome(self, value: Any) -> Transition | Complete | Retry | Fail:
-        if isinstance(value, (Transition, Complete, Retry, Fail)):
+    def _normalize_outcome(self, value: Any) -> Transition | Complete | Retry | Fail | Release:
+        if isinstance(value, (Transition, Complete, Retry, Fail, Release)):
             return value
         return complete(result=value)
 
     def _merge_governance_attributes(
         self, value: Any, attributes: dict[str, Any]
-    ) -> Transition | Complete | Retry | Fail:
+    ) -> Transition | Complete | Retry | Fail | Release:
         outcome = self._normalize_outcome(value)
-        if not attributes:
+        if not attributes or isinstance(outcome, Release):
             return outcome
         merged = dict(outcome.attributes_merge or {})
         merged.update(attributes)
@@ -736,7 +778,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self,
         state_name: str,
         jobs: list[ClaimedFlow],
-        outcome: Transition | Complete | Retry | Fail,
+        outcome: Transition | Complete | Retry | Fail | Release,
     ) -> None:
         await apply_uniform(self, state_name, jobs, outcome)
 
@@ -782,6 +824,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             applied=left.applied + right.applied,
             claim_calls=left.claim_calls + right.claim_calls,
             empty_claims=left.empty_claims + right.empty_claims,
+            released=left.released + right.released,
         )
 
 

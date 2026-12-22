@@ -10,6 +10,7 @@ class MutationKind(Enum):
     COMPLETE = "complete"
     TRANSITION = "transition"
     RETRY = "retry"
+    RELEASE = "release"
     FAIL = "fail"
 
 

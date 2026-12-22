@@ -9,6 +9,7 @@ class AsyncWorkflowWorkerResult:
     applied: int = 0
     claim_calls: int = 0
     empty_claims: int = 0
+    released: int = 0
 
 
 AsyncWorkflowWorkerResult.__module__ = "ferricstore.async_worker"

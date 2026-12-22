@@ -23,6 +23,7 @@ from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.client_mutations import _ClientMutationsMixin
 from ferricstore.client_producer import _ClientProducerMixin
 from ferricstore.client_queries import _ClientQueriesMixin
+from ferricstore.client_releases import _ClientReleasesMixin
 from ferricstore.client_schedules import _ClientSchedulesMixin
 from ferricstore.client_sessions import (
     CommandPipeline,
@@ -303,6 +304,7 @@ class FlowClient(
     _ClientValuesMixin,
     _ClientClaimsMixin,
     _ClientMutationsMixin,
+    _ClientReleasesMixin,
     _ClientQueriesMixin,
     _ClientSchedulesMixin,
     _ClientEffectsMixin,

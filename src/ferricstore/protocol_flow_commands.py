@@ -95,10 +95,16 @@ def _build_flow_creation_protocol_command(
 def _build_flow_mutation_protocol_command(
     name: str, args: tuple[Any, ...], opcode: int
 ) -> ProtocolCommand:
-    if name in {"FLOW.COMPLETE", "FLOW.RETRY", "FLOW.FAIL", "FLOW.EXTEND_LEASE"}:
+    if name in {
+        "FLOW.COMPLETE",
+        "FLOW.RETRY",
+        "FLOW.RELEASE",
+        "FLOW.FAIL",
+        "FLOW.EXTEND_LEASE",
+    }:
         payload = {"id": _require_arg(args, 0, name), "lease_token": _require_arg(args, 1, name)}
         payload.update(_option_map(args[2:]))
-        if name in {"FLOW.COMPLETE", "FLOW.RETRY", "FLOW.FAIL"}:
+        if name != "FLOW.EXTEND_LEASE":
             _require_mutation_guards(name, payload, "fencing_token")
         return ProtocolCommand(opcode, payload)
     if name == "FLOW.TRANSITION":
@@ -147,6 +153,8 @@ def _require_mutation_guards(name: str, payload: dict[str, Any], *fields: str) -
 def _build_flow_many_protocol_command(
     name: str, args: tuple[Any, ...], opcode: int
 ) -> ProtocolCommand:
+    if name == "FLOW.RELEASE_MANY":
+        return ProtocolCommand(opcode, _flow_claimed_many_payload(name, args))
     if name in {"FLOW.COMPLETE_MANY", "FLOW.RETRY_MANY", "FLOW.FAIL_MANY"}:
         payload = _flow_claimed_many_payload(name, args)
         if name in {"FLOW.COMPLETE_MANY", "FLOW.FAIL_MANY"}:
@@ -369,6 +377,7 @@ _FLOW_COMMAND_FAMILIES: tuple[tuple[frozenset[str], _FlowCommandBuilder], ...] =
             {
                 "FLOW.COMPLETE",
                 "FLOW.RETRY",
+                "FLOW.RELEASE",
                 "FLOW.FAIL",
                 "FLOW.EXTEND_LEASE",
                 "FLOW.TRANSITION",
@@ -385,6 +394,7 @@ _FLOW_COMMAND_FAMILIES: tuple[tuple[frozenset[str], _FlowCommandBuilder], ...] =
             {
                 "FLOW.COMPLETE_MANY",
                 "FLOW.RETRY_MANY",
+                "FLOW.RELEASE_MANY",
                 "FLOW.FAIL_MANY",
                 "FLOW.TRANSITION_MANY",
                 "FLOW.CANCEL_MANY",

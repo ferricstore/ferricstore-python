@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Protocol, cast
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from typing import Final, Protocol, cast
 
 from ferricstore.client_core import FlowClient
 from ferricstore.lifecycle_core import SyncCloseTaskRegistry
@@ -15,7 +15,10 @@ from ferricstore.worker_core import (
     WorkerInvocationTracker,
     WorkerTerminalState,
 )
+from ferricstore.worker_drain import DrainProgress, HeldJobs, WorkerDrain
 from ferricstore.worker_models import QueueFlowWorkerResult
+
+_DRAIN_TIMED_OUT: Final = "worker drain timed out"
 
 
 class QueueWorkerRunLifecycleHost(Protocol):
@@ -246,6 +249,97 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
         raise error
 
 
+class QueueWorkerDrainHost(QueueWorkerRunLifecycleHost, Protocol):
+    """Run state and completions required to drain a worker."""
+
+    _drain: WorkerDrain
+    _pending_claims: list[_PendingClaim]
+    _totals: QueueFlowWorkerResult
+    client: FlowClient
+
+    def stop(self) -> None: ...
+
+    def _drain_pending_completions(
+        self,
+        *,
+        block: bool,
+        deadline: CloseDeadline | None = None,
+    ) -> QueueFlowWorkerResult: ...
+
+    def _finish_batch(
+        self,
+        handled: _HandledBatch,
+        client: FlowClient,
+    ) -> QueueFlowWorkerResult: ...
+
+    def _merge_results(
+        self,
+        left: QueueFlowWorkerResult,
+        right: QueueFlowWorkerResult,
+    ) -> QueueFlowWorkerResult: ...
+
+
+def wait_for_worker(self: QueueWorkerRunLifecycleHost, deadline: CloseDeadline) -> None:
+    """Wait for a stopped worker's loop and calls to end."""
+    threads = self._run_gate.synchronized(
+        lambda: [thread for thread in (self._thread, self._active_thread) if thread is not None]
+    )
+    for thread in dict.fromkeys(threads):
+        deadline.join_thread(thread, _DRAIN_TIMED_OUT)
+    self._invocations.wait_for_idle(deadline, _DRAIN_TIMED_OUT)
+
+
+def _release_claimed_ahead(
+    self: QueueWorkerDrainHost, deadline: CloseDeadline, progress: DrainProgress
+) -> None:
+    """Hand back what was claimed ahead, and claims still open as they answer.
+
+    A running handler keeps the worker's thread from them. The thread waits for
+    these claims before it ends, so waiting for them here takes no longer.
+    """
+    claims = {pending.future: pending for pending in tuple(self._pending_claims)}
+    while claims:
+        done, _open = wait(
+            claims, deadline.remaining(_DRAIN_TIMED_OUT), return_when=FIRST_COMPLETED
+        )
+        for future in done:
+            pending = claims.pop(future)
+            if not future.cancelled() and future.exception() is None:
+                pending.hold(self._drain)
+        progress.release_waiting(self._drain, self.client)
+
+
+def drain_queue_worker(
+    self: QueueWorkerDrainHost, timeout: float | None, reason: str | None
+) -> QueueFlowWorkerResult:
+    deadline = CloseDeadline.start(timeout)
+    self._drain.begin(reason)
+    self.stop()
+    if threading.current_thread() is self._active_thread:
+        return self._totals
+    progress = DrainProgress()
+    progress.release_waiting(self._drain, self.client)
+    try:
+        _release_claimed_ahead(self, deadline, progress)
+        wait_for_worker(self, deadline)
+        result = self._drain_pending_completions(block=True, deadline=deadline)
+        self._totals = self._merge_results(self._totals, result)
+        self._terminal_state.raise_if_failed()
+    except CloseTimeoutError:
+
+        def settle(held: HeldJobs) -> None:
+            result = self._finish_batch(_HandledBatch.of(held, held.outcomes), self.client)
+            self._totals = self._merge_results(self._totals, result)
+
+        progress.settle(self._drain, settle)
+    finally:
+        self._totals = self._merge_results(
+            self._totals, QueueFlowWorkerResult(released=progress.released)
+        )
+    progress.raise_if_failed()
+    return self._totals
+
+
 def drain_claim_plan(
     self: QueueWorkerClaimPlanHost,
     handler: FlowHandler | FlowBatchHandler,
@@ -347,4 +441,6 @@ __all__ = [
     "QueueWorkerRunLifecycleHost",
     "close_queue_worker",
     "drain_claim_plan",
+    "drain_queue_worker",
+    "wait_for_worker",
 ]

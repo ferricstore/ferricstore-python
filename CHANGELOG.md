@@ -6,6 +6,18 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Release (ferricstore2 0.2.11 or newer): `release(id, ...)` and
+  `release_many(partition_key, jobs, ...)` on `FlowClient` and
+  `AsyncFlowClient` hand claimed Flows back with no attempt spent, due at once
+  or at `run_at_ms`, with an optional `reason` for the history. Queue and
+  workflow handlers may return `release(reason=..., run_at_ms=...)`.
+  `install_policy(max_releases=...)` limits how often, and
+  `FlowRecord.releases` counts them. Native opcodes 0x0261 and 0x0262.
+- `drain(timeout=25, reason="drain")` on every worker, sync and async: no more
+  claims, waiting Flows released, running handlers may finish, and at the
+  timeout the finished ones are settled and the rest released. Worker results
+  count them as `released`.
+
 ## 0.18.0 - 2026-12-10
 
 - Push delivery (ferricstore2 0.2.2 or newer, which advertises

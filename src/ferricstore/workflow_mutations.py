@@ -6,7 +6,15 @@ from typing import Any, cast
 from ferricstore.errors import FerricStoreError
 from ferricstore.mutation_core import JobMutation, MutationKind
 from ferricstore.types import ClaimedFlow, FlowRecord
-from ferricstore.workflow_types import Complete, Fail, Outcome, Retry, Transition, complete
+from ferricstore.workflow_types import (
+    Complete,
+    Fail,
+    Outcome,
+    Release,
+    Retry,
+    Transition,
+    complete,
+)
 
 WorkflowJob = FlowRecord | ClaimedFlow
 TransitionValidator = Callable[[Transition], None]
@@ -36,6 +44,13 @@ def build_job_mutation(
     """Build one transport-independent fenced mutation from a workflow outcome."""
     if isinstance(outcome, Complete):
         return JobMutation(MutationKind.COMPLETE, job, complete_mutation_options(outcome))
+
+    if isinstance(outcome, Release):
+        return JobMutation(
+            MutationKind.RELEASE,
+            job,
+            {"reason": outcome.reason, "run_at_ms": outcome.run_at_ms},
+        )
 
     common = {
         "payload": outcome.payload,
@@ -81,7 +96,7 @@ def apply_sync_outcome(
     validate_transition: TransitionValidator,
 ) -> FlowRecord | bytes:
     """Apply one sync workflow outcome through the canonical client mutation API."""
-    if not isinstance(outcome, (Transition, Complete, Retry, Fail)):
+    if not isinstance(outcome, (Transition, Complete, Retry, Fail, Release)):
         outcome = complete(result=outcome)
 
     common: dict[str, Any] = {
@@ -131,6 +146,11 @@ def apply_sync_outcome(
                 state_meta=outcome.state_meta,
                 **common,
             ),
+        )
+    if isinstance(outcome, Release):
+        return cast(
+            FlowRecord | bytes,
+            client.release(job.id, reason=outcome.reason, run_at_ms=outcome.run_at_ms, **common),
         )
     if isinstance(outcome, Fail):
         return cast(

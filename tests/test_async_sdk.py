@@ -32,6 +32,7 @@ from ferricstore import (
 )
 from ferricstore.async_wake import AsyncFlowWakeCoordinator
 from ferricstore.types import ClaimedFlow
+from ferricstore.worker_drain import HandledOutcomes, WorkerDrain
 
 
 class FakeExecutor:
@@ -2230,9 +2231,7 @@ def test_async_worker_caches_reference_fingerprint_while_coalescing_results():
     jobs = [ClaimedFlow(f"f{index}", b"lease", index, partition_key="p1") for index in range(32)]
     values = [CountingDict() for _ in jobs]
 
-    handled = AsyncQueueFlowWorker._handled_from_results(
-        [(job, True, value) for job, value in zip(jobs, values, strict=True)]
-    )
+    handled = HandledOutcomes(WorkerDrain().hold(jobs), [(True, value) for value in values])
 
     assert handled.mixed_results is None
     assert values[0].visited == len(values[0])
