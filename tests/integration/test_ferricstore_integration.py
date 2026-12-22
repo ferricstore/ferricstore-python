@@ -859,7 +859,7 @@ def test_real_ferricstore_native_options_opcode_table_matches_sdk() -> None:
         sdk = {
             name: opcode
             for name, opcode in protocol_module._OPCODES.items()
-            if name in server or name not in _ADDED_IN_SERVER_0_12_25
+            if name in server or name not in _ADDED_LATER
         }
         assert server == sdk
     finally:
@@ -868,6 +868,8 @@ def test_real_ferricstore_native_options_opcode_table_matches_sdk() -> None:
 
 # Native commands added in FerricStore 0.12.25; older servers neither advertise nor accept them.
 _ADDED_IN_SERVER_0_12_25 = frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL"})
+# Native commands of ferricstore2 0.2.11.
+_ADDED_LATER = _ADDED_IN_SERVER_0_12_25 | {"FLOW.RELEASE", "FLOW.RELEASE_MANY"}
 
 
 def test_real_ferricstore_flow_fork_lane() -> None:

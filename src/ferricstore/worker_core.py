@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
@@ -399,6 +399,14 @@ def task_terminal_error(task: asyncio.Task[Any]) -> BaseException | None:
     if task.cancelled():
         return None
     return task.exception()
+
+
+def raise_task_errors(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    """Raise what the first failed task ended with."""
+    for task in tasks:
+        error = task_terminal_error(task)
+        if error is not None:
+            raise error
 
 
 def _consume_task_exception(task: asyncio.Future[Any]) -> None:

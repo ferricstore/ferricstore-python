@@ -822,6 +822,10 @@ def _job_mutation_command_args(
         return _transition_command_args(codec, job.id, **common, **options)
     if mutation.kind is MutationKind.RETRY:
         return _retry_command_args(codec, job.id, **common, **options)
+    if mutation.kind is MutationKind.RELEASE:
+        from ferricstore.flow_release import release_command_args
+
+        return release_command_args(job.id, **common, **options)
     if mutation.kind is MutationKind.FAIL:
         return _fail_command_args(codec, job.id, **common, **options)
     raise ValueError(f"unsupported job mutation kind {mutation.kind!r}")

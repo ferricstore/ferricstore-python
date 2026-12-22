@@ -32,6 +32,15 @@ from ferricstore.worker_core import (
     WorkerTerminalState,
     validate_worker_idle_timing,
 )
+from ferricstore.worker_drain import (
+    DEFAULT_DRAIN_TIMEOUT_S,
+    HeldJobs,
+    WorkerDrain,
+    release_held,
+    settle_each,
+)
+from ferricstore.worker_execution import wait_for_worker
+from ferricstore.workflow_execution import apply_taken_batch
 from ferricstore.workflow_runtime import Workflow
 from ferricstore.workflow_types import WorkflowWorkerResult
 
@@ -137,11 +146,12 @@ class WorkflowWorker:
         self._terminal_state = WorkerTerminalState()
         self._invocations = WorkerInvocationTracker()
         self._close_operations = SyncCloseTaskRegistry()
+        self._drain = WorkerDrain()
         self._totals = WorkflowWorkerResult()
         self._apply_executor = (
             ThreadPoolExecutor(max_workers=apply_async_depth) if apply_async_depth > 0 else None
         )
-        self._pending_applies: deque[Future[int]] = deque()
+        self._pending_applies: deque[Future[WorkflowWorkerResult]] = deque()
 
     def run(self) -> None:
         self.run_forever()
@@ -199,6 +209,7 @@ class WorkflowWorker:
             raise RuntimeError("workflow worker already running")
         self._terminal_state.reset()
         self._stop_event.clear()
+        self._drain.reset()
         self._running = True
         if active_thread is not None:
             self._active_thread = active_thread
@@ -256,6 +267,41 @@ class WorkflowWorker:
             self._stop_event.set()
 
         self._run_gate.synchronized(stop_running)
+
+    def drain(
+        self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
+    ) -> WorkflowWorkerResult:
+        """Stop, and hand back every Flow this worker does not finish in ``timeout``.
+
+        No more Flows are claimed. Claimed Flows whose handler has not started
+        are released at once, and running handlers may finish. When the time is
+        up, finished outcomes are applied and the other Flows released: Python
+        cannot stop their threads, but nothing such a handler still sends for
+        its Flow is taken. Called from the worker's own thread, as a signal
+        handler may be, it only asks, and ``run`` returns once the running
+        handler is done.
+        """
+        deadline = CloseDeadline.start(timeout)
+        self._drain.begin(reason)
+        self.stop()
+        if threading.current_thread() is self._active_thread:
+            return self._totals
+        try:
+            wait_for_worker(self, deadline)
+            result = self._drain_pending_applies(block=True, deadline=deadline)
+            self._totals = self._merge_results(self._totals, result)
+        except CloseTimeoutError:
+
+            def settle(held: HeldJobs) -> None:
+                applied, released = apply_taken_batch(self.workflow, held)
+                self._totals = self._merge_results(
+                    self._totals, WorkflowWorkerResult(applied=applied, released=released)
+                )
+
+            settle_each(self._drain.take_all(), settle)
+            return self._totals
+        self._terminal_state.raise_if_failed()
+        return self._totals
 
     def close(self, timeout: float | None = 5.0) -> WorkflowWorkerResult:
         deadline = CloseDeadline.start(timeout)
@@ -354,18 +400,13 @@ class WorkflowWorker:
                 )
             self._pending_applies.append(
                 self._apply_executor.submit(
-                    self.workflow.handle_claimed_batch_count,
-                    state_name,
-                    jobs,
+                    self._handle_held,
+                    self._drain.hold(jobs, state_name),
                 )
             )
             return result
 
-        if self.workflow._states[state_name].return_record:
-            applied = len(self.workflow.handle_claimed_batch(state_name, jobs))
-        else:
-            applied = self.workflow.handle_claimed_batch_count(state_name, jobs)
-        return self._merge_results(result, WorkflowWorkerResult(applied=applied))
+        return self._merge_results(result, self._handle_held(self._drain.hold(jobs, state_name)))
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
@@ -391,10 +432,10 @@ class WorkflowWorker:
 
         result = self._merge_results(result, WorkflowWorkerResult(claimed=len(jobs)))
 
-        for state_name, state_jobs in self._group_jobs_by_run_state(jobs).items():
+        for held in self._drain.hold_states(self._group_jobs_by_run_state(jobs)):
             if (
                 self._apply_executor is not None
-                and not self.workflow._states[state_name].return_record
+                and not self.workflow._states[held.state_name].return_record
             ):
                 while len(self._pending_applies) >= self.apply_async_depth:
                     result = self._merge_results(
@@ -402,19 +443,27 @@ class WorkflowWorker:
                     )
                 self._pending_applies.append(
                     self._apply_executor.submit(
-                        self.workflow.handle_claimed_batch_count,
-                        state_name,
-                        state_jobs,
+                        self._handle_held,
+                        held,
                     )
                 )
-            elif self.workflow._states[state_name].return_record:
-                applied = len(self.workflow.handle_claimed_batch(state_name, state_jobs))
-                result = self._merge_results(result, WorkflowWorkerResult(applied=applied))
             else:
-                applied = self.workflow.handle_claimed_batch_count(state_name, state_jobs)
-                result = self._merge_results(result, WorkflowWorkerResult(applied=applied))
+                result = self._merge_results(result, self._handle_held(held))
 
         return result
+
+    def _handle_held(self, held: HeldJobs) -> WorkflowWorkerResult:
+        """Handle claimed jobs, and hand back those a drain kept from starting."""
+        try:
+            if self.workflow._states[held.state_name].return_record:
+                applied = len(self.workflow.handle_claimed_batch(held.state_name, held))
+            else:
+                applied = self.workflow.handle_claimed_batch_count(held.state_name, held)
+        except BaseException:
+            held.settle()
+            raise
+        released = 0 if held.taken else release_held(self.workflow.client, held.unfinished())
+        return WorkflowWorkerResult(applied=applied, released=released)
 
     def _should_claim_any_state(self) -> bool:
         if not self.block_ms or len(self.states) <= 1:
@@ -493,7 +542,7 @@ class WorkflowWorker:
         if not self._pending_applies:
             return WorkflowWorkerResult()
 
-        applied_total = 0
+        total = WorkflowWorkerResult()
         count = 0
         if block:
             while self._pending_applies and (limit is None or count < limit):
@@ -510,15 +559,15 @@ class WorkflowWorker:
                     self._pending_applies.popleft()
                     raise
                 self._pending_applies.popleft()
-                applied_total += applied
+                total = self._merge_results(total, applied)
                 count += 1
         else:
-            retained: deque[Future[int]] = deque()
+            retained: deque[Future[WorkflowWorkerResult]] = deque()
             while self._pending_applies:
                 future = self._pending_applies.popleft()
                 if future.done() and (limit is None or count < limit):
                     try:
-                        applied_total += future.result()
+                        total = self._merge_results(total, future.result())
                     except BaseException:
                         retained.extend(self._pending_applies)
                         self._pending_applies = retained
@@ -527,7 +576,7 @@ class WorkflowWorker:
                 else:
                     retained.append(future)
             self._pending_applies = retained
-        return WorkflowWorkerResult(applied=applied_total)
+        return total
 
     @staticmethod
     def _merge_results(
@@ -538,4 +587,5 @@ class WorkflowWorker:
             applied=left.applied + right.applied,
             claim_calls=left.claim_calls + right.claim_calls,
             empty_claims=left.empty_claims + right.empty_claims,
+            released=left.released + right.released,
         )

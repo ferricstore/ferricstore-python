@@ -51,7 +51,8 @@ from ferricstore.worker_core import (
     WorkerTerminalState,
     can_fuse_complete_claim,
 )
-from ferricstore.worker_execution import close_queue_worker, drain_claim_plan
+from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S, WorkerDrain
+from ferricstore.worker_execution import close_queue_worker, drain_claim_plan, drain_queue_worker
 from ferricstore.worker_models import QueueFlowWorkerResult as QueueFlowWorkerResult
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
 
@@ -278,6 +279,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._close_operations = SyncCloseTaskRegistry()
         self._pending_claim_drain_resource = object()
         self._pending_claim_drain_required = False
+        self._drain = WorkerDrain()
         self._totals = QueueFlowWorkerResult()
         self._executor = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
         if self._executor is not None:
@@ -366,6 +368,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             raise RuntimeError("worker already running")
         self._terminal_state.reset()
         self._stop_event.clear()
+        self._drain.reset()
         self._running = True
         if active_thread is not None:
             self._active_thread = active_thread
@@ -447,6 +450,20 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             self._stop_event.set()
 
         self._run_gate.synchronized(stop_running)
+
+    def drain(
+        self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
+    ) -> QueueFlowWorkerResult:
+        """Stop, and hand back every Flow this worker does not finish in ``timeout``.
+
+        No more Flows are claimed. Claimed Flows whose handler has not started
+        are released at once, and running handlers may finish. When the time is
+        up, finished Flows are settled and the others released: Python cannot
+        stop their threads, but nothing such a handler still sends for its Flow
+        is taken. Called from the worker's own thread, as a signal handler may
+        be, it only asks, and ``run`` returns once the running handler is done.
+        """
+        return drain_queue_worker(self, timeout, reason)
 
     def close(self, timeout: float | None = 5.0) -> None:
         close_queue_worker(self, timeout)
@@ -700,7 +717,13 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
 
     @staticmethod
     def _has_progress(result: QueueFlowWorkerResult) -> bool:
-        return result.claimed > 0 or result.completed > 0 or result.retried > 0 or result.failed > 0
+        return (
+            result.claimed > 0
+            or result.completed > 0
+            or result.retried > 0
+            or result.failed > 0
+            or result.released > 0
+        )
 
     def _drain_claim_plan(
         self,
@@ -738,7 +761,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 enabled=self.fuse_complete_claim,
                 has_jobs=bool(handled.jobs),
                 has_mixed_results=handled.mixed_results is not None,
-                has_failures=bool(handled.failures),
+                has_failures=bool(handled.failures or handled.released),
                 claims_values=bool(self.claim_values) or self.claim_payload,
                 supported=callable(getattr(self.client, "complete_flows_and_claim_flows", None)),
             )
@@ -758,7 +781,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 enabled=self.fuse_complete_claim,
                 has_jobs=bool(handled.jobs),
                 has_mixed_results=handled.mixed_results is not None,
-                has_failures=bool(handled.failures),
+                has_failures=bool(handled.failures or handled.released),
                 claims_values=bool(self.claim_values) or self.claim_payload,
                 supported=callable(
                     getattr(self.claim_client, "submit_complete_flows_and_claim_flows", None)

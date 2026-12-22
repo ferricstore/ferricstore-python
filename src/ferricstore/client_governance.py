@@ -13,6 +13,7 @@ from ferricstore.client_state import _ClientMixinBase
 from ferricstore.config_validation import (
     normalize_optional_max_active_ms,
     validate_bool,
+    validate_optional_max_releases,
     validate_optional_policy_generation,
     validate_string_sequence,
 )
@@ -58,6 +59,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
         states: dict[str, FlowStatePolicyLike] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -70,6 +72,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
         _append(args, "EXPECTED_GENERATION", expected_generation)
         _append_bool(args, "REPLACE", replace)
         _append(args, "MAX_ACTIVE_MS", normalize_optional_max_active_ms(max_active_ms))
+        _append(args, "MAX_RELEASES", validate_optional_max_releases(max_releases))
         _append(args, "INDEXED_STATE_META", indexed_state_meta)
         if retry is not None:
             self._append_retry_policy(args, retry)

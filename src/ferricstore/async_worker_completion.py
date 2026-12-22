@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -7,7 +8,9 @@ from typing import TYPE_CHECKING, Any, cast
 from ferricstore.mutation_core import MutationBatchPlan, MutationKind
 from ferricstore.types import ClaimedFlow, FlowRecord
 from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_drain import HandledOutcomes, HeldJobs, release_held_async
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.workflow_types import Release
 
 if TYPE_CHECKING:
     from ferricstore.async_client_core import AsyncFlowClient
@@ -21,6 +24,19 @@ class _AsyncHandledBatch:
     first_result: Any = None
     mixed_results: list[tuple[AsyncFlowJob, Any]] | None = None
     failures: list[tuple[AsyncFlowJob, Exception]] | None = None
+    released: list[tuple[AsyncFlowJob, Release]] | None = None
+
+    @classmethod
+    def of(cls, held: HeldJobs, outcomes: list[Any] | None) -> _AsyncHandledBatch:
+        """Sort settled outcomes; ``None`` means a drain has the jobs."""
+        handled = HandledOutcomes(held, outcomes)
+        return cls(
+            jobs=handled.jobs,
+            first_result=handled.first_result,
+            mixed_results=handled.mixed_results,
+            failures=handled.failures,
+            released=handled.released,
+        )
 
 
 class AsyncWorkerCompletionMixin:
@@ -32,9 +48,19 @@ class AsyncWorkerCompletionMixin:
         on_error: str
 
     async def _finish_batch(self, handled: _AsyncHandledBatch) -> QueueFlowWorkerResult:
-        completed = await self._complete_successes(handled)
-        retried, failed = await self._handle_failures(handled.failures or [])
-        return QueueFlowWorkerResult(completed=completed, retried=retried, failed=failed)
+        try:
+            completed = await self._complete_successes(handled)
+            retried, failed = await self._handle_failures(handled.failures or [])
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await release_held_async(self.client, handled.released or [])
+            raise
+        return QueueFlowWorkerResult(
+            completed=completed,
+            retried=retried,
+            failed=failed,
+            released=await release_held_async(self.client, handled.released or []),
+        )
 
     async def _complete_successes(self, handled: _AsyncHandledBatch) -> int:
         if not handled.jobs:

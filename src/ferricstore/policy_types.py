@@ -26,6 +26,7 @@ class PolicySnapshot(_MappingResult):
     mode: FlowStateMode | None = None
     version: str | int | None = None
     max_active_ms: int | str | None = None
+    max_releases: int | None = None
     retry: dict[str, Any] | None = None
     retention: dict[str, Any] | None = None
     indexed_attributes: tuple[str, ...] = ()
@@ -89,6 +90,7 @@ class PolicySnapshot(_MappingResult):
             mode=mode,
             version=_optional_str_or_int(raw.get("version")),
             max_active_ms=_policy_max_active_ms(raw.get("max_active_ms"), value),
+            max_releases=_policy_max_releases(raw.get("max_releases"), value),
             retry=_optional_map(raw.get("retry"), value, "retry"),
             retention=_optional_map(raw.get("retention"), value, "retention"),
             indexed_attributes=indexed_attributes,
@@ -111,6 +113,12 @@ def _policy_max_active_ms(value: Any, raw: Any) -> int | str | None:
     if value is None or type(value) is int or isinstance(value, str):
         return value
     raise FerricStoreError("FLOW.POLICY returned invalid max_active_ms", raw=raw)
+
+
+def _policy_max_releases(value: Any, raw: Any) -> int | None:
+    if value is None or type(value) is int:
+        return value
+    raise FerricStoreError("FLOW.POLICY returned invalid max_releases", raw=raw)
 
 
 __all__ = ["MAX_POLICY_GENERATION", "PolicySnapshot"]

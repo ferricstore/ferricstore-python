@@ -78,6 +78,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "MAX_FIRES": "max_fires",
     "MAX_ATTEMPTS": "max_attempts",
     "MAX_ACTIVE_MS": "max_active_ms",
+    "MAX_RELEASES": "max_releases",
     "MAX_BYTES": "max_bytes",
     "MAXBYTES": "payload_max_bytes",
     "MAX_MS": "max_ms",

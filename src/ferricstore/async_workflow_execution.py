@@ -8,15 +8,17 @@ from typing import Any, Protocol, cast
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_queue_runtime import AsyncErrorMode, AsyncFlowJob, AsyncWorkflowHandler
 from ferricstore.async_workflow_context import AsyncWorkflowContext
+from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
 from ferricstore.batch_core import BatchValueMatcher, run_async_fanout
 from ferricstore.errors import FerricStoreError
 from ferricstore.lifecycle_core import raise_primary_with_cleanup
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan
 from ferricstore.types import BudgetPolicy, ClaimedFlow, FencedItem, FlowStateMode
 from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_drain import HeldJobs, finished_jobs, release_held_async
 from ferricstore.workflow_applied import AppliedWorkflowStep, parked_step
 from ferricstore.workflow_mutations import complete_mutation_options
-from ferricstore.workflow_types import Complete, Fail, Retry, Transition, fail, retry
+from ferricstore.workflow_types import Complete, Fail, Release, Retry, Transition, fail, retry
 
 
 class AsyncWorkflowExecutionHost(Protocol):
@@ -34,19 +36,19 @@ class AsyncWorkflowExecutionHost(Protocol):
         self,
         value: Any,
         attributes: dict[str, Any],
-    ) -> Transition | Complete | Retry | Fail: ...
+    ) -> Transition | Complete | Retry | Fail | Release: ...
 
     def _job_mutation(
         self,
         job: AsyncFlowJob,
-        outcome: Transition | Complete | Retry | Fail,
+        outcome: Transition | Complete | Retry | Fail | Release,
     ) -> JobMutation: ...
 
     async def _apply_uniform(
         self,
         state_name: str,
         jobs: list[ClaimedFlow],
-        outcome: Transition | Complete | Retry | Fail,
+        outcome: Transition | Complete | Retry | Fail | Release,
     ) -> None: ...
 
     def _uniform_partition_key(self, jobs: list[ClaimedFlow]) -> str | bytes | None: ...
@@ -66,7 +68,7 @@ async def handle_claimed_batch(
 
     async def run_one(
         job: AsyncFlowJob,
-    ) -> Transition | Complete | Retry | Fail | AppliedWorkflowStep:
+    ) -> Transition | Complete | Retry | Fail | Release | AppliedWorkflowStep:
         ctx = AsyncWorkflowContext(cast(Any, self), job, state_name)
         budget = None
         try:
@@ -116,13 +118,39 @@ async def handle_claimed_batch(
             )
         return self._merge_governance_attributes(value, ctx._governance_attributes)
 
-    outcomes = await run_async_fanout(
-        jobs,
-        run_one,
-        concurrent=True,
-        max_concurrency=self.concurrency,
-        stop_on_error=on_error == "raise",
-    )
+    if isinstance(jobs, HeldJobs):
+        held = jobs
+        await run_async_fanout(
+            range(len(held)),
+            lambda index: held.run(index, run_one),
+            concurrent=True,
+            max_concurrency=self.concurrency,
+            stop_on_error=on_error == "raise",
+        )
+        settled = held.settle()
+        if settled is None:
+            return 0
+        jobs, outcomes = finished_jobs(held)
+    else:
+        outcomes = await run_async_fanout(
+            jobs,
+            run_one,
+            concurrent=True,
+            max_concurrency=self.concurrency,
+            stop_on_error=on_error == "raise",
+        )
+    return await apply_outcomes(self, state_name, jobs, outcomes)
+
+
+async def apply_outcomes(
+    self: AsyncWorkflowExecutionHost,
+    state_name: str,
+    jobs: Sequence[AsyncFlowJob],
+    outcomes: Sequence[Any],
+) -> int:
+    """Apply what the handlers answered, one outcome a job."""
+    if not jobs:
+        return 0
 
     if any(isinstance(outcome, AppliedWorkflowStep) for outcome in outcomes):
         for job, outcome in zip(jobs, outcomes, strict=True):
@@ -138,7 +166,7 @@ async def handle_claimed_batch(
                 await self._apply_uniform(
                     state_name,
                     [outcome.job],
-                    cast(Transition | Complete | Retry | Fail, outcome.continuation),
+                    cast(Transition | Complete | Retry | Fail | Release, outcome.continuation),
                 )
             else:
                 await self._apply_uniform(
@@ -151,7 +179,7 @@ async def handle_claimed_batch(
                 raise outcome.error
         return len(jobs)
 
-    normal_outcomes = cast(list[Transition | Complete | Retry | Fail], outcomes)
+    normal_outcomes = cast(list[Transition | Complete | Retry | Fail | Release], outcomes)
     first = normal_outcomes[0]
     first_matcher = BatchValueMatcher(first)
     if all(first_matcher.matches(outcome) for outcome in normal_outcomes):
@@ -201,11 +229,23 @@ async def handle_claimed_batch(
     return len(jobs)
 
 
+async def apply_taken_batch(
+    self: AsyncWorkflowExecutionHost, held: HeldJobs
+) -> AsyncWorkflowWorkerResult:
+    """Apply what a drain took from its handlers, and hand the rest back."""
+    jobs, outcomes = finished_jobs(held)
+    try:
+        applied = await apply_outcomes(self, held.state_name, jobs, outcomes)
+    finally:
+        released = await release_held_async(self.client, held.unfinished())
+    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+
+
 async def apply_uniform(
     self: AsyncWorkflowExecutionHost,
     state_name: str,
     jobs: list[ClaimedFlow],
-    outcome: Transition | Complete | Retry | Fail,
+    outcome: Transition | Complete | Retry | Fail | Release,
 ) -> None:
     partition_key = self._uniform_partition_key(jobs)
     if isinstance(outcome, Transition):
@@ -287,6 +327,20 @@ async def apply_uniform(
             operation="FLOW.RETRY_MANY",
         )
         return
+    if isinstance(outcome, Release):
+        response = await self.client.release_many(
+            partition_key,
+            jobs,
+            run_at_ms=outcome.run_at_ms,
+            reason=outcome.reason,
+            independent=True,
+        )
+        validate_many_result(
+            response,
+            len(jobs),
+            operation="FLOW.RELEASE_MANY",
+        )
+        return
     response = await self.client.fail_many(
         partition_key,
         jobs,
@@ -310,6 +364,8 @@ async def apply_uniform(
 
 __all__ = [
     "AsyncWorkflowExecutionHost",
+    "apply_outcomes",
+    "apply_taken_batch",
     "apply_uniform",
     "handle_claimed_batch",
 ]

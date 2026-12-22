@@ -21,8 +21,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "WorkflowWorker": ("ferricstore.workflow_worker", "WorkflowWorker"),
 }
 for _name in (
-    "Complete Fail Handler Outcome Retry StateConfig Transition WorkflowWorkerResult "
-    "complete fail retry state transition"
+    "Complete Fail Handler Outcome Release Retry StateConfig Transition WorkflowWorkerResult "
+    "complete fail release retry state transition"
 ).split():
     _EXPORTS[_name] = ("ferricstore.workflow_types", _name)
 del _name
@@ -60,11 +60,13 @@ if TYPE_CHECKING:
     from ferricstore.workflow_runtime import Workflow as Workflow
     from ferricstore.workflow_types import Complete as Complete
     from ferricstore.workflow_types import Fail as Fail
+    from ferricstore.workflow_types import Release as Release
     from ferricstore.workflow_types import Retry as Retry
     from ferricstore.workflow_types import Transition as Transition
     from ferricstore.workflow_types import WorkflowWorkerResult as WorkflowWorkerResult
     from ferricstore.workflow_types import complete as complete
     from ferricstore.workflow_types import fail as fail
+    from ferricstore.workflow_types import release as release
     from ferricstore.workflow_types import retry as retry
     from ferricstore.workflow_types import state as state
     from ferricstore.workflow_types import transition as transition

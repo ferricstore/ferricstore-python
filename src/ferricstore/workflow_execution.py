@@ -10,6 +10,7 @@ from ferricstore.errors import FerricStoreError
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan
 from ferricstore.types import ClaimedFlow, FencedItem, FlowRecord
 from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_drain import UNFINISHED, HeldJobs, release_held
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_mutations import complete_mutation_options
 from ferricstore.workflow_types import (
@@ -18,6 +19,7 @@ from ferricstore.workflow_types import (
     Fail,
     Handler,
     Outcome,
+    Release,
     Retry,
     StateConfig,
     Transition,
@@ -202,17 +204,22 @@ def handle_known_state_batch(
         return [] if materialize else 0
 
     handler = self._handler_for(state_name)
+    held = jobs if isinstance(jobs, HeldJobs) else None
     mixed_outcomes: builtins.list[Outcome] | None = None
     outcomes_with_applied: builtins.list[Outcome | AppliedWorkflowStep] | None = None
     first_matcher: BatchValueMatcher | None = None
     first_outcome: Outcome | None = None
 
     for idx, job in enumerate(jobs):
+        if held is not None and held.drain.draining:
+            break
         ctx = self.context(job, state_name)
         try:
             outcome = self._run_handler_with_context(handler, ctx, state_name, job)
         except Exception as exc:
             outcome = self._exception_outcome(job, exc, state_name=state_name)
+        if held is not None:
+            held.answer(idx, outcome)
 
         if isinstance(outcome, AppliedWorkflowStep) or outcomes_with_applied is not None:
             if outcomes_with_applied is None:
@@ -238,6 +245,14 @@ def handle_known_state_batch(
             mixed_outcomes = [first for _ in range(idx)]
 
         mixed_outcomes.append(outcome)
+
+    if held is not None:
+        outcomes = held.settle()
+        if outcomes is None:
+            return [] if materialize else 0
+        jobs = held[: sum(outcome is not UNFINISHED for outcome in outcomes)]
+        if not jobs:
+            return [] if materialize else 0
 
     if outcomes_with_applied is not None:
         if materialize:
@@ -270,7 +285,7 @@ def handle_known_state_batch(
 
     normalized_outcomes = [
         outcome
-        if isinstance(outcome, (Transition, Complete, Retry, Fail))
+        if isinstance(outcome, (Transition, Complete, Retry, Fail, Release))
         else complete(result=outcome)
         for outcome in mixed_outcomes
     ]
@@ -325,6 +340,27 @@ def handle_known_state_batch(
     return len(jobs)
 
 
+def apply_taken_batch(self: WorkflowExecutionHost, held: HeldJobs) -> tuple[int, int]:
+    """Apply what a drain took from its handlers, and hand the rest back."""
+    applied = 0
+    error: BaseException | None = None
+    for job, outcome in zip(held, held.outcomes, strict=True):
+        if outcome is UNFINISHED:
+            continue
+        try:
+            if isinstance(outcome, AppliedWorkflowStep):
+                _apply_continuation(self, outcome, state_name=held.state_name)
+            else:
+                self.apply(job, outcome, state_name=held.state_name)
+            applied += 1
+        except Exception as exc:
+            error = error or exc
+    released = release_held(self.client, held.unfinished())
+    if error is not None:
+        raise error
+    return applied, released
+
+
 def apply_uniform_batch(
     self: WorkflowExecutionHost,
     jobs: Sequence[FlowRecord | ClaimedFlow],
@@ -364,7 +400,7 @@ def apply_uniform_batch(
 
     partition_key = self._uniform_partition_key(jobs)
 
-    if not isinstance(outcome, (Transition, Complete, Retry, Fail)):
+    if not isinstance(outcome, (Transition, Complete, Retry, Fail, Release)):
         outcome = complete(result=outcome)
 
     if isinstance(outcome, Transition):
@@ -449,6 +485,23 @@ def apply_uniform_batch(
             return len(jobs)
         return values
 
+    if isinstance(outcome, Release):
+        response = self.client.release_many(
+            partition_key,
+            cast(builtins.list[ClaimedFlow], jobs),
+            run_at_ms=outcome.run_at_ms,
+            reason=outcome.reason,
+            independent=True,
+        )
+        values = self._batch_response_list(
+            response,
+            len(jobs),
+            operation="FLOW.RELEASE_MANY",
+        )
+        if not materialize:
+            return len(jobs)
+        return values
+
     if isinstance(outcome, Fail):
         response = self.client.fail_many(
             partition_key,
@@ -478,6 +531,7 @@ def apply_uniform_batch(
 
 __all__ = [
     "WorkflowExecutionHost",
+    "apply_taken_batch",
     "apply_uniform_batch",
     "handle_known_state_batch",
 ]

@@ -389,7 +389,15 @@ Production rules:
 
 ## Graceful shutdown
 
-For sync workers:
+With ferricstore2 0.2.11 or newer, `drain()` finishes what it can and hands the
+rest to other workers at once ([Shutting Down](worker.md#shutting-down)):
+
+```python
+worker.drain(timeout=25, reason="deploy")  # await it on async workers
+worker.close()
+```
+
+With other servers, for sync workers:
 
 ```python
 worker.stop()

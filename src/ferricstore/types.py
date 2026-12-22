@@ -820,6 +820,11 @@ class FlowRecord:
         return None
 
     @property
+    def releases(self) -> int:
+        """How often workers handed the Flow back since it last moved on."""
+        return _optional_int(_get(self.raw or {}, "releases")) or 0
+
+    @property
     def payload_ref(self) -> str | None:
         """Where a payload too large to return inline is, for ``value_mget``."""
         return _optional_str(_get(self.raw or {}, "payload_ref"))

@@ -33,8 +33,38 @@ Use explicit outcomes for expected cases:
 | `complete(...)` | Workflow is done. |
 | `retry(...)` | Work should run again later. |
 | `fail(...)` | Workflow should become terminal failed. |
+| `release(...)` | This worker cannot do it now, and that is not the Flow's fault. |
 
 The SDK should not guess these decisions.
+
+## Handing a Flow back
+
+`release()` returns a claimed Flow to the state it ran from, with no attempt
+spent. Use it when the worker is the reason: it is shutting down, its GPU is
+gone, a dependency of this machine is missing.
+
+```python
+from ferricstore import release
+
+
+@workflow.state("render")
+def render(job):
+    if not gpu.available():
+        return release(reason="gpu lost", run_at_ms=now_ms() + 5_000)
+    return complete(result=gpu.render(job.payload))
+```
+
+`reason` is 1 to 64 bytes and kept in the history. Without `run_at_ms` the Flow
+is due at once. Queue handlers may return it too, and outside a handler there
+are `client.release(...)` and `client.release_many(...)`.
+
+A Flow may be released 100 times before it moves on. After that a release
+counts as a retry, so a Flow that stops every worker still ends. Set another
+limit with `client.install_policy(type, max_releases=...)`, and read the count
+as `record.releases`.
+
+This needs ferricstore2 0.2.11 or newer. In a group of nodes, run
+`CLUSTER.UPGRADE FINALIZE` once every node has that version.
 
 ## Handler exceptions use a policy
 
