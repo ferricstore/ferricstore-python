@@ -754,3 +754,75 @@ def test_an_async_drain_releases_what_did_not_start_while_a_handler_still_runs(k
         await worker.close()
 
     asyncio.run(scenario())
+
+
+def renewed(job: Any) -> ClaimedFlow:
+    return ClaimedFlow(job.id, b"renewed", job.fencing_token + 1, partition_key="p")
+
+
+class AdvancingClient(FakeClient):
+    def __init__(self, *batches: list[str]) -> None:
+        super().__init__(*batches)
+        self.leases: list[tuple[str, bytes, int]] = []
+
+    def advance(self, job: Any, **kwargs: Any) -> ClaimedFlow:
+        return renewed(job)
+
+    def release_many(self, partition_key: Any, jobs: Any, **kwargs: Any) -> Any:
+        self.leases.extend((job.id, job.lease_token, job.fencing_token) for job in jobs)
+        return super().release_many(partition_key, jobs, **kwargs)
+
+
+class AsyncAdvancingClient(AsyncFakeClient):
+    def __init__(self, *batches: list[str]) -> None:
+        super().__init__(*batches)
+        self.leases: list[tuple[str, bytes, int]] = []
+
+    async def advance(self, job: Any, **kwargs: Any) -> ClaimedFlow:
+        return renewed(job)
+
+    async def release_many(self, partition_key: Any, jobs: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        self.leases.extend((job.id, job.lease_token, job.fencing_token) for job in jobs)
+        return await super().release_many(partition_key, jobs, **kwargs)
+
+
+def test_a_drain_releases_the_lease_a_step_renewed(gate: threading.Event) -> None:
+    client = AdvancingClient(["a"])
+    workflow = FlowWorkflow(client, type="t")  # type: ignore[arg-type]
+    running = threading.Event()
+
+    @workflow.state("queued", claim_payload=False, claim_record=False)
+    def queued(ctx: Any) -> Any:
+        ctx.advance(to_state="queued")
+        running.set()
+        gate.wait(5)
+        return complete()
+
+    worker = WorkflowWorker(workflow, idle_sleep_s=0.001)
+    worker.start()
+    assert running.wait(5)
+    assert worker.drain(timeout=0.02).released == 1
+    assert client.leases == [("a", b"renewed", 2)]
+    gate.set()
+    worker.close()
+
+
+def test_an_async_drain_releases_the_lease_a_step_renewed() -> None:
+    async def scenario() -> None:
+        client = AsyncAdvancingClient(["a"])
+        workflow = AsyncWorkflow(client, type="t", idle_sleep_s=0.001, claim_payload=False)
+        running = asyncio.Event()
+
+        @workflow.state("queued")
+        async def queued(ctx: Any) -> Any:
+            await ctx.advance(to_state="queued")
+            running.set()
+            await asyncio.sleep(60)
+
+        workflow.start_workers()
+        await asyncio.wait_for(running.wait(), 5)
+        assert (await workflow.drain(timeout=0.02)).released == 1
+        assert client.leases == [("a", b"renewed", 2)]
+        await workflow.close()
+
+    asyncio.run(scenario())

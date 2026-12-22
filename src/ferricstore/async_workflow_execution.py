@@ -65,11 +65,14 @@ async def handle_claimed_batch(
         raise ValueError(f"no handler for workflow state: {state_name!r}")
 
     on_error = self.error_modes.get(state_name, self.on_error)
+    held = jobs if isinstance(jobs, HeldJobs) else None
 
     async def run_one(
         job: AsyncFlowJob,
     ) -> Transition | Complete | Retry | Fail | Release | AppliedWorkflowStep:
         ctx = AsyncWorkflowContext(cast(Any, self), job, state_name)
+        if held is not None:
+            held.follow(job, ctx)
         budget = None
         try:
             budget = ctx._state_budget(self.budget_policies.get(state_name))
@@ -118,8 +121,7 @@ async def handle_claimed_batch(
             )
         return self._merge_governance_attributes(value, ctx._governance_attributes)
 
-    if isinstance(jobs, HeldJobs):
-        held = jobs
+    if held is not None:
         await run_async_fanout(
             range(len(held)),
             lambda index: held.run(index, run_one),

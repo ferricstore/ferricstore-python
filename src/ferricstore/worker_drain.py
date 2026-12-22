@@ -57,6 +57,7 @@ class HeldJobs(list[HeldJob]):
         self._answers: list[Any] = [_Unfinished.WAITING] * len(self)
         self.outcomes: list[Any] = []
         self.tasks: set[asyncio.Task[Any]] = set()
+        self._contexts: dict[int, Any] = {}
         self.settled = False
         self.taken = False
 
@@ -88,6 +89,10 @@ class HeldJobs(list[HeldJob]):
                 waiting.append(job)
         return waiting
 
+    def follow(self, job: HeldJob, context: Any) -> None:
+        """Take the job's lease from its handler's context, where a step renews it."""
+        self._contexts[id(job)] = context
+
     def answer(self, index: int, outcome: Any) -> None:
         self._answers[index] = outcome
 
@@ -110,7 +115,7 @@ class HeldJobs(list[HeldJob]):
             return []
         handed_back = Release(reason=self.drain.reason)
         return [
-            (job, handed_back)
+            (self._contexts[id(job)].job if id(job) in self._contexts else job, handed_back)
             for job, outcome in zip(self, self.outcomes, strict=True)
             if outcome is _Unfinished.WAITING or outcome is _Unfinished.RUNNING
         ]

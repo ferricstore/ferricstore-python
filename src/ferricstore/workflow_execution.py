@@ -214,6 +214,8 @@ def handle_known_state_batch(
         if held is not None and not held.start(idx):
             break
         ctx = self.context(job, state_name)
+        if held is not None:
+            held.follow(job, ctx)
         try:
             outcome = self._run_handler_with_context(handler, ctx, state_name, job)
         except Exception as exc:
