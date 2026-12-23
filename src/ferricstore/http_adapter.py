@@ -19,6 +19,7 @@ from ferricstore.errors import (
     OverloadedError,
     classify_server_error,
 )
+from ferricstore.flow_options import FlowOptionPlan
 from ferricstore.flow_query_request import _with_flow_query_command_options
 from ferricstore.http_coalescing import CommandCoalescer
 from ferricstore.http_transport import (
@@ -327,6 +328,8 @@ class HttpAdapter:
             return _structured_command_exec(values, index, compact=self.compact)
         if name in _HTTP_STRUCTURED_FLOW_COMMANDS:
             return _structured_flow_command(values, index, compact=self.compact)
+        if name == "FLOW.COMPLETE_MANY":
+            values = _without_native_hint(values)
         if self.compact:
             return _compact_command(values, index)
         return _json_command(values, index)
@@ -557,6 +560,20 @@ def _encode_json_bytes(value: Any) -> bytes:
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode()
+
+
+def _without_native_hint(values: list[Any]) -> list[Any]:
+    """Drop TERMINAL_LOCAL_ONLY, which only the native protocol has a form for."""
+    plan = FlowOptionPlan(values)
+    index = 2
+    while index < len(values):
+        if plan.tokens[index] == "TERMINAL_LOCAL_ONLY":
+            return [*values[:index], *values[index + 2 :]]
+        width = plan.option_width(index)
+        if width is None:
+            break
+        index += width
+    return values
 
 
 def _json_command(command: Sequence[Any], index: int) -> list[Any]:

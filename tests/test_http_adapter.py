@@ -26,6 +26,7 @@ from ferricstore import (
     AsyncFlowClient,
     AsyncHttpAdapter,
     BackpressurePolicy,
+    ClaimedFlow,
     FlowClient,
     HttpAdapter,
 )
@@ -3247,3 +3248,31 @@ def test_async_http_adapter_empty_batch_invalidation_and_idempotent_close() -> N
         await adapter.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_complete_and_claim_over_http_leaves_the_native_only_hint_out(compact: bool) -> None:
+    # The commands an HTTP request names have no TERMINAL_LOCAL_ONLY: a server
+    # answered the completion with a syntax error and still ran the claim.
+    def respond(_request: dict[str, Any]) -> Response:
+        return 200, {"results": [{"status": "ok", "value": ["OK"]}, _claimed_none()]}, {}
+
+    def _claimed_none() -> dict[str, Any]:
+        return {"status": "ok", "value": []}
+
+    job = ClaimedFlow(id="a", partition_key="p", lease_token=b"lease", fencing_token=1)
+    with proxy_server(respond) as (url, state):
+        client = FlowClient(HttpAdapter.from_url(url, compact=compact))
+        try:
+            claimed = client.complete_flows_and_claim_flows(
+                [job], result="TERMINAL_LOCAL_ONLY", now_ms=1, type="t", worker="w"
+            )
+        finally:
+            client.close()
+    assert claimed == []
+    [request] = state.requests
+    complete = request["commands"][0]
+    assert complete[:2] == ["FLOW.COMPLETE_MANY", "p"]
+    assert [word for word in complete if isinstance(word, str)] == [
+        "FLOW.COMPLETE_MANY", "p", "RESULT", "NOW", "INDEPENDENT", "true", "ITEMS", "a",
+    ]  # fmt: skip
