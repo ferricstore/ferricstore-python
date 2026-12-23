@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
 from ferricstore.config_validation import (
     validate_bounded_nonnegative_int,
     validate_nonnegative_int,
@@ -59,6 +60,8 @@ class WorkflowWorker:
         priority: int | None = 0,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
         claim_partition_batch_size: int | None = None,
@@ -127,10 +130,12 @@ class WorkflowWorker:
         self.reclaim_ratio = reclaim_ratio
         self.partition_key = partition_key
         self.partition_keys = resolved_partition_keys
-        self.claim_partition_batch_size = (
+        self._claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        self.claim_partition_batch_size = self._claim_preference.page_size(
             claim_partition_batch_size
             if claim_partition_batch_size is not None
-            else len(self.partition_keys or []) or 1
+            else len(self.partition_keys or []) or 1,
+            self.partition_keys,
         )
         self.block_ms = block_ms
         self.idle_sleep_s = idle_sleep_s
@@ -391,6 +396,7 @@ class WorkflowWorker:
             priority=self.priority,
             reclaim_expired=self.reclaim_expired,
             reclaim_ratio=self.reclaim_ratio,
+            **self._claim_preference.claim_options(),
             block_ms=self.block_ms,
         )
         result = self._merge_results(result, WorkflowWorkerResult(claim_calls=1))
@@ -426,6 +432,7 @@ class WorkflowWorker:
             priority=self.priority,
             reclaim_expired=self.reclaim_expired,
             reclaim_ratio=self.reclaim_ratio,
+            **self._claim_preference.claim_options(),
             block_ms=self.block_ms,
             include_state=True,
         )

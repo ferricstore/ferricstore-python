@@ -17,6 +17,18 @@ The project is currently public alpha. APIs may change before `1.0`.
   claims, waiting Flows released, running handlers may finish, and at the
   timeout the finished ones are settled and the rest released. Worker results
   count them as `released`.
+- Preferred partitions (ferricstore2 0.2.12 or newer): `prefer_partitions` and
+  `prefer_window_ms` on `claim_due`, `claim_flows`, `reclaim`,
+  `complete_flows_and_claim_flows` and `open_push_subscription`, sync and
+  async. A claim takes the due Flows of those partitions first, in the order
+  given, and any other in its scope after them. Queue and workflow workers take
+  a list or a function they call before each claim, and then claim from all
+  their `partition_keys` at once, whatever `claim_partition_batch_size` says.
+- Fixed `complete_flows_and_claim_flows`, and workers with
+  `fuse_complete_claim=True`, over HTTP: the completion was refused with
+  `ERR syntax error`, because it carried an option only the native protocol
+  has. The claim of the same request still ran, so its Flows were held until
+  their leases ended.
 
 ## 0.18.0 - 2026-12-10
 

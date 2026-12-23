@@ -10,7 +10,7 @@ from ferricstore.config_validation import normalize_optional_max_active_ms
 from ferricstore.errors import (
     InvalidCommandError,
 )
-from ferricstore.flow_options import FlowOptionPlan
+from ferricstore.flow_options import FLOW_COUNTED_OPTIONS, FlowOptionPlan
 from ferricstore.protocol_common import (
     _coerce_bool,
     _command_token,
@@ -98,9 +98,9 @@ def _option_map(
                 payload["payload"] = _require_arg(args, idx + 1, "PAYLOAD")
                 idx += 2
             continue
-        if token == "PARTITIONS":
-            segment = consume_counted_arguments(args, idx + 1, label="PARTITIONS")
-            payload["partition_keys"] = list(segment.values)
+        if token in FLOW_COUNTED_OPTIONS:
+            segment = consume_counted_arguments(args, idx + 1, label=token)
+            payload[FLOW_COUNTED_OPTIONS[token]] = list(segment.values)
             idx = segment.next_index
             continue
         if token == "STATE":

@@ -9,10 +9,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
 from urllib.parse import urlparse
 
+from ferricstore.claim_preference import PreferredPartitions
 from ferricstore.client_core import FlowClient
 from ferricstore.client_ownership import resolve_sync_client_pair
 from ferricstore.config_validation import (
     validate_nonnegative_int,
+    validate_optional_nonnegative_int,
     validate_partition_key_sequence,
     validate_positive_int,
 )
@@ -122,6 +124,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         priority: int | None = 0,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -168,6 +172,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             claim_values=claim_values,
             claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
@@ -179,14 +185,11 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         claim_drain_batches = validate_positive_int(claim_drain_batches, name="claim_drain_batches")
         claim_prefetch = validate_nonnegative_int(claim_prefetch, name="claim_prefetch")
         complete_async_depth = validate_nonnegative_int(
-            complete_async_depth,
-            name="complete_async_depth",
+            complete_async_depth, name="complete_async_depth"
         )
-        if claim_scan_block_ms is not None:
-            claim_scan_block_ms = validate_nonnegative_int(
-                claim_scan_block_ms,
-                name="claim_scan_block_ms",
-            )
+        claim_scan_block_ms = validate_optional_nonnegative_int(
+            claim_scan_block_ms, name="claim_scan_block_ms"
+        )
         resolved_completion_clients = (
             list(completion_clients) if completion_clients is not None else None
         )
@@ -269,6 +272,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         runtime_config: QueueWorkerRuntimeConfig,
     ) -> None:
         self.claim_payload = runtime_config.claim_payload
+        self._claim_preference = runtime_config.claim_preference
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -814,6 +818,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             block_ms=block_ms,
             reclaim_expired=self.reclaim_expired,
             reclaim_ratio=self.reclaim_ratio,
+            **self._claim_preference_options(claim_partition_key, claim_partition_keys),
         )
         if submitted is None:
             return None
@@ -862,6 +867,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 block_ms=block_ms,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
             ),
         )
 

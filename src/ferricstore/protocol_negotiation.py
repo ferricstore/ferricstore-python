@@ -57,6 +57,7 @@ class NegotiatedProtocolCapabilities:
     flow_query: FlowQueryCapabilities
     compact_pubsub_publish: bool
     compact_stream_xadd: bool
+    claim_preference: bool
 
 
 def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
@@ -117,6 +118,7 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         flow_query=flow_query,
         compact_pubsub_publish=compact_pubsub_publish,
         compact_stream_xadd=compact_stream_xadd,
+        claim_preference=_map_get(capabilities, "claim_preference") is True,
     )
 
 
@@ -142,6 +144,7 @@ def apply_hello_negotiation(adapter: Any, value: Any) -> NegotiatedProtocolCapab
     adapter._negotiated_capabilities = negotiated
     adapter._compact_pubsub_publish = negotiated.compact_pubsub_publish
     adapter._compact_stream_xadd = negotiated.compact_stream_xadd
+    adapter._claim_preference = negotiated.claim_preference
     _reconfigure_frame_assembler(adapter)
     return negotiated
 
@@ -159,6 +162,7 @@ def reset_hello_negotiation(adapter: Any) -> None:
     adapter._negotiated_capabilities = None
     adapter._compact_pubsub_publish = False
     adapter._compact_stream_xadd = False
+    adapter._claim_preference = False
     assembler = getattr(adapter, "_response_frame_assembler", None)
     if assembler is not None:
         assembler.clear()

@@ -103,6 +103,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "PAYLOAD_MAX_BYTES": "payload_max_bytes",
     "PAYLOAD_REF": "payload_ref",
     "PRIORITY": "priority",
+    "PREFER_WINDOW_MS": "prefer_window_ms",
     "POLICY_HASH": "policy_hash",
     "POLICY_VERSION": "policy_version",
     "REASON": "reason",
@@ -174,11 +175,16 @@ FLOW_OPTION_TOKENS = frozenset(FLOW_OPTION_FIELD_NAMES) | frozenset(
         "NOPAYLOAD",
         "OVERRIDE_VALUE",
         "PARTITIONS",
+        "PREFER_PARTITIONS",
         "RETURN",
         "VALUE",
         "VALUE_REF",
     }
 )
+FLOW_COUNTED_OPTIONS = {
+    "PARTITIONS": "partition_keys",
+    "PREFER_PARTITIONS": "prefer_partitions",
+}
 _MAX_FLOW_OPTION_TOKEN_BYTES = max(len(token) for token in FLOW_OPTION_TOKENS)
 _FLOW_OPTION_BYTES = {token.encode("ascii"): token for token in FLOW_OPTION_TOKENS}
 
@@ -215,7 +221,7 @@ class FlowOptionPlan:
                     valid[index] = self._suffix(valid, index + 1) or self._suffix(valid, index + 2)
                 else:
                     valid[index] = self._suffix(valid, index + 2)
-            elif token == "PARTITIONS":
+            elif token in FLOW_COUNTED_OPTIONS:
                 count = _non_negative_int(args[index + 1] if index + 1 < size else None)
                 if count is not None:
                     valid[index] = self._suffix(valid, index + 2 + count)
@@ -249,7 +255,7 @@ class FlowOptionPlan:
             return None
         if token == "NOPAYLOAD" or (token == "PAYLOAD" and self.payload_is_flag(index)):
             return 1
-        if token == "PARTITIONS":
+        if token in FLOW_COUNTED_OPTIONS:
             count = _non_negative_int(self.args[index + 1] if index + 1 < len(self.args) else None)
             return None if count is None else 2 + count
         return 3 if token in FLOW_THREE_VALUE_OPTIONS else 2

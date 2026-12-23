@@ -207,6 +207,31 @@ Default behavior:
 | Blocking | `block_ms=None` means one immediate claim attempt. Set `block_ms` to wait server-side. |
 | Lease recovery | `reclaim_expired=True` by default for `claim_due`; set it explicitly on lean worker paths when desired. |
 
+### Partitions to take first
+
+With ferricstore2 0.2.12 or newer a claim can name up to 16 partitions it takes
+Flows from first, best first. It takes the others once those have none:
+
+```python
+jobs = client.claim_flows(
+    "inference",
+    worker="gpu-1",
+    partition_key="ANY",
+    prefer_partitions=["model:llama", "model:qwen"],
+    prefer_window_ms=60_000,
+)
+```
+
+- A preference orders Flows of one priority; a higher priority still goes first.
+- No Flow is passed over for one that fell due `prefer_window_ms` or more after
+  it. The server's default is 60,000.
+- Each preferred partition must be one the claim takes from: use
+  `partition_key="ANY"` or list it in `partition_keys`. The server refuses
+  others. An empty list prefers nothing.
+- `claim_due`, `claim_flows`, `reclaim`, `complete_flows_and_claim_flows` and
+  `open_push_subscription` take both options, sync and async. Older servers
+  refuse them (over HTTP with `ERR syntax error`).
+
 ## `reclaim`
 
 Claims expired leases, typically for recovery workers.
@@ -217,7 +242,8 @@ records = client.reclaim("order", worker="reaper-1", limit=100)
 
 `reclaim` supports the same partition and response controls as `claim_due`:
 `partition_key`, `partition_keys`, `priority`, `include_record`, `payload`,
-`payload_max_bytes`, `values`, and `value_max_bytes`.
+`payload_max_bytes`, `values`, `value_max_bytes`, `prefer_partitions`, and
+`prefer_window_ms`.
 
 ## `extend_lease`
 

@@ -20,6 +20,7 @@ from ferricstore.protocol_flow_codec import (
 from ferricstore.protocol_push import (
     adapter_supports_flow_push,
     build_push_claim_payload,
+    require_push_preference,
 )
 
 
@@ -66,6 +67,8 @@ async def async_open_push_subscription(
     reclaim_expired: bool = False,
     reclaim_ratio: int = 25,
     priority: int | None = None,
+    prefer_partitions: Sequence[str | bytes] | None = None,
+    prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> AsyncFlowPushSubscription:
     await adapter._ensure_connected()
@@ -83,7 +86,10 @@ async def async_open_push_subscription(
         reclaim_expired=reclaim_expired,
         reclaim_ratio=reclaim_ratio,
         priority=priority,
+        prefer_partitions=prefer_partitions,
+        prefer_window_ms=prefer_window_ms,
     )
+    require_push_preference(adapter, claim_payload)
     sub_id = int(getattr(adapter, "_push_subscription_seq", 0)) + 1
     adapter._push_subscription_seq = sub_id
     body = _compact_flow_push_subscribe_payload(sub_id, initial_credits, max_batch, claim_payload)

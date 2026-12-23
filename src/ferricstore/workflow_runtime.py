@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+from ferricstore.claim_preference import given_preference
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import validate_string_sequence
 from ferricstore.errors import FerricStoreError
@@ -209,10 +210,13 @@ class Workflow(_WorkflowProducerMixin):
         priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         block_ms: int | None = None,
     ) -> builtins.list[FlowRecord | ClaimedFlow]:
         config = self._states[state_name]
         claim_client = getattr(self, "claim_client", self.client)
+        preference = given_preference(prefer_partitions, prefer_window_ms)
         if not config.claim_record and not config.claim_payload and not config.claim_values:
             jobs = claim_client.claim_flows(
                 self.type,
@@ -225,6 +229,7 @@ class Workflow(_WorkflowProducerMixin):
                 priority=priority,
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
+                **preference,
                 block_ms=block_ms,
             )
             return cast(
@@ -245,6 +250,7 @@ class Workflow(_WorkflowProducerMixin):
                 priority=priority,
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
+                **preference,
                 block_ms=block_ms,
                 payload=config.claim_payload,
                 values=config.claim_values,
@@ -282,6 +288,8 @@ class Workflow(_WorkflowProducerMixin):
         priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
         jobs = self.claim_due(
             state_name,
@@ -292,6 +300,8 @@ class Workflow(_WorkflowProducerMixin):
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
         )
         return [self.handle(job) for job in jobs]
 
@@ -306,6 +316,8 @@ class Workflow(_WorkflowProducerMixin):
         priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
         jobs = self.claim_due(
             state_name,
@@ -316,6 +328,8 @@ class Workflow(_WorkflowProducerMixin):
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
         )
         return self.handle_claimed_batch(state_name, jobs)
 

@@ -51,7 +51,6 @@ from ferricstore.lifecycle_core import (
     try_set_future_result,
 )
 from ferricstore.omitted_payloads import fill_omitted_from, settle_claim_future
-from ferricstore.protocol_push import SyncFlowPushSubscription, push_return_mode
 from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
@@ -83,6 +82,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_record: bool | None = None,
         job_only: bool | None = None,
         payload: bool | None = None,
@@ -108,6 +109,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             block_ms=block_ms,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             include_record=include_record,
             payload=payload,
             payload_max_bytes=payload_max_bytes,
@@ -142,6 +145,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_record: bool | None = None,
         job_only: bool | None = None,
         payload: bool | None = None,
@@ -169,6 +174,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             block_ms=block_ms,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             include_record=include_record,
             payload=payload,
             payload_max_bytes=payload_max_bytes,
@@ -243,37 +250,6 @@ class _ClientClaimsMixin(_ClientMixinBase):
             return self._records(response)
         return ClaimedFlow.from_compact_rows(response)
 
-    def open_push_subscription(
-        self,
-        type: str,
-        *,
-        worker: str,
-        initial_credits: int,
-        max_batch: int = 32,
-        include_state: bool = False,
-        include_attributes: bool = False,
-        **options: Any,
-    ) -> SyncFlowPushSubscription:
-        """Open a credit-based push delivery subscription (ADR-037)."""
-        opener = getattr(self.executor, "open_flow_push_subscription", None)
-        if opener is None:
-            raise FerricStoreError("transport executor does not support flow push delivery")
-        return_mode = push_return_mode(
-            include_state=include_state, include_attributes=include_attributes
-        )
-        return cast(
-            SyncFlowPushSubscription,
-            opener(
-                flow_type=type,
-                worker=worker,
-                initial_credits=initial_credits,
-                max_batch=max_batch,
-                return_mode=return_mode,
-                decoder=ClaimedFlow.from_compact_rows,
-                **options,
-            ),
-        )
-
     def claim_flows(
         self,
         type: str,
@@ -290,6 +266,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
         fork: tuple[str, str] | None = None,
@@ -311,6 +289,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 block_ms=block_ms,
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
+                prefer_partitions=prefer_partitions,
+                prefer_window_ms=prefer_window_ms,
                 include_record=False,
                 include_state=include_state,
                 include_attributes=include_attributes,
@@ -338,6 +318,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
     ) -> Future[builtins.list[ClaimedFlow]]:
@@ -357,6 +339,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 block_ms=block_ms,
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
+                prefer_partitions=prefer_partitions,
+                prefer_window_ms=prefer_window_ms,
                 include_record=False,
                 include_state=include_state,
                 include_attributes=include_attributes,
@@ -386,6 +370,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         values: builtins.list[str] | None = None,
         value_max_bytes: int | None = None,
         include_attributes: bool = True,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord] | builtins.list[ClaimedFlow]:
         include_record = _resolve_include_record(include_record, job_only)
         if state not in (None, "running"):
@@ -406,6 +392,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             values=values,
             value_max_bytes=value_max_bytes,
             include_attributes=include_attributes,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
         )
         response = self._execute_claim_command(args)
         records = self._decode_claim_due_response(response, include_record)
@@ -797,6 +785,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
     ) -> builtins.list[ClaimedFlow]:
@@ -816,6 +806,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 block_ms=block_ms,
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
+                prefer_partitions=prefer_partitions,
+                prefer_window_ms=prefer_window_ms,
                 include_state=include_state,
                 include_attributes=include_attributes,
             )
@@ -842,6 +834,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             block_ms=block_ms,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             include_record=False,
             include_state=include_state,
             include_attributes=include_attributes,
@@ -885,6 +879,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
     ) -> tuple[Future[int], Future[builtins.list[ClaimedFlow]]] | None:
@@ -914,6 +910,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             block_ms=block_ms,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             include_record=False,
             include_state=include_state,
             include_attributes=include_attributes,

@@ -34,10 +34,10 @@ from ferricstore.async_workflow_execution import (
 )
 from ferricstore.async_workflow_producer import _AsyncWorkflowProducerMixin
 from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
     validate_bool,
-    validate_nonnegative_int,
     validate_optional_flow_priority,
     validate_optional_nonnegative_int,
     validate_partition_key_sequence,
@@ -122,6 +122,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         retry_policy: RetryPolicy | None = None,
         value_config: ValueConfig | None = None,
         priority: int | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -136,8 +138,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             claim_partition_batch_size,
             name="claim_partition_batch_size",
         )
-        if block_ms is not None:
-            block_ms = validate_nonnegative_int(block_ms, name="block_ms")
+        block_ms = validate_optional_nonnegative_int(block_ms, name="block_ms")
         producer_loop_thread = validate_bool(
             producer_loop_thread,
             name="producer_loop_thread",
@@ -147,6 +148,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             value_max_bytes,
             name="value_max_bytes",
         )
+        claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
         idle_sleep_s, _max_idle_sleep_s = validate_worker_idle_timing(idle_sleep_s, None)
         if exception_policy is not None and on_error is not None:
             raise ValueError("exception_policy and on_error are mutually exclusive")
@@ -210,7 +212,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self.workers = workers
         self.concurrency = concurrency
         self.batch_size = min(batch_size, FLOW_MANY_BATCH_LIMIT)
-        self.claim_partition_batch_size = claim_partition_batch_size
+        self._claim_preference = claim_preference
+        self.claim_partition_batch_size = claim_preference.page_size(
+            claim_partition_batch_size, self.partition_keys
+        )
         self.server_shards = server_shards
         self.idle_sleep_s = idle_sleep_s
         self.block_ms = block_ms
@@ -427,6 +432,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             "priority": self.priority,
             "reclaim_expired": None,
             "block_ms": self.block_ms,
+            **self._claim_preference.claim_options(),
         }
         if self.claim_values is not None or self.claim_payload:
             jobs = cast(
@@ -470,6 +476,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             reclaim_expired=None,
             block_ms=self.block_ms,
             include_state=True,
+            **self._claim_preference.claim_options(),
         )
         result = AsyncWorkflowWorkerResult(claim_calls=1)
         if not jobs:
