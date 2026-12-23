@@ -169,6 +169,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._authenticated = False
         self._negotiated_capabilities: Any = None
         self._compact_pubsub_publish = self._compact_stream_xadd = False
+        self._claim_preference = False
         self._events: deque[Any] = deque()
         self._events_cv = asyncio.Condition()
         self._event_error: BaseException | None = None

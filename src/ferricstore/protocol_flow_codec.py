@@ -37,6 +37,8 @@ from ferricstore.protocol_constants import (
 )
 
 _I64_MAX = (1 << 63) - 1
+# Set in a claim's partition mode when the partitions it prefers follow.
+_COMPACT_CLAIM_PREFERS = 0x80
 
 
 def _new_compact_budget(initial_size: int) -> _CompactPayloadBudget | None:
@@ -135,7 +137,17 @@ def _compact_flow_create_many_payload(payload: dict[str, Any]) -> bytes | None:
     return b"".join(parts)
 
 
-def _compact_flow_claim_due_payload(payload: dict[str, Any]) -> bytes | None:
+def _compact_flow_claim_due_payload(
+    payload: dict[str, Any],
+    *,
+    preference: bool = False,
+) -> bytes | None:
+    """A claim in the compact form, or ``None`` when it has to go as a map.
+
+    ``preference`` says that the server announced ``claim_preference``. Without
+    it a claim that prefers partitions goes as a map, which an older server
+    refuses by the option's name.
+    """
     allowed = {
         "type",
         "state",
@@ -150,6 +162,8 @@ def _compact_flow_claim_due_payload(payload: dict[str, Any]) -> bytes | None:
         "reclaim_ratio",
         "priority",
     }
+    if preference:
+        allowed |= {"prefer_partitions", "prefer_window_ms"}
     if not set(payload).issubset(allowed):
         return None
     if "partition_key" in payload and "partition_keys" in payload:
@@ -185,6 +199,14 @@ def _compact_flow_claim_due_payload(payload: dict[str, Any]) -> bytes | None:
     partition_mode, partition_body = _compact_partition_request(payload, budget=budget)
     if partition_mode is None:
         return None
+    if "prefer_partitions" in payload:
+        window_ms = _compact_i64(payload.get("prefer_window_ms", -1))
+        preferred = _compact_partition_list(payload["prefer_partitions"], budget=budget)
+        if window_ms is None or preferred is None:
+            return None
+        budget.reserve(_COMPACT_I64.size)
+        partition_mode |= _COMPACT_CLAIM_PREFERS
+        partition_body += _COMPACT_I64.pack(window_ms) + preferred
 
     return b"".join(
         [
@@ -250,7 +272,7 @@ def _compact_flow_push_subscribe_payload(
     claim_copy = dict(claim_payload)
     claim_copy["limit"] = max_batch
     claim_copy.setdefault("block_ms", -1)
-    claim_bytes = _compact_flow_claim_due_payload(claim_copy)
+    claim_bytes = _compact_flow_claim_due_payload(claim_copy, preference=True)
     if claim_bytes is None:
         return None
     return (
@@ -629,19 +651,27 @@ def _compact_partition_request(
             return None, b""
         return 1, _compact_binary(value)
     if "partition_keys" in payload:
-        values = payload.get("partition_keys")
-        if not isinstance(values, list):
-            return None, b""
-        if budget is not None:
-            budget.reserve(_COMPACT_U32.size)
-        parts = [struct.pack(">I", len(values))]
-        for value in values:
-            encoded = _bounded_maybe_bytes(value, budget=budget)
-            if encoded is None:
-                return None, b""
-            parts.append(_compact_binary(encoded))
-        return 2, b"".join(parts)
+        body = _compact_partition_list(payload.get("partition_keys"), budget=budget)
+        return (None, b"") if body is None else (2, body)
     return 0, b""
+
+
+def _compact_partition_list(
+    values: Any,
+    *,
+    budget: _CompactPayloadBudget | None = None,
+) -> bytes | None:
+    if not isinstance(values, list):
+        return None
+    if budget is not None:
+        budget.reserve(_COMPACT_U32.size)
+    parts = [struct.pack(">I", len(values))]
+    for value in values:
+        encoded = _bounded_maybe_bytes(value, budget=budget)
+        if encoded is None:
+            return None
+        parts.append(_compact_binary(encoded))
+    return b"".join(parts)
 
 
 def _maybe_bytes(value: Any) -> bytes | None:

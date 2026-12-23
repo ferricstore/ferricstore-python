@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from ferricstore.batch_core import run_sync_fanout_on_executor
+from ferricstore.claim_preference import ClaimPreference
 from ferricstore.client_core import FlowClient
 from ferricstore.worker_completion import FlowJob, _HandledBatch
 from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
@@ -58,6 +59,7 @@ class SyncWorkerClaimMixin:
         priority: int | None
         reclaim_expired: bool | None
         reclaim_ratio: int | None
+        _claim_preference: ClaimPreference
         scan_before_blocking: bool
         state: str | None
         states: list[str] | None
@@ -163,6 +165,17 @@ class SyncWorkerClaimMixin:
                 return self._pending_claims.pop(idx)
         return None
 
+    def _claim_preference_options(
+        self,
+        partition_key: str | bytes | None,
+        partition_keys: list[str | bytes] | None,
+    ) -> dict[str, Any]:
+        """A claim of other partitions than the worker's own prefers only among them."""
+        claimed = partition_keys or ([] if partition_key is None else [partition_key])
+        own = set(self.partition_keys) if self.partition_keys else {self.partition_key}
+        narrower = bool(claimed) and set(claimed) != own
+        return self._claim_preference.claim_options(claimed if narrower else None)
+
     def _claim_flows_future(
         self,
         *,
@@ -186,6 +199,7 @@ class SyncWorkerClaimMixin:
                     priority=self.priority,
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
+                    **self._claim_preference_options(claim_partition_key, claim_partition_keys),
                     block_ms=block_ms,
                     payload=self.claim_payload,
                     values=self.claim_values,
@@ -207,6 +221,7 @@ class SyncWorkerClaimMixin:
                 priority=self.priority,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
                 block_ms=block_ms,
             ),
         )
@@ -273,6 +288,7 @@ class SyncWorkerClaimMixin:
                     priority=self.priority,
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
+                    **self._claim_preference_options(claim_partition_key, claim_partition_keys),
                     block_ms=block_ms,
                     payload=self.claim_payload,
                     values=self.claim_values,
@@ -294,6 +310,7 @@ class SyncWorkerClaimMixin:
                 priority=self.priority,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
                 block_ms=block_ms,
             ),
         )

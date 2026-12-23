@@ -26,6 +26,7 @@ from ferricstore.async_worker_completion import (
     _AsyncHandledBatch,
 )
 from ferricstore.batch_core import run_async_fanout
+from ferricstore.claim_preference import PreferredPartitions
 from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.lifecycle_core import (
     AsyncCloseCoordinator,
@@ -170,6 +171,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         priority: int | None = 0,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -213,6 +216,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            prefer_partitions=prefer_partitions,
+            prefer_window_ms=prefer_window_ms,
             claim_values=claim_values,
             claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
@@ -271,6 +276,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.complete_independent = runtime_config.complete_independent
         self.partition_key = partition_key
         self.partition_keys = resolved_partition_keys
+        self._claim_preference = runtime_config.claim_preference
         self.claim_partition_batch_size = runtime_config.claim_partition_batch_size or 1
         try:
             self._initialize_runtime_state(wake_coordinator)
@@ -664,6 +670,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 block_ms=self.block_ms,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference.claim_options(),
             )
             self._prefetched_jobs = list(next_jobs)
             return QueueFlowWorkerResult(completed=len(handled.jobs)), 1
@@ -692,6 +699,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     priority=self.priority,
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
+                    **self._claim_preference.claim_options(),
                     block_ms=self.block_ms,
                     payload=self.claim_payload,
                     values=self.claim_values,
@@ -713,6 +721,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 priority=self.priority,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference.claim_options(),
                 block_ms=self.block_ms,
             ),
         )

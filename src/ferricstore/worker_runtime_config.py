@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
 from ferricstore.config_validation import (
     validate_bool,
     validate_bounded_nonnegative_int,
@@ -40,6 +41,7 @@ class QueueWorkerRuntimeConfig:
     priority: int | None
     reclaim_expired: bool | None
     reclaim_ratio: int | None
+    claim_preference: ClaimPreference
     claim_values: list[str] | None
     claim_payload: bool
     value_max_bytes: int | None
@@ -73,6 +75,8 @@ class QueueWorkerRuntimeConfig:
         priority: int | None = 0,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -103,6 +107,10 @@ class QueueWorkerRuntimeConfig:
         claim_partition_batch_size = validate_optional_positive_int(
             claim_partition_batch_size,
             name="claim_partition_batch_size",
+        )
+        claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        claim_partition_batch_size = claim_preference.page_size(
+            claim_partition_batch_size, resolved_partition_keys
         )
         if block_ms is not None:
             block_ms = validate_nonnegative_int(block_ms, name="block_ms")
@@ -180,6 +188,7 @@ class QueueWorkerRuntimeConfig:
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
+            claim_preference=claim_preference,
             claim_values=resolved_claim_values,
             claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,

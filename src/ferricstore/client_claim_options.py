@@ -4,6 +4,7 @@ import builtins
 from collections.abc import Sequence
 from typing import Any
 
+from ferricstore.claim_preference import append_claim_preference
 from ferricstore.client_helpers import (
     _append,
     _append_bool,
@@ -39,6 +40,8 @@ def _claim_due_command_args(
     block_ms: int | None = None,
     reclaim_expired: bool | None = None,
     reclaim_ratio: int | None = None,
+    prefer_partitions: Sequence[str | bytes] | None = None,
+    prefer_window_ms: int | None = None,
     fork: tuple[str, str] | None = None,
     include_record: bool = True,
     payload: bool | None = None,
@@ -106,6 +109,7 @@ def _claim_due_command_args(
     _append_value_return(args, values=values, value_max_bytes=value_max_bytes)
     _append_bool(args, "RECLAIM_EXPIRED", reclaim_expired)
     _append(args, "RECLAIM_RATIO", reclaim_ratio)
+    append_claim_preference(args, prefer_partitions, prefer_window_ms)
     _append_fork_lane(args, fork, partition_key, partition_keys)
     return args
 
@@ -142,6 +146,8 @@ def _reclaim_command_args(
     values: builtins.list[str] | None,
     value_max_bytes: int | None,
     include_attributes: bool,
+    prefer_partitions: Sequence[str | bytes] | None,
+    prefer_window_ms: int | None,
 ) -> builtins.list[Any]:
     lease_ms = validate_positive_int(lease_ms, name="lease_ms")
     limit = validate_positive_int(limit, name="limit")
@@ -178,6 +184,7 @@ def _reclaim_command_args(
         _append(args, "RETURN", "RECORDS")
     _append_payload_read(args, payload, payload_max_bytes)
     _append_value_return(args, values=values, value_max_bytes=value_max_bytes)
+    append_claim_preference(args, prefer_partitions, prefer_window_ms)
     return args
 
 

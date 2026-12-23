@@ -90,6 +90,34 @@ wait for their lease to end.
 A handler hands its own Flow back with `return release(reason="spot")`, see
 [Retry and Errors](retry.md#handing-a-flow-back).
 
+## Preferring Partitions
+
+A worker that is quicker with some work than with other, such as a GPU worker
+with a model loaded, can take that work first (ferricstore2 0.2.12 or newer):
+
+```python
+loaded = ["model:llama"]
+
+worker = queue.worker(
+    partition_key="ANY",
+    prefer_partitions=lambda: loaded,
+    prefer_window_ms=60_000,
+)
+```
+
+`prefer_partitions` is a list, best first, or a function the worker calls before
+each claim. A claim that is already waiting on the server keeps the list it was
+sent with. When the preferred partitions have no due Flow, the worker takes the
+oldest of the others; no Flow is passed over for one that fell due
+`prefer_window_ms` or more after it.
+
+The worker has to claim from the partitions it prefers: use
+`partition_key="ANY"` or put them in `partition_keys`. It then claims from all
+its `partition_keys` at once, whatever `claim_partition_batch_size` says;
+`run_batch_once_for_partition_keys` prefers only among the ones you give it. Queue
+and workflow workers take both options, and so do `AsyncQueueFlowWorker` and
+`AsyncWorkflow`.
+
 ## Production Notes
 
 Use multiple worker processes for parallelism. Partition keys decide ordering:
