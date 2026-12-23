@@ -6,13 +6,16 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.19.0 - 2026-12-23
+
 - Release (ferricstore2 0.2.11 or newer): `release(id, ...)` and
   `release_many(partition_key, jobs, ...)` on `FlowClient` and
   `AsyncFlowClient` hand claimed Flows back with no attempt spent, due at once
   or at `run_at_ms`, with an optional `reason` for the history. Queue and
   workflow handlers may return `release(reason=..., run_at_ms=...)`.
-  `install_policy(max_releases=...)` limits how often, and
-  `FlowRecord.releases` counts them. Native opcodes 0x0261 and 0x0262.
+  `install_policy(max_releases=...)` (across `FlowClient`, `QueueClient`,
+  `Queue`, `WorkflowClient`, and their async counterparts) limits how often,
+  and `FlowRecord.releases` counts them. Native opcodes 0x0261 and 0x0262.
 - `drain(timeout=25, reason="drain")` on every worker, sync and async: no more
   claims, waiting Flows released, running handlers may finish, and at the
   timeout the finished ones are settled and the rest released. Worker results
@@ -22,13 +25,21 @@ The project is currently public alpha. APIs may change before `1.0`.
   `complete_flows_and_claim_flows` and `open_push_subscription`, sync and
   async. A claim takes the due Flows of those partitions first, in the order
   given, and any other in its scope after them. Queue and workflow workers take
-  a list or a function they call before each claim, and then claim from all
-  their `partition_keys` at once, whatever `claim_partition_batch_size` says.
+  a list or a function they call before each claim, claiming up to the server's
+  64 partition-state footprint per batch and negotiating compact
+  `FLOW.CLAIM_DUE` when the server advertises `claim_preference`.
 - Fixed `complete_flows_and_claim_flows`, and workers with
   `fuse_complete_claim=True`, over HTTP: the completion was refused with
   `ERR syntax error`, because it carried an option only the native protocol
   has. The claim of the same request still ran, so its Flows were held until
   their leases ended.
+- Pre-release hardening for claim preference, worker drain, and compact codec
+  handling: strict validation of `prefer_partitions` and `prefer_window_ms`
+  (including push subscriptions, dynamic callbacks, and u32 bounds), narrowed
+  preference scoping on subset claims, atomic drain bookkeeping with no
+  post-drain claims or leaked batches, clean restart after drain, accurate
+  `AppliedWorkflowStep.error` / `applied` accounting, and `max_releases` /
+  `prefer_partitions` facade parity.
 
 ## 0.18.0 - 2026-12-10
 
