@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, own_partition_scope
 from ferricstore.config_validation import (
     validate_bounded_nonnegative_int,
     validate_nonnegative_int,
@@ -39,6 +39,7 @@ from ferricstore.worker_drain import (
     HeldJobs,
     WorkerDrain,
     release_held,
+    release_settled_on_error,
 )
 from ferricstore.worker_execution import wait_for_worker
 from ferricstore.workflow_execution import apply_taken_batch
@@ -130,12 +131,14 @@ class WorkflowWorker:
         self.reclaim_ratio = reclaim_ratio
         self.partition_key = partition_key
         self.partition_keys = resolved_partition_keys
+        self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
         self.claim_partition_batch_size = self._claim_preference.page_size(
             claim_partition_batch_size
             if claim_partition_batch_size is not None
             else len(self.partition_keys or []) or 1,
             self.partition_keys,
+            state_count=1,
         )
         self.block_ms = block_ms
         self.idle_sleep_s = idle_sleep_s
@@ -289,24 +292,37 @@ class WorkflowWorker:
         deadline = CloseDeadline.start(timeout)
         self._drain.begin(reason)
         self.stop()
-        if threading.current_thread() is self._active_thread:
+        if threading.current_thread() is self._active_thread or self._drain.in_handler_thread():
             return self._totals
         progress = DrainProgress()
         progress.release_waiting(self._drain, self.workflow.client)
         try:
             wait_for_worker(self, deadline)
-            result = self._drain_pending_applies(block=True, deadline=deadline)
-            self._totals = self._merge_results(self._totals, result)
-            self._terminal_state.raise_if_failed()
+            while self._pending_applies:
+                try:
+                    result = self._drain_pending_applies(block=True, limit=1, deadline=deadline)
+                    self._totals = self._merge_results(self._totals, result)
+                except (CloseTimeoutError, KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:
+                    progress.failed(exc)
+            terminal_error = self._terminal_state.error()
+            if terminal_error is not None:
+                progress.failed(terminal_error)
         except CloseTimeoutError:
 
             def settle(held: HeldJobs) -> None:
-                applied, released = apply_taken_batch(self.workflow, held)
-                self._totals = self._merge_results(
-                    self._totals, WorkflowWorkerResult(applied=applied, released=released)
-                )
+                def record(applied: int, released: int) -> None:
+                    self._totals = self._merge_results(
+                        self._totals, WorkflowWorkerResult(applied=applied, released=released)
+                    )
+
+                apply_taken_batch(self.workflow, held, record=record)
 
             progress.settle(self._drain, settle)
+            terminal_error = self._terminal_state.error()
+            if terminal_error is not None:
+                progress.failed(terminal_error)
         finally:
             self._totals = self._merge_results(
                 self._totals, WorkflowWorkerResult(released=progress.released)
@@ -396,7 +412,9 @@ class WorkflowWorker:
             priority=self.priority,
             reclaim_expired=self.reclaim_expired,
             reclaim_ratio=self.reclaim_ratio,
-            **self._claim_preference.claim_options(),
+            **self._claim_preference.options_for_scope(
+                self._own_partitions, partition_key, partition_keys
+            ),
             block_ms=self.block_ms,
         )
         result = self._merge_results(result, WorkflowWorkerResult(claim_calls=1))
@@ -405,21 +423,25 @@ class WorkflowWorker:
 
         claimed = len(jobs)
         result = self._merge_results(result, WorkflowWorkerResult(claimed=claimed))
-        executor = self._executor_for(state_name)
-        if executor is not None:
-            while len(self._pending_applies) >= self.apply_async_depth:
-                result = self._merge_results(
-                    result, self._drain_pending_applies(block=True, limit=1)
-                )
-            self._pending_applies.append(
-                executor.submit(
-                    self._handle_held,
-                    self._drain.hold(jobs, state_name),
-                )
+        held = self._drain.hold(jobs, state_name)
+        try:
+            executor = self._executor_for(state_name)
+            if executor is not None:
+                while len(self._pending_applies) >= self.apply_async_depth:
+                    result = self._merge_results(
+                        result, self._drain_pending_applies(block=True, limit=1)
+                    )
+                executor = self._executor_for(state_name)
+            if executor is not None:
+                self._pending_applies.append(executor.submit(self._handle_held, held))
+                return result
+        except BaseException:
+            release_settled_on_error(
+                self.workflow.client, self._drain, held, only_if_unsettled=True
             )
-            return result
+            raise
 
-        return self._merge_results(result, self._handle_held(self._drain.hold(jobs, state_name)))
+        return self._merge_results(result, self._handle_held(held))
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
@@ -432,7 +454,9 @@ class WorkflowWorker:
             priority=self.priority,
             reclaim_expired=self.reclaim_expired,
             reclaim_ratio=self.reclaim_ratio,
-            **self._claim_preference.claim_options(),
+            **self._claim_preference.options_for_scope(
+                self._own_partitions, partition_key, partition_keys
+            ),
             block_ms=self.block_ms,
             include_state=True,
         )
@@ -446,21 +470,29 @@ class WorkflowWorker:
 
         result = self._merge_results(result, WorkflowWorkerResult(claimed=len(jobs)))
 
-        for held in self._drain.hold_states(self._group_jobs_by_run_state(jobs)):
-            executor = self._executor_for(held.state_name)
-            if executor is not None:
-                while len(self._pending_applies) >= self.apply_async_depth:
-                    result = self._merge_results(
-                        result, self._drain_pending_applies(block=True, limit=1)
+        batches = self._drain.hold_states(self._group_jobs_by_run_state(jobs))
+        for index, held in enumerate(batches):
+            try:
+                executor = self._executor_for(held.state_name)
+                if executor is not None:
+                    while len(self._pending_applies) >= self.apply_async_depth:
+                        result = self._merge_results(
+                            result, self._drain_pending_applies(block=True, limit=1)
+                        )
+                    executor = self._executor_for(held.state_name)
+                if executor is not None:
+                    self._pending_applies.append(executor.submit(self._handle_held, held))
+                else:
+                    result = self._merge_results(result, self._handle_held(held))
+            except BaseException:
+                for remaining in batches[index:]:
+                    release_settled_on_error(
+                        self.workflow.client,
+                        self._drain,
+                        remaining,
+                        only_if_unsettled=True,
                     )
-                self._pending_applies.append(
-                    executor.submit(
-                        self._handle_held,
-                        held,
-                    )
-                )
-            else:
-                result = self._merge_results(result, self._handle_held(held))
+                raise
 
         return result
 
@@ -478,7 +510,7 @@ class WorkflowWorker:
             else:
                 applied = self.workflow.handle_claimed_batch_count(held.state_name, held)
         except BaseException:
-            held.settle()
+            release_settled_on_error(self.workflow.client, self._drain, held)
             raise
         released = 0 if held.taken else release_held(self.workflow.client, held.unfinished())
         return WorkflowWorkerResult(applied=applied, released=released)

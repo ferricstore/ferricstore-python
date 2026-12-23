@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Final, Protocol, cast
 
@@ -87,6 +88,8 @@ class QueueWorkerClaimPlanHost(Protocol):
         left: QueueFlowWorkerResult,
         right: QueueFlowWorkerResult,
     ) -> QueueFlowWorkerResult: ...
+
+    def _can_claim_more(self) -> bool: ...
 
     def _available_claim_capacity(self) -> int: ...
 
@@ -254,6 +257,7 @@ class QueueWorkerDrainHost(QueueWorkerRunLifecycleHost, Protocol):
 
     _drain: WorkerDrain
     _pending_claims: list[_PendingClaim]
+    _pending_completions: deque[Future[QueueFlowWorkerResult]]
     _totals: QueueFlowWorkerResult
     client: FlowClient
 
@@ -263,6 +267,7 @@ class QueueWorkerDrainHost(QueueWorkerRunLifecycleHost, Protocol):
         self,
         *,
         block: bool,
+        limit: int | None = None,
         deadline: CloseDeadline | None = None,
     ) -> QueueFlowWorkerResult: ...
 
@@ -315,16 +320,24 @@ def drain_queue_worker(
     deadline = CloseDeadline.start(timeout)
     self._drain.begin(reason)
     self.stop()
-    if threading.current_thread() is self._active_thread:
+    if threading.current_thread() is self._active_thread or self._drain.in_handler_thread():
         return self._totals
     progress = DrainProgress()
     progress.release_waiting(self._drain, self.client)
     try:
         _release_claimed_ahead(self, deadline, progress)
         wait_for_worker(self, deadline)
-        result = self._drain_pending_completions(block=True, deadline=deadline)
-        self._totals = self._merge_results(self._totals, result)
-        self._terminal_state.raise_if_failed()
+        while self._pending_completions:
+            try:
+                result = self._drain_pending_completions(block=True, limit=1, deadline=deadline)
+                self._totals = self._merge_results(self._totals, result)
+            except (CloseTimeoutError, KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                progress.failed(exc)
+        terminal_error = self._terminal_state.error()
+        if terminal_error is not None:
+            progress.failed(terminal_error)
     except CloseTimeoutError:
 
         def settle(held: HeldJobs) -> None:
@@ -332,6 +345,9 @@ def drain_queue_worker(
             self._totals = self._merge_results(self._totals, result)
 
         progress.settle(self._drain, settle)
+        terminal_error = self._terminal_state.error()
+        if terminal_error is not None:
+            progress.failed(terminal_error)
     finally:
         self._totals = self._merge_results(
             self._totals, QueueFlowWorkerResult(released=progress.released)
@@ -360,7 +376,11 @@ def drain_claim_plan(
     pending_complete: _HandledBatch | None = None
     pending_claim_future: Future[list[FlowJob]] | None = None
 
-    while remaining_credit > 0 and drain_count < self.claim_drain_batches:
+    while (
+        remaining_credit > 0
+        and drain_count < self.claim_drain_batches
+        and (pending_claim_future is not None or self._can_claim_more())
+    ):
         limit = min(self.batch_size, remaining_credit)
         if pending_claim_future is not None:
             jobs = pending_claim_future.result()

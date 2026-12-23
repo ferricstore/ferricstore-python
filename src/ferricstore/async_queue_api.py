@@ -7,8 +7,8 @@ from typing import Any, cast
 
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_ownership import (
-    AsyncOwnedClose,
     close_owned_resources_async,
+    owned_runtime_resources,
     resolve_async_client_pair,
     rollback_async_resources,
 )
@@ -28,6 +28,7 @@ from ferricstore.async_queue_runtime import (
     _close_async_resource,
 )
 from ferricstore.async_wake import AsyncFlowWakeCoordinator
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
     validate_bool,
@@ -44,7 +45,7 @@ from ferricstore.lifecycle_core import (
     close_resources_async,
     raise_primary_with_cleanup,
 )
-from ferricstore.policy_types import PolicySnapshot
+from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     CreateItem,
@@ -92,6 +93,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         producer_loop_thread: bool = False,
         exception_policy: AsyncErrorMode | None = None,
         on_error: AsyncErrorMode | None = None,
+        prefer_partitions: PreferredPartitions | None = None,
+        prefer_window_ms: int | None = None,
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -141,6 +144,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             if claim_values is not None
             else None
         )
+        ClaimPreference.build(prefer_partitions, prefer_window_ms)
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             workers=workers,
             concurrency=concurrency,
@@ -193,6 +197,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             else None
         )
         self.on_error = resolved_on_error
+        self.prefer_partitions = prefer_partitions
+        self.prefer_window_ms = prefer_window_ms
         try:
             self._wake_coordinator = (
                 AsyncFlowWakeCoordinator(
@@ -268,14 +274,26 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
     ) -> list[QueueFlowWorkerResult]:
         """Drain every worker together: see :meth:`AsyncQueueFlowWorker.drain`."""
+        workers = list(self._workers)
         results = await asyncio.gather(
-            *(worker.drain(timeout, reason=reason) for worker in self._workers),
+            *(worker.drain(timeout, reason=reason) for worker in workers),
             return_exceptions=True,
         )
+        self._clear_done_workers()
         for result in results:
             if isinstance(result, BaseException):
                 raise result
         return cast(list[QueueFlowWorkerResult], results)
+
+    def _clear_done_workers(self) -> None:
+        still_workers: list[AsyncQueueFlowWorker] = []
+        still_tasks: list[asyncio.Task[None]] = []
+        for worker, task in zip(self._workers, self._tasks, strict=False):
+            if not task.done():
+                still_workers.append(worker)
+                still_tasks.append(task)
+        self._workers = still_workers
+        self._tasks = still_tasks
 
     async def close(self, timeout: float | None = 5.0) -> None:
         deadline = CloseDeadline.start(timeout)
@@ -375,33 +393,6 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         deadline: CloseDeadline,
         timeout_message: str,
     ) -> BaseException | None:
-        resources: list[AsyncOwnedClose] = []
-        if self._producer_loop is not None:
-            resources.append(
-                AsyncOwnedClose(
-                    self._producer_loop,
-                    lambda: setattr(self, "_producer_loop", None),
-                )
-            )
-        if self.client is self.claim_client:
-            if self._owns_client or self._owns_claim_client:
-                resources.append(AsyncOwnedClose(self.client, self._release_shared_client))
-        else:
-            if self._owns_client:
-                resources.append(
-                    AsyncOwnedClose(
-                        self.client,
-                        lambda: setattr(self, "_owns_client", False),
-                    )
-                )
-            if self._owns_claim_client:
-                resources.append(
-                    AsyncOwnedClose(
-                        self.claim_client,
-                        lambda: setattr(self, "_owns_claim_client", False),
-                    )
-                )
-
         async def close_resource(resource: Any) -> None:
             await _close_async_resource(
                 resource,
@@ -411,7 +402,10 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             )
 
         try:
-            await close_owned_resources_async(resources, close_resource)
+            await close_owned_resources_async(
+                owned_runtime_resources(self),
+                close_resource,
+            )
         except BaseException as exc:
             return exc
         return None
@@ -466,6 +460,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             block_ms=self.block_ms,
             close_client=False,
             wake_coordinator=self._wake_coordinator,
+            prefer_partitions=self.prefer_partitions,
+            prefer_window_ms=self.prefer_window_ms,
         )
 
 
@@ -565,27 +561,20 @@ class AsyncQueue:
         retry: RetryPolicy | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
-        if retry_policy is not None and retry is not None:
-            raise ValueError("retry_policy and retry are mutually exclusive")
-        resolved_retry_policy = (
-            retry_policy
-            if retry_policy is not None
-            else retry
-            if retry is not None
-            else self.retry_policy
+        kwargs = build_install_policy_kwargs(
+            retry_policy=retry_policy,
+            retry=retry,
+            default_retry=self.retry_policy,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
         )
-        kwargs: dict[str, Any] = {
-            "retry": resolved_retry_policy,
-            "replace": replace,
-            "expected_generation": expected_generation,
-        }
-        if indexed_state_meta is not None:
-            kwargs["indexed_state_meta"] = indexed_state_meta
-        if max_active_ms is not None:
-            kwargs["max_active_ms"] = max_active_ms
         return await self.client.install_policy(self.type, **kwargs)
 
 
@@ -742,28 +731,22 @@ class AsyncQueueClient:
         states: dict[str, FlowStatePolicyLike] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
-        if retry_policy is not None and retry is not None:
-            raise ValueError("retry_policy and retry are mutually exclusive")
-        resolved_retry_policy = (
-            retry_policy
-            if retry_policy is not None
-            else retry
-            if retry is not None
-            else self.retry_policy
+        kwargs = build_install_policy_kwargs(
+            retry_policy=retry_policy,
+            retry=retry,
+            default_retry=self.retry_policy,
+            states=states,
+            include_states=True,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
         )
-        kwargs: dict[str, Any] = {
-            "retry": resolved_retry_policy,
-            "states": states,
-            "replace": replace,
-            "expected_generation": expected_generation,
-        }
-        if indexed_state_meta is not None:
-            kwargs["indexed_state_meta"] = indexed_state_meta
-        if max_active_ms is not None:
-            kwargs["max_active_ms"] = max_active_ms
         return await self.flow.install_policy(type, **kwargs)
 
     async def close(self) -> None:

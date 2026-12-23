@@ -9,7 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
 from urllib.parse import urlparse
 
-from ferricstore.claim_preference import PreferredPartitions
+from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
 from ferricstore.client_core import FlowClient
 from ferricstore.client_ownership import resolve_sync_client_pair
 from ferricstore.config_validation import (
@@ -273,6 +273,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
     ) -> None:
         self.claim_payload = runtime_config.claim_payload
         self._claim_preference = runtime_config.claim_preference
+        self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -621,6 +622,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             pages = self._owned_partition_scan_pages()
 
             for _ in range(pages):
+                if not self._can_claim_more():
+                    return result
                 before_claimed = result.claimed
                 claim_partition_key, claim_partition_keys = self._next_claim_partition()
                 result = self._drain_claim_plan(
@@ -632,9 +635,11 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                     block_ms=None,
                     batch_handler=batch_handler,
                 )
-                if result.claimed > before_claimed:
+                if result.claimed > before_claimed or not self._can_claim_more():
                     return result
 
+            if not self._can_claim_more():
+                return result
             claim_partition_key, claim_partition_keys = self._owned_partition_block_claim()
             return self._drain_claim_plan(
                 handler,
@@ -751,6 +756,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             batch_handler=batch_handler,
         )
 
+    def _can_claim_more(self) -> bool:
+        return not self._stop_event.is_set() and not self._drain.draining
+
     def _should_fuse_complete_claim(
         self,
         handled: _HandledBatch,
@@ -758,7 +766,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         drain_count: int,
     ) -> bool:
         return (
-            remaining_credit > 0
+            self._can_claim_more()
+            and remaining_credit > 0
             and drain_count < self.claim_drain_batches
             and self._completion_executor is None
             and can_fuse_complete_claim(
@@ -778,7 +787,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         drain_count: int,
     ) -> bool:
         return (
-            remaining_credit > 0
+            self._can_claim_more()
+            and remaining_credit > 0
             and drain_count < self.claim_drain_batches
             and self._completion_executor is not None
             and can_fuse_complete_claim(

@@ -26,7 +26,7 @@ from ferricstore.async_worker_completion import (
     _AsyncHandledBatch,
 )
 from ferricstore.batch_core import run_async_fanout
-from ferricstore.claim_preference import PreferredPartitions
+from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
 from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.lifecycle_core import (
     AsyncCloseCoordinator,
@@ -288,6 +288,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self,
         wake_coordinator: AsyncFlowWakeCoordinator | None,
     ) -> None:
+        self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._partition_cursor = 0
         self._running = False
         self._stop_event = asyncio.Event()
@@ -439,7 +440,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._drain.begin(reason)
         self.stop()
         tasks = [task for task in (self._task, self._active_task) if task is not None]
-        if asyncio.current_task() in tasks:
+        current = asyncio.current_task()
+        if current in tasks or self._drain.in_handler_task(current):
             return self._totals
         progress = await drain_async_worker(self, tasks, deadline)
         released = self._totals.released + progress.released
@@ -642,6 +644,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 allow_fusion
                 and self._running
                 and not self._stop_event.is_set()
+                and not self._drain.draining
                 and self.fuse_complete_claim
             ),
             has_jobs=bool(handled.jobs),
@@ -670,7 +673,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 block_ms=self.block_ms,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference.claim_options(),
+                **self._claim_preference.options_for_scope(
+                    self._own_partitions, partition_key, partition_keys
+                ),
             )
             self._prefetched_jobs = list(next_jobs)
             return QueueFlowWorkerResult(completed=len(handled.jobs)), 1
@@ -684,6 +689,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         partition_keys: list[str | bytes] | None,
         limit: int,
     ) -> list[AsyncFlowJob]:
+        preference = self._claim_preference.options_for_scope(
+            self._own_partitions, partition_key, partition_keys
+        )
         if self.claim_values or self.claim_payload:
             return cast(
                 list[AsyncFlowJob],
@@ -699,7 +707,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     priority=self.priority,
                     reclaim_expired=self.reclaim_expired,
                     reclaim_ratio=self.reclaim_ratio,
-                    **self._claim_preference.claim_options(),
+                    **preference,
                     block_ms=self.block_ms,
                     payload=self.claim_payload,
                     values=self.claim_values,
@@ -721,7 +729,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 priority=self.priority,
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference.claim_options(),
+                **preference,
                 block_ms=self.block_ms,
             ),
         )

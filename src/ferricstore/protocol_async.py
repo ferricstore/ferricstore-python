@@ -62,6 +62,7 @@ from ferricstore.protocol_transport_commands import (
     adapter_from_url,
     build_adapter_protocol_command,
     compact_flow_many_for_adapter,
+    compact_preferred_claim_request,
     prepare_adapter_protocol_command,
 )
 
@@ -524,6 +525,7 @@ class AsyncProtocolAdapter(
         future: asyncio.Future[ProtocolResponse] | None = None
         try:
             async with self._write_lock:
+                payload, flags = compact_preferred_claim_request(self, opcode, payload, flags)
                 request_id = self._next_request_id()
                 if not exact_lane:
                     lane_id = self._next_lane_id(lane_id)

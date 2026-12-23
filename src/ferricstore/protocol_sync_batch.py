@@ -60,6 +60,7 @@ from ferricstore.protocol_responses import (
     _pipeline_pair_list,
 )
 from ferricstore.protocol_retry import request_may_mutate
+from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
 
 class SyncProtocolBatchHost(Protocol):
@@ -903,6 +904,12 @@ def _submit_commands_on_host(
                     if prepared is not None
                     else _expected_command_collection_items(raw_command)
                 )
+                command_payload, command_flags = compact_preferred_claim_request(
+                    host,
+                    command.opcode,
+                    command.payload,
+                    command.flags,
+                )
                 host._register_pending_request(
                     request_id,
                     response_future,
@@ -913,16 +920,16 @@ def _submit_commands_on_host(
                         lane_id=lane_id,
                         opcode=command.opcode,
                         request_id=request_id,
-                        may_mutate=request_may_mutate(command.opcode, command.payload),
+                        may_mutate=request_may_mutate(command.opcode, command_payload),
                     ),
                 )
                 pending.append((request_id, response_future))
 
                 body, compressed = host._encode_pending_request_body(
                     request_id,
-                    command.payload,
+                    command_payload,
                 )
-                flags = command.flags | (_FLAG_COMPRESSED if compressed else 0)
+                flags = command_flags | (_FLAG_COMPRESSED if compressed else 0)
                 header = _HEADER.pack(
                     _MAGIC,
                     _REQUEST_VERSION,

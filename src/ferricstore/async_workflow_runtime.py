@@ -11,8 +11,8 @@ from typing import Any, cast
 
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_ownership import (
-    AsyncOwnedClose,
     close_owned_resources_async,
+    owned_runtime_resources,
     resolve_async_client_pair,
 )
 from ferricstore.async_partitioning import (
@@ -31,10 +31,12 @@ from ferricstore.async_workflow_execution import (
     apply_taken_batch,
     apply_uniform,
     handle_claimed_batch,
+    handle_held_batch,
+    handle_held_batches,
 )
 from ferricstore.async_workflow_producer import _AsyncWorkflowProducerMixin
 from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
-from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, own_partition_scope
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
     validate_bool,
@@ -50,7 +52,7 @@ from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
 from ferricstore.mutation_core import JobMutation
-from ferricstore.policy_types import PolicySnapshot
+from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     BudgetPolicy,
@@ -75,7 +77,6 @@ from ferricstore.worker_drain import (
     HeldJobs,
     WorkerDrain,
     drain_async_worker,
-    release_held_async,
 )
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
@@ -209,12 +210,13 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self.partition_by = resolved_partition_by
         self.partition_key = partition_key
         self.partition_keys = resolved_partition_keys
+        self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self.workers = workers
         self.concurrency = concurrency
         self.batch_size = min(batch_size, FLOW_MANY_BATCH_LIMIT)
         self._claim_preference = claim_preference
         self.claim_partition_batch_size = claim_preference.page_size(
-            claim_partition_batch_size, self.partition_keys
+            claim_partition_batch_size, self.partition_keys, state_count=1
         )
         self.server_shards = server_shards
         self.idle_sleep_s = idle_sleep_s
@@ -328,34 +330,29 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         retry: RetryPolicy | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
-        if retry_policy is not None and retry is not None:
-            raise ValueError("retry_policy and retry are mutually exclusive")
-        resolved_retry_policy = (
-            retry_policy
-            if retry_policy is not None
-            else retry
-            if retry is not None
-            else self.retry_policy
-        )
-        state_policies: dict[str, FlowStatePolicyLike] = {}
-        for state_name in set(self.state_modes) | set(self.retry_policies):
-            state_policies[state_name] = FlowStatePolicy(
+        state_policies: dict[str, FlowStatePolicyLike] = {
+            state_name: FlowStatePolicy(
                 mode=self.state_modes.get(state_name),
                 retry=self.retry_policies.get(state_name),
             )
-        kwargs: dict[str, Any] = {
-            "retry": resolved_retry_policy,
-            "states": state_policies,
-            "replace": replace,
-            "expected_generation": expected_generation,
+            for state_name in set(self.state_modes) | set(self.retry_policies)
         }
-        if indexed_state_meta is not None:
-            kwargs["indexed_state_meta"] = indexed_state_meta
-        if max_active_ms is not None:
-            kwargs["max_active_ms"] = max_active_ms
+        kwargs = build_install_policy_kwargs(
+            retry_policy=retry_policy,
+            retry=retry,
+            default_retry=self.retry_policy,
+            states=state_policies,
+            include_states=True,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
+        )
         return await self._invocations.run_while_open(
             lambda: self.client.install_policy(self.type, **kwargs),
             closed_message="workflow is closed",
@@ -432,7 +429,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             "priority": self.priority,
             "reclaim_expired": None,
             "block_ms": self.block_ms,
-            **self._claim_preference.claim_options(),
+            **self._claim_preference.options_for_scope(
+                self._own_partitions, partition_key, partition_keys
+            ),
         }
         if self.claim_values is not None or self.claim_payload:
             jobs = cast(
@@ -476,7 +475,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             reclaim_expired=None,
             block_ms=self.block_ms,
             include_state=True,
-            **self._claim_preference.claim_options(),
+            **self._claim_preference.options_for_scope(
+                self._own_partitions, partition_key, partition_keys
+            ),
         )
         result = AsyncWorkflowWorkerResult(claim_calls=1)
         if not jobs:
@@ -487,10 +488,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             object.__setattr__(job, "state", "running")
 
         self._set_current_phase("handle")
-        for held in self._drain.hold_states(self._group_jobs_by_run_state(jobs)):
-            result = self._merge(result, await self._handle_held(held))
-
-        return self._merge(result, AsyncWorkflowWorkerResult(claimed=len(jobs)))
+        batches = self._drain.hold_states(self._group_jobs_by_run_state(jobs))
+        handled = await handle_held_batches(self, self._drain, batches)
+        return self._merge(result, replace(handled, claimed=len(jobs)))
 
     def _should_claim_any_state(self) -> bool:
         return (
@@ -583,17 +583,32 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         deadline = CloseDeadline.start(timeout)
         self._drain.begin(reason)
         self.stop()
-        if asyncio.current_task() in self._tasks:
+        current = asyncio.current_task()
+        if current in self._tasks or self._drain.in_handler_task(current):
             return self._totals
-        progress = await drain_async_worker(self, self._tasks, deadline)
+        progress = await drain_async_worker(self, list(self._tasks), deadline)
         handed_back = AsyncWorkflowWorkerResult(released=progress.released)
         self._totals = self._merge(self._totals, handed_back)
+        self._clear_done_tasks()
         progress.raise_if_failed()
         return self._totals
 
+    def _clear_done_tasks(self) -> None:
+        still_running: list[asyncio.Task[None]] = []
+        for task in self._tasks:
+            if task.done():
+                self._task_phases.pop(task, None)
+            else:
+                still_running.append(task)
+        self._tasks = still_running
+
     async def _settle_drained(self, held: HeldJobs) -> None:
-        result = await apply_taken_batch(self, held)
-        self._totals = self._merge(self._totals, result)
+        def record(applied: int, released: int) -> None:
+            self._totals = self._merge(
+                self._totals, AsyncWorkflowWorkerResult(applied=applied, released=released)
+            )
+
+        await apply_taken_batch(self, held, record=record)
 
     async def close(self, timeout: float | None = 5.0) -> None:
         deadline = CloseDeadline.start(timeout)
@@ -643,33 +658,6 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         deadline: CloseDeadline,
         timeout_message: str,
     ) -> BaseException | None:
-        resources: list[AsyncOwnedClose] = []
-        if self._producer_loop is not None:
-            resources.append(
-                AsyncOwnedClose(
-                    self._producer_loop,
-                    lambda: setattr(self, "_producer_loop", None),
-                )
-            )
-        if self.client is self.claim_client:
-            if self._owns_client or self._owns_claim_client:
-                resources.append(AsyncOwnedClose(self.client, self._release_shared_client))
-        else:
-            if self._owns_client:
-                resources.append(
-                    AsyncOwnedClose(
-                        self.client,
-                        lambda: setattr(self, "_owns_client", False),
-                    )
-                )
-            if self._owns_claim_client:
-                resources.append(
-                    AsyncOwnedClose(
-                        self.claim_client,
-                        lambda: setattr(self, "_owns_claim_client", False),
-                    )
-                )
-
         async def close_resource(resource: Any) -> None:
             await _close_async_resource(
                 resource,
@@ -680,7 +668,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
 
         try:
             await close_owned_resources_async(
-                resources,
+                owned_runtime_resources(self),
                 close_resource,
                 max_concurrency=1,
             )
@@ -740,13 +728,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
 
     async def _handle_held(self, held: HeldJobs) -> AsyncWorkflowWorkerResult:
         """Handle claimed jobs, and hand back those a drain kept from starting."""
-        try:
-            applied = await self._handle_claimed_batch(held.state_name, held)
-        except BaseException:
-            held.settle()
-            raise
-        released = 0 if held.taken else await release_held_async(self.client, held.unfinished())
-        return AsyncWorkflowWorkerResult(applied=applied, released=released)
+        return await handle_held_batch(self, self._drain, held)
 
     def _job_mutation(
         self,

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from ferricstore.client_core import FlowClient
 from ferricstore.lifecycle_core import SyncCloseCoordinator, close_resources_sync
-from ferricstore.policy_types import PolicySnapshot
+from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     FlowRecord,
@@ -111,27 +111,20 @@ class Queue:
         retry: RetryPolicy | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
-        if retry_policy is not None and retry is not None:
-            raise ValueError("retry_policy and retry are mutually exclusive")
-        resolved_retry_policy = (
-            retry_policy
-            if retry_policy is not None
-            else retry
-            if retry is not None
-            else self.retry_policy
+        kwargs = build_install_policy_kwargs(
+            retry_policy=retry_policy,
+            retry=retry,
+            default_retry=self.retry_policy,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
         )
-        kwargs: dict[str, Any] = {
-            "retry": resolved_retry_policy,
-            "replace": replace,
-            "expected_generation": expected_generation,
-        }
-        if indexed_state_meta is not None:
-            kwargs["indexed_state_meta"] = indexed_state_meta
-        if max_active_ms is not None:
-            kwargs["max_active_ms"] = max_active_ms
         return self.client.install_policy(self.type, **kwargs)
 
 
@@ -299,28 +292,22 @@ class QueueClient:
         states: dict[str, FlowStatePolicyLike] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
+        max_releases: int | None = None,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
-        if retry_policy is not None and retry is not None:
-            raise ValueError("retry_policy and retry are mutually exclusive")
-        resolved_retry_policy = (
-            retry_policy
-            if retry_policy is not None
-            else retry
-            if retry is not None
-            else self.retry_policy
+        kwargs = build_install_policy_kwargs(
+            retry_policy=retry_policy,
+            retry=retry,
+            default_retry=self.retry_policy,
+            states=states,
+            include_states=True,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
         )
-        kwargs: dict[str, Any] = {
-            "retry": resolved_retry_policy,
-            "states": states,
-            "replace": replace,
-            "expected_generation": expected_generation,
-        }
-        if indexed_state_meta is not None:
-            kwargs["indexed_state_meta"] = indexed_state_meta
-        if max_active_ms is not None:
-            kwargs["max_active_ms"] = max_active_ms
         return self.flow.install_policy(type, **kwargs)
 
     def close(self) -> None:

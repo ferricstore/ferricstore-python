@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -17,6 +19,7 @@ from ferricstore.worker_core import (
     CloseDeadline,
     CloseTimeoutError,
     raise_task_errors,
+    task_terminal_error,
 )
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
 
@@ -25,6 +28,8 @@ if TYPE_CHECKING:
 
 DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 """Under the 30 seconds that Kubernetes and most spot notices give."""
+
+_CANCEL_UNWIND_GRACE_S: Final = 0.5
 
 HeldJob = ClaimedFlow | FlowRecord
 
@@ -57,6 +62,7 @@ class HeldJobs(list[HeldJob]):
         self._answers: list[Any] = [_Unfinished.WAITING] * len(self)
         self.outcomes: list[Any] = []
         self.tasks: set[asyncio.Task[Any]] = set()
+        self.cancelled_tasks: tuple[asyncio.Task[Any], ...] = ()
         self._contexts: dict[int, Any] = {}
         self.settled = False
         self.taken = False
@@ -99,7 +105,7 @@ class HeldJobs(list[HeldJob]):
     def answer_all(self, outcome: Any) -> None:
         self._answers = [outcome] * len(self)
 
-    def settle(self) -> list[Any] | None:
+    def settle(self, *, taken: bool = False) -> list[Any] | None:
         """The outcomes in job order, or ``None`` when the other side has them."""
         with self.drain.lock:
             self.drain.forget(self)
@@ -107,6 +113,8 @@ class HeldJobs(list[HeldJob]):
                 return None
             self.outcomes = list(self._answers)
             self.settled = True
+            if taken:
+                self.taken = True
             return self.outcomes
 
     def unfinished(self) -> list[tuple[HeldJob, Release]]:
@@ -141,25 +149,28 @@ class HeldJobs(list[HeldJob]):
         task = asyncio.current_task()
         if task is not None:
             self.tasks.add(task)
+            self.drain.track_handler_task(task)
         try:
             answer(await operation(work))
         except asyncio.CancelledError:
-            if not self.settled:
+            if not self.taken:
                 raise
-            # The cancel was the drain's, and it ends with the handler.
+            # The cancel was the drain's, and it ends with the handler unless
+            # an outer cancellation is also active on this task.
             uncancel = getattr(task, "uncancel", None)
-            if callable(uncancel):
-                uncancel()
+            if callable(uncancel) and uncancel() > 0:
+                raise
         finally:
             if task is not None:
                 self.tasks.discard(task)
+                self.drain.untrack_handler_task(task)
 
     def take(self) -> bool:
         """Take the jobs for a drain and cancel their async handlers."""
         tasks = tuple(self.tasks)
-        if self.settle() is None:
+        if self.settle(taken=True) is None:
             return False
-        self.taken = True
+        self.cancelled_tasks = tasks
         for task in tasks:
             task.cancel()
         return True
@@ -173,6 +184,42 @@ class WorkerDrain:
         self.reason: str | None = None
         self.lock = threading.Lock()
         self._held: dict[int, HeldJobs] = {}
+        self._handler_threads: dict[int, int] = {}
+        self._handler_tasks: dict[asyncio.Task[Any], int] = {}
+
+    @contextlib.contextmanager
+    def track_handler_thread(self) -> Iterator[None]:
+        ident = threading.get_ident()
+        with self.lock:
+            self._handler_threads[ident] = self._handler_threads.get(ident, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                remaining = self._handler_threads.get(ident, 0) - 1
+                if remaining > 0:
+                    self._handler_threads[ident] = remaining
+                else:
+                    self._handler_threads.pop(ident, None)
+
+    def in_handler_thread(self) -> bool:
+        with self.lock:
+            return threading.get_ident() in self._handler_threads
+
+    def track_handler_task(self, task: asyncio.Task[Any] | None) -> None:
+        if task is not None:
+            self._handler_tasks[task] = self._handler_tasks.get(task, 0) + 1
+
+    def untrack_handler_task(self, task: asyncio.Task[Any] | None) -> None:
+        if task is not None:
+            remaining = self._handler_tasks.get(task, 0) - 1
+            if remaining > 0:
+                self._handler_tasks[task] = remaining
+            else:
+                self._handler_tasks.pop(task, None)
+
+    def in_handler_task(self, task: asyncio.Task[Any] | None) -> bool:
+        return task is not None and task in self._handler_tasks
 
     def begin(self, reason: str | None) -> None:
         self.reason = validate_release_reason(reason)
@@ -307,6 +354,34 @@ async def release_held_async(client: Any, released: Sequence[tuple[HeldJob, Rele
     return count
 
 
+def release_settled_on_error(
+    client: Any,
+    drain: WorkerDrain,
+    held: HeldJobs,
+    *,
+    only_if_unsettled: bool = False,
+) -> None:
+    """Settle a batch after an error, releasing unfinished jobs if draining."""
+    settled = held.settle()
+    if (settled is not None or not only_if_unsettled) and not held.taken and drain.draining:
+        with contextlib.suppress(Exception):
+            release_held(client, held.unfinished())
+
+
+async def release_settled_on_error_async(
+    client: Any,
+    drain: WorkerDrain,
+    held: HeldJobs,
+    *,
+    only_if_unsettled: bool = False,
+) -> None:
+    """Async counterpart to :func:`release_settled_on_error`."""
+    settled = held.settle()
+    if (settled is not None or not only_if_unsettled) and not held.taken and drain.draining:
+        with contextlib.suppress(Exception):
+            await release_held_async(client, held.unfinished())
+
+
 class DrainProgress:
     """What one drain has released itself, and the first thing that went wrong.
 
@@ -315,7 +390,7 @@ class DrainProgress:
 
     def __init__(self) -> None:
         self.released = 0
-        self._errors: list[Exception] = []
+        self._errors: list[BaseException] = []
 
     def release_waiting(self, drain: WorkerDrain, client: Any) -> None:
         """Hand back the jobs whose handler has not started."""
@@ -339,7 +414,7 @@ class DrainProgress:
             except Exception as exc:
                 self.failed(exc)
 
-    def failed(self, error: Exception) -> None:
+    def failed(self, error: BaseException) -> None:
         self._errors.append(error)
 
     def raise_if_failed(self) -> None:
@@ -369,11 +444,35 @@ async def drain_async_worker(
         await self._invocations.wait_for_idle(deadline, message)
         raise_task_errors(tasks)
     except CloseTimeoutError:
-        for held in self._drain.take_all():
+        import asyncio
+
+        taken = self._drain.take_all()
+        cancelled_tasks: list[asyncio.Task[Any]] = []
+        for held in taken:
+            cancelled_tasks.extend(held.cancelled_tasks)
             try:
                 await self._settle_drained(held)
             except Exception as exc:
                 progress.failed(exc)
+        if cancelled_tasks:
+            current = asyncio.current_task()
+            to_unwind = list(
+                dict.fromkeys(
+                    task for task in cancelled_tasks if not task.done() and task is not current
+                )
+            )
+            grace_end = time.monotonic() + _CANCEL_UNWIND_GRACE_S
+            if to_unwind:
+                await asyncio.wait(to_unwind, timeout=_CANCEL_UNWIND_GRACE_S)
+            remaining_tasks = [task for task in tasks if not task.done() and task is not current]
+            remaining_grace = grace_end - time.monotonic()
+            if remaining_tasks and remaining_grace > 0:
+                await asyncio.wait(remaining_tasks, timeout=remaining_grace)
+        for task in tasks:
+            if task.done():
+                task_error = task_terminal_error(task)
+                if task_error is not None:
+                    progress.failed(task_error)
     except Exception as exc:
         progress.failed(exc)
     return progress
@@ -390,4 +489,6 @@ __all__ = [
     "is_finished",
     "release_held",
     "release_held_async",
+    "release_settled_on_error",
+    "release_settled_on_error_async",
 ]

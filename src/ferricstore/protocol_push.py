@@ -8,6 +8,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+from ferricstore.claim_preference import _validate_window
+from ferricstore.config_validation import validate_partition_key_sequence
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_common import (
     _sync_adapter_deadline,
@@ -29,13 +31,13 @@ from ferricstore.protocol_constants import (
 )
 from ferricstore.protocol_flow_codec import (
     _compact_complete_and_claim_payload,
-    _compact_flow_claim_due_payload,
     _compact_flow_push_credit_payload,
     _compact_flow_push_subscribe_payload,
     _compact_flow_push_unsubscribe_payload,
 )
 from ferricstore.protocol_framing import frame_parts
 from ferricstore.protocol_framing import send_frames as _send_frames
+from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
 
 def adapter_supports_flow_push(adapter: Any) -> bool:
@@ -85,15 +87,14 @@ def _try_complete_and_claim_payload(
     else:
         complete_cmd = host._build_protocol_command(*commands[0])
         claim_cmd = host._build_protocol_command(*commands[1])
-    if (
-        isinstance(claim_cmd.payload, dict)
-        and "prefer_partitions" in claim_cmd.payload
-        and getattr(host, "_claim_preference", False)
-    ):
-        # The claim was built before the server said that it can prefer.
-        compact = _compact_flow_claim_due_payload(claim_cmd.payload, preference=True)
-        if compact is not None:
-            claim_cmd = replace(claim_cmd, payload=compact, flags=_FLAG_CUSTOM_PAYLOAD)
+    claim_payload, claim_flags = compact_preferred_claim_request(
+        host,
+        claim_cmd.opcode,
+        claim_cmd.payload,
+        claim_cmd.flags,
+    )
+    if claim_payload is not claim_cmd.payload or claim_flags != claim_cmd.flags:
+        claim_cmd = replace(claim_cmd, payload=claim_payload, flags=claim_flags)
     return _compact_complete_and_claim_payload(complete_cmd, claim_cmd)
 
 
@@ -215,10 +216,13 @@ def build_push_claim_payload(
         claim_payload["partition_keys"] = list(partition_keys)
     if priority is not None:
         claim_payload["priority"] = priority
-    if prefer_partitions:
-        claim_payload["prefer_partitions"] = list(prefer_partitions)
-        if prefer_window_ms is not None:
-            claim_payload["prefer_window_ms"] = prefer_window_ms
+    window = _validate_window(prefer_partitions, prefer_window_ms)
+    if prefer_partitions is not None:
+        preferred = validate_partition_key_sequence(prefer_partitions, name="prefer_partitions")
+        if preferred:
+            claim_payload["prefer_partitions"] = list(preferred)
+            if window is not None:
+                claim_payload["prefer_window_ms"] = window
     return claim_payload
 
 
@@ -292,9 +296,6 @@ def sync_open_push_subscription(
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> SyncFlowPushSubscription:
-    adapter._ensure_connected()
-    if not adapter_supports_flow_push(adapter):
-        raise FerricStoreError("server does not support flow_push_batch_v1")
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -310,6 +311,9 @@ def sync_open_push_subscription(
         prefer_partitions=prefer_partitions,
         prefer_window_ms=prefer_window_ms,
     )
+    adapter._ensure_connected()
+    if not adapter_supports_flow_push(adapter):
+        raise FerricStoreError("server does not support flow_push_batch_v1")
     require_push_preference(adapter, claim_payload)
     lock, subs = sync_push_registry(adapter)
     with lock:

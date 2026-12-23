@@ -71,9 +71,6 @@ async def async_open_push_subscription(
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> AsyncFlowPushSubscription:
-    await adapter._ensure_connected()
-    if not adapter_supports_flow_push(adapter):
-        raise FerricStoreError("server does not support flow_push_batch_v1")
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -89,6 +86,9 @@ async def async_open_push_subscription(
         prefer_partitions=prefer_partitions,
         prefer_window_ms=prefer_window_ms,
     )
+    await adapter._ensure_connected()
+    if not adapter_supports_flow_push(adapter):
+        raise FerricStoreError("server does not support flow_push_batch_v1")
     require_push_preference(adapter, claim_payload)
     sub_id = int(getattr(adapter, "_push_subscription_seq", 0)) + 1
     adapter._push_subscription_seq = sub_id

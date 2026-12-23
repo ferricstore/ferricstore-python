@@ -60,6 +60,7 @@ class SyncWorkerClaimMixin:
         reclaim_expired: bool | None
         reclaim_ratio: int | None
         _claim_preference: ClaimPreference
+        _own_partitions: frozenset[str | bytes | None]
         scan_before_blocking: bool
         state: str | None
         states: list[str] | None
@@ -123,7 +124,7 @@ class SyncWorkerClaimMixin:
         *,
         batch_handler: bool,
     ) -> None:
-        if self._stop_event.is_set() or self._run_gate.closing:
+        if self._stop_event.is_set() or self._drain.draining or self._run_gate.closing:
             return
         while len(self._pending_claims) < self.claim_prefetch:
             partition_key, partition_keys = self._next_claim_partition()
@@ -171,10 +172,11 @@ class SyncWorkerClaimMixin:
         partition_keys: list[str | bytes] | None,
     ) -> dict[str, Any]:
         """A claim of other partitions than the worker's own prefers only among them."""
-        claimed = partition_keys or ([] if partition_key is None else [partition_key])
-        own = set(self.partition_keys) if self.partition_keys else {self.partition_key}
-        narrower = bool(claimed) and set(claimed) != own
-        return self._claim_preference.claim_options(claimed if narrower else None)
+        return self._claim_preference.options_for_scope(
+            self._own_partitions,
+            partition_key,
+            partition_keys,
+        )
 
     def _claim_flows_future(
         self,
@@ -365,7 +367,8 @@ class SyncWorkerClaimMixin:
             if not held.start(index):
                 return
             try:
-                held.answer(index, (True, handler(jobs[index])))
+                with self._drain.track_handler_thread():
+                    held.answer(index, (True, handler(jobs[index])))
             except Exception as exc:
                 held.answer(index, (False, exc))
 
@@ -393,7 +396,8 @@ class SyncWorkerClaimMixin:
         held = self._drain.hold(jobs)
         if held.start_all():
             try:
-                held.answer_all((True, handler(list(jobs))))
+                with self._drain.track_handler_thread():
+                    held.answer_all((True, handler(list(jobs))))
             except Exception as exc:
                 held.answer_all((False, exc))
             except BaseException:
