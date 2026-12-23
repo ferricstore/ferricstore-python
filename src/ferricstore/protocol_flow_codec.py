@@ -3,6 +3,7 @@ from __future__ import annotations
 import struct
 from typing import Any, cast
 
+from ferricstore.config_validation import MAX_PREFER_WINDOW_MS
 from ferricstore.protocol_compact_budget import (
     _bounded_maybe_bytes,
     _bounded_optional_bytes,
@@ -199,10 +200,17 @@ def _compact_flow_claim_due_payload(
     partition_mode, partition_body = _compact_partition_request(payload, budget=budget)
     if partition_mode is None:
         return None
+    if "prefer_window_ms" in payload and "prefer_partitions" not in payload:
+        return None
     if "prefer_partitions" in payload:
-        window_ms = _compact_i64(payload.get("prefer_window_ms", -1))
+        if "prefer_window_ms" in payload:
+            window_ms = _compact_i64(payload["prefer_window_ms"])
+            if window_ms is None or window_ms <= 0 or window_ms > MAX_PREFER_WINDOW_MS:
+                return None
+        else:
+            window_ms = -1
         preferred = _compact_partition_list(payload["prefer_partitions"], budget=budget)
-        if window_ms is None or preferred is None:
+        if preferred is None:
             return None
         budget.reserve(_COMPACT_I64.size)
         partition_mode |= _COMPACT_CLAIM_PREFERS
@@ -709,7 +717,7 @@ def _compact_terminal_independent_marker(payload: dict[str, Any]) -> int:
 
 def _compact_return_mode(value: Any) -> int | None:
     if value is None:
-        return 0
+        return None
     if value in {"jobs_compact", "JOBS_COMPACT"}:
         return 1
     if value in {"jobs_compact_state", "JOBS_COMPACT_STATE"}:

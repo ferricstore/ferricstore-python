@@ -7,6 +7,7 @@ from numbers import Real
 
 MAX_FLOW_ACTIVE_MS = 31_536_000_000
 MAX_POLICY_GENERATION = 9_007_199_254_740_991
+MAX_PREFER_WINDOW_MS = 4_294_967_295
 
 
 def validate_positive_int(value: object, *, name: str) -> int:

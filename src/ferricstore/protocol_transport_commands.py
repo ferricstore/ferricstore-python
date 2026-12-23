@@ -4,11 +4,22 @@ from collections.abc import Callable
 from typing import Any, Protocol, TypeVar
 from urllib.parse import unquote, urlparse
 
+from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_commands import _build_transport_protocol_command
 from ferricstore.protocol_common import _normalize_protocol_url_kwargs, _protocol_url_port
 from ferricstore.protocol_compact_budget import transport_compact_encoding_policy
-from ferricstore.protocol_constants import _SUPPORTED_SCHEMES, _TLS_SCHEMES, ProtocolCommand
-from ferricstore.protocol_lifecycle import DEFAULT_MAX_PENDING_REQUEST_BYTES
+from ferricstore.protocol_constants import (
+    _FLAG_CUSTOM_PAYLOAD,
+    _OP_FLOW_CLAIM_DUE,
+    _SUPPORTED_SCHEMES,
+    _TLS_SCHEMES,
+    ProtocolCommand,
+)
+from ferricstore.protocol_flow_codec import _compact_flow_claim_due_payload
+from ferricstore.protocol_lifecycle import (
+    DEFAULT_MAX_PENDING_REQUEST_BYTES,
+    PendingRequestCapacityError,
+)
 from ferricstore.protocol_planning import PreparedCommand, prepare_protocol_command
 
 _FlowManyBuilder = Callable[..., list[tuple[int, bytes, int]] | None]
@@ -73,6 +84,31 @@ def prepare_adapter_protocol_command(
     )
 
 
+def compact_preferred_claim_request(
+    adapter: Any,
+    opcode: int,
+    payload: dict[str, Any] | bytes,
+    flags: int,
+) -> tuple[dict[str, Any] | bytes, int]:
+    """Upgrade a standalone preferred FLOW.CLAIM_DUE to compact 0x91 when supported."""
+    if (
+        opcode != _OP_FLOW_CLAIM_DUE
+        or not isinstance(payload, dict)
+        or "prefer_partitions" not in payload
+        or not getattr(adapter, "_claim_preference", False)
+    ):
+        return payload, flags
+    pending_limit, compression = _transport_config(adapter)
+    try:
+        with transport_compact_encoding_policy(pending_limit, compression):
+            compact = _compact_flow_claim_due_payload(payload, preference=True)
+    except PendingRequestCapacityError as exc:
+        raise FerricStoreError(str(exc)) from exc
+    if compact is None:
+        return payload, flags
+    return compact, flags | _FLAG_CUSTOM_PAYLOAD
+
+
 def compact_flow_many_for_adapter(
     adapter: _AdapterCommandConfig,
     builder: _FlowManyBuilder,
@@ -116,5 +152,6 @@ __all__ = [
     "build_adapter_protocol_command",
     "build_topology_protocol_command",
     "compact_flow_many_for_adapter",
+    "compact_preferred_claim_request",
     "prepare_adapter_protocol_command",
 ]

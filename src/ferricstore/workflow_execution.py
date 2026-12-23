@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, cast
 
 from ferricstore.batch_core import BatchValueMatcher
@@ -217,7 +217,11 @@ def handle_known_state_batch(
         if held is not None:
             held.follow(job, ctx)
         try:
-            outcome = self._run_handler_with_context(handler, ctx, state_name, job)
+            if held is not None:
+                with held.drain.track_handler_thread():
+                    outcome = self._run_handler_with_context(handler, ctx, state_name, job)
+            else:
+                outcome = self._run_handler_with_context(handler, ctx, state_name, job)
         except Exception as exc:
             outcome = self._exception_outcome(job, exc, state_name=state_name)
         if held is not None:
@@ -342,22 +346,36 @@ def handle_known_state_batch(
     return len(jobs)
 
 
-def apply_taken_batch(self: WorkflowExecutionHost, held: HeldJobs) -> tuple[int, int]:
+def apply_taken_batch(
+    self: WorkflowExecutionHost,
+    held: HeldJobs,
+    *,
+    record: Callable[[int, int], None] | None = None,
+) -> tuple[int, int]:
     """Apply what a drain took from its handlers, and hand the rest back."""
     applied = 0
+    released = 0
     error: BaseException | None = None
-    for job, outcome in zip(held, held.outcomes, strict=True):
-        if not is_finished(outcome):
-            continue
-        try:
-            if isinstance(outcome, AppliedWorkflowStep):
-                _apply_continuation(self, outcome, state_name=held.state_name)
-            else:
-                self.apply(job, outcome, state_name=held.state_name)
-            applied += 1
-        except Exception as exc:
-            error = error or exc
-    released = release_held(self.client, held.unfinished())
+    try:
+        for job, outcome in zip(held, held.outcomes, strict=True):
+            if not is_finished(outcome):
+                continue
+            try:
+                if isinstance(outcome, AppliedWorkflowStep):
+                    _apply_continuation(self, outcome, state_name=held.state_name)
+                    if outcome.error is not None:
+                        error = error or outcome.error
+                    else:
+                        applied += 1
+                else:
+                    self.apply(job, outcome, state_name=held.state_name)
+                    applied += 1
+            except Exception as exc:
+                error = error or exc
+        released = release_held(self.client, held.unfinished())
+    finally:
+        if record is not None:
+            record(applied, released)
     if error is not None:
         raise error
     return applied, released

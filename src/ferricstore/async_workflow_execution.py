@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any, Protocol, cast
 
@@ -15,7 +15,13 @@ from ferricstore.lifecycle_core import raise_primary_with_cleanup
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan
 from ferricstore.types import BudgetPolicy, ClaimedFlow, FencedItem, FlowStateMode
 from ferricstore.worker_core import validate_many_result
-from ferricstore.worker_drain import HeldJobs, finished_jobs, release_held_async
+from ferricstore.worker_drain import (
+    HeldJobs,
+    WorkerDrain,
+    finished_jobs,
+    release_held_async,
+    release_settled_on_error_async,
+)
 from ferricstore.workflow_applied import AppliedWorkflowStep, parked_step
 from ferricstore.workflow_mutations import complete_mutation_options
 from ferricstore.workflow_types import Complete, Fail, Release, Retry, Transition, fail, retry
@@ -149,15 +155,23 @@ async def apply_outcomes(
     state_name: str,
     jobs: Sequence[AsyncFlowJob],
     outcomes: Sequence[Any],
+    *,
+    on_applied: Callable[[int], None] | None = None,
 ) -> int:
     """Apply what the handlers answered, one outcome a job."""
     if not jobs:
         return 0
 
     if any(isinstance(outcome, AppliedWorkflowStep) for outcome in outcomes):
+        applied = 0
         for job, outcome in zip(jobs, outcomes, strict=True):
             if isinstance(outcome, AppliedWorkflowStep):
-                if outcome.error is not None or outcome.parked:
+                if outcome.error is not None:
+                    continue
+                if outcome.parked:
+                    applied += 1
+                    if on_applied is not None:
+                        on_applied(1)
                     continue
                 if not outcome.has_continuation:
                     raise FerricStoreError("applied workflow step lost its handler continuation")
@@ -176,16 +190,21 @@ async def apply_outcomes(
                     [cast(ClaimedFlow, job)],
                     outcome,
                 )
+            applied += 1
+            if on_applied is not None:
+                on_applied(1)
         for outcome in outcomes:
             if isinstance(outcome, AppliedWorkflowStep) and outcome.error is not None:
                 raise outcome.error
-        return len(jobs)
+        return applied
 
     normal_outcomes = cast(list[Transition | Complete | Retry | Fail | Release], outcomes)
     first = normal_outcomes[0]
     first_matcher = BatchValueMatcher(first)
     if all(first_matcher.matches(outcome) for outcome in normal_outcomes):
         await self._apply_uniform(state_name, cast(list[ClaimedFlow], jobs), first)
+        if on_applied is not None:
+            on_applied(len(jobs))
         return len(jobs)
 
     apply_job_mutations = getattr(self.client, "apply_job_mutations", None)
@@ -202,6 +221,8 @@ async def apply_outcomes(
             len(plan),
             operation="Flow workflow mutation batch",
         )
+        if on_applied is not None:
+            on_applied(len(plan))
         return len(plan)
 
     complete_job_mutations = getattr(self.client, "complete_job_mutations", None)
@@ -224,22 +245,83 @@ async def apply_outcomes(
             len(jobs),
             operation="FLOW.COMPLETE batch",
         )
+        if on_applied is not None:
+            on_applied(len(jobs))
         return len(jobs)
 
     for job, outcome in zip(jobs, normal_outcomes, strict=True):
         await self._apply_uniform(state_name, [cast(ClaimedFlow, job)], outcome)
+        if on_applied is not None:
+            on_applied(1)
     return len(jobs)
 
 
+async def handle_held_batch(
+    self: AsyncWorkflowExecutionHost,
+    drain: WorkerDrain,
+    held: HeldJobs,
+) -> AsyncWorkflowWorkerResult:
+    """Handle one held batch, and hand back jobs a drain kept from starting."""
+    try:
+        applied = await handle_claimed_batch(self, held.state_name, held)
+    except BaseException:
+        await release_settled_on_error_async(self.client, drain, held)
+        raise
+    released = 0 if held.taken else await release_held_async(self.client, held.unfinished())
+    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+
+
+async def handle_held_batches(
+    self: AsyncWorkflowExecutionHost,
+    drain: WorkerDrain,
+    batches: Sequence[HeldJobs],
+) -> AsyncWorkflowWorkerResult:
+    """Handle grouped state batches, settling any remaining batches on error."""
+    applied = 0
+    released = 0
+    for index, held in enumerate(batches):
+        try:
+            batch_result = await handle_held_batch(self, drain, held)
+            applied += batch_result.applied
+            released += batch_result.released
+        except BaseException:
+            for remaining in batches[index:]:
+                await release_settled_on_error_async(
+                    self.client, drain, remaining, only_if_unsettled=True
+                )
+            raise
+    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+
+
 async def apply_taken_batch(
-    self: AsyncWorkflowExecutionHost, held: HeldJobs
+    self: AsyncWorkflowExecutionHost,
+    held: HeldJobs,
+    *,
+    record: Callable[[int, int], None] | None = None,
 ) -> AsyncWorkflowWorkerResult:
     """Apply what a drain took from its handlers, and hand the rest back."""
     jobs, outcomes = finished_jobs(held)
+    applied = 0
+    released = 0
+
+    def add_applied(count: int) -> None:
+        nonlocal applied
+        applied += count
+
     try:
-        applied = await apply_outcomes(self, held.state_name, jobs, outcomes)
+        await apply_outcomes(
+            self,
+            held.state_name,
+            jobs,
+            outcomes,
+            on_applied=add_applied,
+        )
     finally:
-        released = await release_held_async(self.client, held.unfinished())
+        try:
+            released = await release_held_async(self.client, held.unfinished())
+        finally:
+            if record is not None:
+                record(applied, released)
     return AsyncWorkflowWorkerResult(applied=applied, released=released)
 
 
@@ -370,4 +452,6 @@ __all__ = [
     "apply_taken_batch",
     "apply_uniform",
     "handle_claimed_batch",
+    "handle_held_batch",
+    "handle_held_batches",
 ]

@@ -57,6 +57,7 @@ from ferricstore.protocol_responses import (
 )
 from ferricstore.protocol_retry import request_may_mutate, request_outcome_error
 from ferricstore.protocol_sync_state import _SyncProtocolStateMixin
+from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
 
 class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
@@ -469,6 +470,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
                     raise FutureTimeoutError
                 lock_acquired = True
             lock_acquired_ns = time.perf_counter_ns() if trace_enabled else 0
+            payload, flags = compact_preferred_claim_request(self, opcode, payload, flags)
             request_id = self._next_request_id()
             if not exact_lane:
                 lane_id = self._next_lane_id(lane_id)

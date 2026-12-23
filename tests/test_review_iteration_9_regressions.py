@@ -616,6 +616,8 @@ def test_direct_compact_commands_keep_fast_path_when_admitted(
             30_000,
             "LIMIT",
             10,
+            "RETURN",
+            "JOBS_COMPACT",
             "PARTITIONS",
             2,
             "tenant-a",

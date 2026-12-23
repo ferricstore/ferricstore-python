@@ -38,6 +38,37 @@ class AsyncOwnedClose:
     release: Callable[[], None]
 
 
+def owned_runtime_resources(owner: Any) -> list[AsyncOwnedClose]:
+    """Collect owned producer/client resources for an async queue or workflow runtime."""
+    resources: list[AsyncOwnedClose] = []
+    if owner._producer_loop is not None:
+        resources.append(
+            AsyncOwnedClose(
+                owner._producer_loop,
+                lambda: setattr(owner, "_producer_loop", None),
+            )
+        )
+    if owner.client is owner.claim_client:
+        if owner._owns_client or owner._owns_claim_client:
+            resources.append(AsyncOwnedClose(owner.client, owner._release_shared_client))
+    else:
+        if owner._owns_client:
+            resources.append(
+                AsyncOwnedClose(
+                    owner.client,
+                    lambda: setattr(owner, "_owns_client", False),
+                )
+            )
+        if owner._owns_claim_client:
+            resources.append(
+                AsyncOwnedClose(
+                    owner.claim_client,
+                    lambda: setattr(owner, "_owns_claim_client", False),
+                )
+            )
+    return resources
+
+
 async def close_owned_resources_async(
     resources: Sequence[AsyncOwnedClose],
     close_resource: Callable[[Any], Awaitable[None]],

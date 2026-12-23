@@ -121,4 +121,38 @@ def _policy_max_releases(value: Any, raw: Any) -> int | None:
     raise FerricStoreError("FLOW.POLICY returned invalid max_releases", raw=raw)
 
 
-__all__ = ["MAX_POLICY_GENERATION", "PolicySnapshot"]
+def build_install_policy_kwargs(
+    *,
+    retry_policy: Any = None,
+    retry: Any = None,
+    default_retry: Any = None,
+    states: Any = None,
+    include_states: bool = False,
+    indexed_state_meta: str | None = None,
+    max_active_ms: int | float | str | None = None,
+    max_releases: int | None = None,
+    replace: bool = False,
+    expected_generation: int | None = None,
+) -> dict[str, Any]:
+    if retry_policy is not None and retry is not None:
+        raise ValueError("retry_policy and retry are mutually exclusive")
+    resolved_retry = (
+        retry_policy if retry_policy is not None else retry if retry is not None else default_retry
+    )
+    kwargs: dict[str, Any] = {
+        "retry": resolved_retry,
+        "replace": replace,
+        "expected_generation": expected_generation,
+    }
+    if include_states:
+        kwargs["states"] = states
+    if indexed_state_meta is not None:
+        kwargs["indexed_state_meta"] = indexed_state_meta
+    if max_active_ms is not None:
+        kwargs["max_active_ms"] = max_active_ms
+    if max_releases is not None:
+        kwargs["max_releases"] = max_releases
+    return kwargs
+
+
+__all__ = ["MAX_POLICY_GENERATION", "PolicySnapshot", "build_install_policy_kwargs"]

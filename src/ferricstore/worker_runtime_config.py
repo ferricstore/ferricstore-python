@@ -110,7 +110,9 @@ class QueueWorkerRuntimeConfig:
         )
         claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
         claim_partition_batch_size = claim_preference.page_size(
-            claim_partition_batch_size, resolved_partition_keys
+            claim_partition_batch_size,
+            resolved_partition_keys,
+            state_count=len(resolved_states) if resolved_states is not None else 1,
         )
         if block_ms is not None:
             block_ms = validate_nonnegative_int(block_ms, name="block_ms")
