@@ -472,6 +472,7 @@ class _FakeNativeClaimServer:
                 )
                 conn.sendall(resp_header + resp_body)
         except (EOFError, OSError):
+            # Expected when the test closes the fake server or client socket.
             pass
         finally:
             conn.close()
@@ -1424,12 +1425,12 @@ def test_preferred_claim_compaction_observes_downgrade_inside_transport_lock() -
         try:
             assert sync_adapter._claim_preference is True
             done_event = threading.Event()
-            error_box: list[BaseException] = []
+            error_box: list[Exception] = []
 
             def run_claim() -> None:
                 try:
                     assert sync_adapter.execute_command(*claim_args) == []
-                except BaseException as exc:  # pragma: no cover - diagnostic
+                except Exception as exc:  # pragma: no cover - diagnostic
                     error_box.append(exc)
                 finally:
                     done_event.set()

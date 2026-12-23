@@ -331,9 +331,9 @@ def drain_queue_worker(
             try:
                 result = self._drain_pending_completions(block=True, limit=1, deadline=deadline)
                 self._totals = self._merge_results(self._totals, result)
-            except (CloseTimeoutError, KeyboardInterrupt, SystemExit):
+            except CloseTimeoutError:
                 raise
-            except BaseException as exc:
+            except Exception as exc:
                 progress.failed(exc)
         terminal_error = self._terminal_state.error()
         if terminal_error is not None:

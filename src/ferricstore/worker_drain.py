@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 from ferricstore.batch_core import BatchValueMatcher
 from ferricstore.config_validation import validate_release_reason
@@ -22,9 +23,6 @@ from ferricstore.worker_core import (
     task_terminal_error,
 )
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
-
-if TYPE_CHECKING:
-    import asyncio
 
 DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 """Under the 30 seconds that Kubernetes and most spot notices give."""
@@ -144,8 +142,6 @@ class HeldJobs(list[HeldJob]):
         work: Any,
         answer: Callable[[Any], None],
     ) -> None:
-        import asyncio
-
         task = asyncio.current_task()
         if task is not None:
             self.tasks.add(task)
@@ -444,8 +440,6 @@ async def drain_async_worker(
         await self._invocations.wait_for_idle(deadline, message)
         raise_task_errors(tasks)
     except CloseTimeoutError:
-        import asyncio
-
         taken = self._drain.take_all()
         cancelled_tasks: list[asyncio.Task[Any]] = []
         for held in taken:
