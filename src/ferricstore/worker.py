@@ -60,7 +60,9 @@ from ferricstore.worker_execution import close_queue_worker, drain_claim_plan, d
 from ferricstore.worker_models import QueueFlowWorkerResult as QueueFlowWorkerResult
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
 
+#: What a worker does when a handler raises: an ``ExceptionPolicy`` or its name.
 ErrorMode = ExceptionPolicy | str
+#: The ``WorkerConfig`` fields that a queue worker uses.
 QUEUE_WORKER_CONFIG_KEYS = frozenset(
     {
         "concurrency",

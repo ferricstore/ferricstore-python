@@ -143,7 +143,20 @@ def route_for_command(
 
 @dataclass(frozen=True, slots=True)
 class FlowWakeSubscription:
-    """The arguments of a wake-up request, kept to repeat it on another connection."""
+    """The arguments of a wake-up request, kept to repeat it on another connection.
+
+    Attributes:
+        args: The positional arguments of ``subscribe_flow_wake``.
+        kwargs: Its keyword arguments.
+
+    Example:
+        >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+        >>> asked = FlowWakeSubscriptionRegistry()
+        >>> asked.remember(("order",), {"state": "queued"})
+        True
+        >>> asked.snapshot()[0].kwargs
+        {'state': 'queued'}
+    """
 
     args: tuple[Any, ...]
     kwargs: dict[str, Any]

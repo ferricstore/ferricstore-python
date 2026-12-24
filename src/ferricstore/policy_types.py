@@ -66,10 +66,18 @@ class PolicySnapshot(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: Any) -> PolicySnapshot:
-        """Build a snapshot from the server's answer. The client calls it for you.
+        """Build a snapshot from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
 
         Raises:
             FerricStoreError: The answer is not a policy.
+
+        Example:
+            >>> from ferricstore import PolicySnapshot
+            >>> PolicySnapshot.from_resp({"type": "order", "generation": 2}).generation
+            2
         """
         if not isinstance(value, dict):
             raise FerricStoreError("FLOW.POLICY returned an invalid snapshot", raw=value)

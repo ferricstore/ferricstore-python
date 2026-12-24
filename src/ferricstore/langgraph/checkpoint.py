@@ -1128,8 +1128,8 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
 
         Args:
             client: An ``AsyncFlowClient``. Its codec does not matter: checkpoints are kept
-            as raw bytes. key_prefix: What every key starts with. Give each application its
-            own when they share a
+                as raw bytes.
+            key_prefix: What every key starts with. Give each application its own when they share a
                 server.
             scan_count: How many entries one read command asks for.
             serde: LangGraph's serializer. When left out, LangGraph's default is used.

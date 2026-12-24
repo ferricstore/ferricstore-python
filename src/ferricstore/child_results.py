@@ -29,9 +29,10 @@ class ChildResult:
     Example:
         Collect what went wrong::
 
-            group = client.child_results("order-1", partition_key="shop",
-            group_id="parcels") problems = {child.id: child.error for child in
-            group.children if child.status == "failed"}
+            group = client.child_results("order-1", partition_key="shop", group_id="parcels")
+            problems = {
+                child.id: child.error for child in group.children if child.status == "failed"
+            }
     """
 
     id: str

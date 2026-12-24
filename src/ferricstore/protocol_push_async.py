@@ -76,6 +76,49 @@ async def async_open_push_subscription(
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> AsyncFlowPushSubscription:
+    """Open a push subscription on a connection.
+
+    ``AsyncFlowClient.open_push_subscription`` is what a program uses: it calls this and turns the
+    answers into Flows. It is also a method of :class:`AsyncProtocolAdapter`, with the name
+    ``open_flow_push_subscription``. Needs ferricstore2.
+
+    Args:
+        adapter: The connection, a :class:`AsyncProtocolAdapter`. As a method, leave it out.
+        flow_type: The type of Flow to work on.
+        worker: Your name, up to 256 bytes.
+        initial_credits: How many Flows the server may send before you ask for more.
+        max_batch: At most this many Flows in one ``recv``.
+        state: Only Flows in this state.
+        lease_ms: How long you hold them, in milliseconds.
+        partition_key: Only this partition.
+        partition_keys: Only these partitions. Give this or ``partition_key``.
+        return_mode: What each row holds. ``"JOBS_COMPACT"`` is the id, partition, lease token
+            and fencing token.
+        reclaim_expired: ``True`` takes Flows whose lease ran out as well.
+        reclaim_ratio: How much goes to those first, in percent.
+        priority: Only this priority.
+        prefer_partitions: Partitions to take from first, best first, up to 16.
+        prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+            milliseconds.
+        decoder: Turns the server's rows into what ``recv`` returns. The rows themselves when
+            left out.
+
+    Returns:
+        A subscription, with ``recv``, ``grant_credits`` and ``close``.
+
+    Raises:
+        FerricStoreError: The server cannot send Flows by itself.
+        ValueError: An option is out of range.
+
+    Example:
+        >>> from ferricstore import AsyncProtocolAdapter
+        >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+        >>> jobs = await adapter.open_flow_push_subscription(
+        ...     flow_type="resize", worker="w1", initial_credits=1
+        ... )
+        >>> await jobs.close()
+        >>> await adapter.close()
+    """
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -146,7 +189,16 @@ class AsyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
-        """Take over an accepted subscription. ``open_push_subscription`` does this."""
+        """Take over an accepted subscription. ``open_push_subscription`` does this.
+
+        Args:
+            adapter: The connection it was opened on.
+            subscription_id: Its number on that connection.
+            lane_id: The lane its requests use.
+            inbox: Where the connection puts what the server sends.
+            decoder: Turns the server's rows into what ``recv`` returns. The rows as they came when
+                left out.
+        """
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id

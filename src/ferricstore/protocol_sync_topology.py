@@ -1142,13 +1142,14 @@ class TopologyProtocolAdapterPool(
         Raises:
             FerricStoreError: The server does not know wake-ups, or the connection is closed.
 
-        Example::
+        Example:
+            Be told as soon as an order waits::
 
-            from ferricstore import TopologyProtocolAdapterPool
+                from ferricstore import TopologyProtocolAdapterPool
 
-            adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
-            adapter.subscribe_flow_wake("order", state="queued", limit=10)
-            event = adapter.wait_event(timeout=30)
+                adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+                adapter.subscribe_flow_wake("order", state="queued", limit=10)
+                event = adapter.wait_event(timeout=30)
         """
         update_lock = getattr(self, "_subscription_update_lock", None)
         if update_lock is None:

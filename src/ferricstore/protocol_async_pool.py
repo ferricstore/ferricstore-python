@@ -213,7 +213,7 @@ class AsyncProtocolAdapterPool:
 
         Args:
             listener: A function without arguments. It runs in the event loop, so only set a
-            flag in it.
+                flag in it.
 
         Example:
             >>> import asyncio
@@ -727,13 +727,16 @@ class AsyncProtocolAdapterPool:
         Raises:
             FerricStoreError: The server does not know wake-ups, or the connection is closed.
 
-        Example::
+        Example:
+            Be told as soon as an order waits::
 
-            from ferricstore import AsyncProtocolAdapterPool
+                from ferricstore import AsyncProtocolAdapterPool
 
-            adapter = AsyncProtocolAdapterPool.from_url("ferric://127.0.0.1:6388",
-            max_connections=2) await adapter.subscribe_flow_wake("order", state="queued",
-            limit=10) event = await adapter.wait_event(timeout=30)
+                adapter = AsyncProtocolAdapterPool.from_url(
+                    "ferric://127.0.0.1:6388", max_connections=2
+                )
+                await adapter.subscribe_flow_wake("order", state="queued", limit=10)
+                event = await adapter.wait_event(timeout=30)
         """
         async with self._condition:
             while (self._leased or self._broadcasting) and not self._closed:
@@ -774,13 +777,15 @@ class AsyncProtocolAdapterPool:
                 ``partition_keys``, ``priority`` (0 when left out, ``None`` for every one) and
                 ``limit``, how many ready Flows you can take.
 
-        Example::
+        Example:
+            Ask on every connection that opens from now on::
 
-            from ferricstore import AsyncProtocolAdapterPool
+                from ferricstore import AsyncProtocolAdapterPool
 
-            adapter = AsyncProtocolAdapterPool.from_url("ferric://127.0.0.1:6388",
-            max_connections=2) adapter.register_flow_wake_subscription("order",
-            state="queued", limit=10)
+                adapter = AsyncProtocolAdapterPool.from_url(
+                    "ferric://127.0.0.1:6388", max_connections=2
+                )
+                adapter.register_flow_wake_subscription("order", state="queued", limit=10)
         """
         for adapter in self.adapters:
             adapter.register_flow_wake_subscription(*args, **kwargs)

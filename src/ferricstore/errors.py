@@ -146,6 +146,10 @@ class StalePolicyGenerationError(FerricStoreError):
     Read it again with ``policy_get``, make your change on what you find, and send it with
     the new ``generation``.
 
+    Args:
+        message: What went wrong.
+        raw: What the server sent.
+
     Example:
         >>> from ferricstore import RetryPolicy, StalePolicyGenerationError
         >>> policy = client.install_policy("order", retry=RetryPolicy())

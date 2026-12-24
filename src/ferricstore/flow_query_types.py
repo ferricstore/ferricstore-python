@@ -17,6 +17,26 @@ class FlowQueryPage:
         has_more: Whether more records match.
         cursor: What to give to ``cursor(...)`` for the next page; ``None`` on the last one.
             It lasts 5 minutes.
+
+    Example:
+        Read page after page:
+
+        >>> from ferricstore import FlowFields, FlowQuery
+        >>> for number in (1, 2, 3):
+        ...     status = client.create(f"order-{number}", type="order", partition_key="shop")
+        >>> orders = (
+        ...     FlowQuery.runs()
+        ...     .where(FlowFields.partition_key.eq("shop"))
+        ...     .order_by(FlowFields.updated_at_ms.desc())
+        ...     .limit(2)
+        ...     .return_records(FlowFields.run_id)
+        ... )
+        >>> first = client.query(orders)
+        >>> first.page.has_more
+        True
+        >>> second = client.query(orders.cursor(first.page.cursor))
+        >>> len(second.records)
+        1
     """
 
     has_more: bool
@@ -33,6 +53,16 @@ class FlowQueryQuality:
         coverage: ``"complete"`` when nothing was left out.
         pagination: How the next page is found. ``"live_seek"`` reads on from the last
             record, so a Flow that changes meanwhile may show up twice or not at all.
+
+    Example:
+        >>> client.create("order-1", type="order", partition_key="shop")
+        b'OK'
+        >>> answer = client.query(
+        ...     "FROM runs WHERE partition_key = @shop AND run_id = @id RETURN RECORD (state)",
+        ...     {"shop": "shop", "id": "order-1"},
+        ... )
+        >>> answer.quality.coverage
+        'complete'
     """
 
     exactness: str
@@ -61,6 +91,16 @@ class FlowQueryUsage:
         response_bytes: How large the answer is, in bytes.
         memory_high_water_bytes: The most memory it used, in bytes.
         wall_time_us: How long it took, in microseconds.
+
+    Example:
+        >>> client.create("order-1", type="order", partition_key="shop")
+        b'OK'
+        >>> answer = client.query(
+        ...     "FROM runs WHERE partition_key = @shop AND run_id = @id RETURN RECORD (state)",
+        ...     {"shop": "shop", "id": "order-1"},
+        ... )
+        >>> answer.usage.result_records
+        1
     """
 
     range_seeks: int
@@ -119,6 +159,14 @@ class FlowQueryErrorPosition:
         byte: Which byte.
         line: Which line.
         column: Which character in the line.
+
+    Example:
+        >>> from ferricstore import FlowQueryError
+        >>> try:
+        ...     client.query("FROM runs WHERE colour = 'red' LIMIT 5 RETURN RECORDS", {})
+        ... except FlowQueryError as error:
+        ...     print(error.position.line, error.position.column)
+        1 17
     """
 
     byte: int
@@ -215,6 +263,13 @@ class FlowExplainCapabilities:
         available: What the server has.
         missing: What it lacks. Not empty means that the query cannot run there.
         raw: The server's whole answer.
+
+    Example:
+        Say why a query cannot run::
+
+            needs = client.explain(query, params).capabilities
+            if needs is not None and needs.missing:
+                print("this server cannot:", ", ".join(needs.missing))
     """
 
     requested: tuple[str, ...]
@@ -280,6 +335,13 @@ class FlowQueryIndexRegistry:
     Attributes:
         epoch: Grows each time the list starts anew.
         catalog_version: Grows with each change of the list.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> status = client.query_indexes()
+        >>> status.registry.catalog_version > 0
+        True
     """
 
     epoch: int
@@ -299,6 +361,13 @@ class FlowQueryIndexServices(Mapping[str, Any]):
         statistics_store: Where their statistics are kept.
         statistics_worker: What collects these.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> status = client.query_indexes()
+        >>> status.services["lifecycle_worker"]
+        'ready'
     """
 
     registry: str
@@ -354,6 +423,13 @@ class FlowQueryIndexField:
         direction: Whether it goes up or down.
         encoding: How its values are written.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.fields[0].name, index.fields[0].direction
+        ('partition_key', 'asc')
     """
 
     name: str
@@ -373,6 +449,13 @@ class FlowQueryIndexFormat:
         reverse: The format of the rows that lead from a record to its entries.
         counter: The format of its counters, or ``None`` when it has none.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.format.key
+        'ferric.flow.query.composite.key/v1'
     """
 
     query_row: str
@@ -392,6 +475,13 @@ class FlowQueryIndexCoverage:
         total_shards: How many there are.
         validation: Whether it was checked against the records.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.coverage.complete_shards == index.coverage.total_shards
+        True
     """
 
     complete_shards: int
@@ -414,6 +504,13 @@ class FlowQueryIndexBuild:
         written_entries: How many entries were written.
         written_bytes: How many bytes these are.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.build.completed_shards == index.build.total_shards
+        True
     """
 
     scope: str
@@ -444,6 +541,13 @@ class FlowQueryIndexValidation:
         failure_reason: Why the check failed, or ``None``.
         validated_at_ms: When it was done, in milliseconds since 1970, or ``None``.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.validation.status, index.validation.mismatches
+        ('passed', 0)
     """
 
     scope: str
@@ -475,6 +579,13 @@ class FlowQueryIndexRetirement:
         rewritten_reverse_rows: How many rows that lead from a record to its entries were
             written again.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.retirement.status
+        'not_applicable'
     """
 
     status: str
@@ -503,6 +614,13 @@ class FlowQueryIndexStatistics:
         oldest_age_ms: How old the oldest is, in milliseconds.
         newest_age_ms: How old the newest is.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.statistics.fresh_samples <= index.statistics.samples
+        True
     """
 
     status: str
@@ -539,6 +657,13 @@ class FlowQueryIndex:
         retirement: How far its removal is.
         statistics: How fresh its statistics are.
         raw: The server's whole answer.
+
+    Example:
+        Needs the FerricStore (Elixir) server:
+
+        >>> index = client.query_indexes().indexes[0]
+        >>> index.queryable, index.fields[0].name
+        (True, 'partition_key')
     """
 
     id: str

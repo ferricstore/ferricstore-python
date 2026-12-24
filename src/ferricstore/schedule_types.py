@@ -93,7 +93,23 @@ class ScheduleRecord(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleRecord:
-        """Build a record from the server's answer. The client calls it for you."""
+        """Build a record from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A field is missing or makes no sense.
+
+        Example:
+            >>> from ferricstore import ScheduleRecord
+            >>> made = client.schedule_create(
+            ...     "nightly", cron="0 2 * * *", target={"type": "report"}
+            ... )
+            >>> ScheduleRecord.from_resp(made.raw).id
+            'nightly'
+        """
         from ferricstore.schedule_response_record import parse_schedule_record
 
         return cast(ScheduleRecord, parse_schedule_record(cls, _raw_map(value)))
@@ -127,7 +143,24 @@ class ScheduleFireResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleFireResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A field is missing or makes no sense.
+
+        Example:
+            >>> from ferricstore import ScheduleFireResult
+            >>> made = client.schedule_create(
+            ...     "nightly", cron="0 2 * * *", target={"type": "report"}
+            ... )
+            >>> fired = client.schedule_fire("nightly")
+            >>> ScheduleFireResult.from_resp(fired.raw).fired
+            1
+        """
         from ferricstore.schedule_response_outcomes import parse_schedule_fire
 
         return cast(
@@ -171,7 +204,21 @@ class ScheduleFireDueResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleFireDueResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A field is missing or makes no sense.
+
+        Example:
+            >>> from ferricstore import ScheduleFireDueResult
+            >>> done = client.schedule_fire_due()
+            >>> ScheduleFireDueResult.from_resp(done.raw).claimed
+            0
+        """
         from ferricstore.schedule_response_outcomes import parse_schedule_fire_due
 
         return cast(ScheduleFireDueResult, parse_schedule_fire_due(cls, _raw_map(value)))

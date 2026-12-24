@@ -10,6 +10,7 @@ from typing import Any, Final
 from ferricstore.config_validation import validate_optional_nonnegative_int
 from ferricstore.errors import FerricStoreError
 
+#: How deeply lists and maps may lie within each other in one value.
 MAX_VALUE_NESTING: Final = 128
 _U32 = struct.Struct(">I")
 _I64 = struct.Struct(">q")

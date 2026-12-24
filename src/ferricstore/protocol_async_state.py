@@ -285,7 +285,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
 
         Args:
             listener: A function without arguments. It runs in the event loop, so only set a
-            flag in it.
+                flag in it.
 
         Example:
             >>> import asyncio

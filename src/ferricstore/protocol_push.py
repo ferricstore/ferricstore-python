@@ -423,7 +423,16 @@ class SyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
-        """Take over an accepted subscription. ``open_push_subscription`` does this."""
+        """Take over an accepted subscription. ``open_push_subscription`` does this.
+
+        Args:
+            adapter: The connection it was opened on.
+            subscription_id: Its number on that connection.
+            lane_id: The lane its requests use.
+            inbox: Where the connection puts what the server sends.
+            decoder: Turns the server's rows into what ``recv`` returns. The rows as they came when
+                left out.
+        """
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id

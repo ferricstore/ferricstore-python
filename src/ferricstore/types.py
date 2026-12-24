@@ -293,7 +293,18 @@ class BudgetResult:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> BudgetResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Example:
+            >>> from ferricstore import BudgetResult
+            >>> BudgetResult.from_resp(
+            ...     {"scope": "sms", "limit": 10, "used": 7, "remaining": 3}
+            ... ).remaining
+            3
+        """
         raw = {_str(key): _normalize_ref_meta(item) for key, item in value.items()}
         usage = raw.get("usage")
         return cls(
@@ -353,7 +364,11 @@ class BudgetResult:
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
-        """Read one field by name, or ``default`` when it is not there.
+        """Read one field by name.
+
+        Args:
+            key: The field.
+            default: What to give when the field is not there.
 
         Example:
             >>> budget = client.budget_reserve("sms", 1, limit=10, window_ms=1_000)
@@ -410,7 +425,17 @@ class PubSubMessage:
         *,
         decode: Callable[[Any], Any] | None = None,
     ) -> PubSubMessage:
-        """Build a message from what the server sent. The session calls it for you."""
+        """Build a message from what the server sent. The session does this; only tests need it.
+
+        Args:
+            value: What the server sent.
+            decode: Turns the message's bytes into an object. When left out, they stay bytes.
+
+        Example:
+            >>> from ferricstore import PubSubMessage
+            >>> PubSubMessage.from_event([b"message", b"orders", b"order-1 paid"]).message
+            b'order-1 paid'
+        """
         if isinstance(value, (list, tuple)) and value:
             kind = _str(value[0], "event")
             if kind in ("message", "smessage") and len(value) >= 3:
@@ -477,7 +502,11 @@ class PubSubMessage:
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
-        """Read one field by name, or ``default`` when it is not there.
+        """Read one field by name.
+
+        Args:
+            key: The field.
+            default: What to give when the field is not there.
 
         Example:
             >>> from ferricstore import PubSubMessage
@@ -581,7 +610,16 @@ class EffectResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> EffectResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Example:
+            >>> from ferricstore import EffectResult
+            >>> EffectResult.from_resp({"flow_id": "order-1", "status": "confirmed"}).status
+            'confirmed'
+        """
         raw = _raw_map(value)
         status = _str(raw.get("status"))
         created_at_ms = _optional_int(raw.get("created_at_ms"))
@@ -677,7 +715,16 @@ class ApprovalResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ApprovalResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Example:
+            >>> from ferricstore import ApprovalResult
+            >>> ApprovalResult.from_resp({"id": "refund-9", "status": "pending"}).status
+            'pending'
+        """
         raw = _raw_map(value)
         assignees = raw.get("assignees")
         return cls(
@@ -774,7 +821,16 @@ class CircuitBreakerStatus(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> CircuitBreakerStatus:
-        """Build a status from the server's answer. The client calls it for you."""
+        """Build a status from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Example:
+            >>> from ferricstore import CircuitBreakerStatus
+            >>> CircuitBreakerStatus.from_resp({"scope": "sms-provider", "status": "open"}).status
+            'open'
+        """
         raw = _raw_map(value)
         return cls(
             scope=_str(raw.get("scope")),
@@ -840,7 +896,17 @@ class GovernanceOverview(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> GovernanceOverview:
-        """Build an overview from the server's answer. The client calls it for you."""
+        """Build an overview from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Example:
+            >>> from ferricstore import GovernanceOverview
+            >>> overview = GovernanceOverview.from_resp({"budgets": [{"scope": "sms", "used": 7}]})
+            >>> overview.budgets[0].used
+            7
+        """
         raw = _raw_map(value)
         approvals = raw.get("approvals")
         budgets = raw.get("budgets")
@@ -997,7 +1063,17 @@ class ClaimedFlow:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> ClaimedFlow:
-        """Build a job from one row of the server's answer. The client calls it for you."""
+        """Build a job from a row of the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The row: the id, the partition, the lease token and the fencing token, then the
+                state and the attributes when they were asked for. Or a dict with these names.
+
+        Example:
+            >>> from ferricstore import ClaimedFlow
+            >>> ClaimedFlow.from_resp([b"order-1", b"shop", b"lease-1", 1]).partition_key
+            'shop'
+        """
         if isinstance(value, (list, tuple)):
             raw_id = value[0]
             raw_partition = value[1]
@@ -1056,7 +1132,17 @@ class ClaimedFlow:
 
     @classmethod
     def from_compact_rows(cls, values: list[Any]) -> list[ClaimedFlow]:
-        """Build jobs from all rows of the server's answer. The client calls it for you."""
+        """Build jobs from all rows of an answer. The client does this; only tests need it.
+
+        Args:
+            values: The rows, each as in ``from_resp``.
+
+        Example:
+            >>> from ferricstore import ClaimedFlow
+            >>> rows = [[b"order-1", b"shop", b"lease-1", 1], [b"order-2", b"shop", b"lease-2", 1]]
+            >>> [job.id for job in ClaimedFlow.from_compact_rows(rows)]
+            ['order-1', 'order-2']
+        """
         items: list[ClaimedFlow] = []
         append = items.append
 
@@ -1110,6 +1196,7 @@ class ClaimedFlow:
         return items
 
 
+#: Another name for ``ClaimedFlow``.
 ClaimedItem = ClaimedFlow
 
 
@@ -1174,7 +1261,17 @@ class RateLimitResult:
 
     @classmethod
     def from_resp(cls, value: list[Any] | tuple[Any, ...]) -> RateLimitResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer: the status, the count, how many are left, and the milliseconds until
+                the window ends.
+
+        Example:
+            >>> from ferricstore import RateLimitResult
+            >>> RateLimitResult.from_resp([b"allowed", 1, 99, 60_000]).remaining
+            99
+        """
         return cls(
             status=_str(value[0]),
             count=_int(value[1]),
@@ -1216,7 +1313,16 @@ class KeyInfo:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> KeyInfo:
-        """Build the info from the server's answer. The client calls it for you."""
+        """Build the info from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer: a dict, or a list of names and values in turn.
+
+        Example:
+            >>> from ferricstore import KeyInfo
+            >>> KeyInfo.from_resp([b"type", b"string", b"value_size", 13]).value_size
+            13
+        """
         if isinstance(value, dict):
             raw = {_str(key): item for key, item in value.items()}
         else:
@@ -1281,7 +1387,22 @@ class FetchOrComputeResult:
         *,
         decode: Callable[[Any], Any],
     ) -> FetchOrComputeResult:
-        """Build a result from the server's answer. The client calls it for you."""
+        """Build a result from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+            decode: Turns the kept bytes into an object: the ``decode`` of the client's codec.
+
+        Raises:
+            FerricStoreError: The answer has another form.
+
+        Example:
+            >>> from ferricstore import FetchOrComputeResult
+            >>> FetchOrComputeResult.from_resp(
+            ...     [b"hit", b"winter dishes"], decode=bytes.decode
+            ... ).value
+            'winter dishes'
+        """
         if not isinstance(value, (list, tuple)) or not value:
             raise FerricStoreError("FETCH_OR_COMPUTE returned an invalid response", raw=value)
         status = _str(value[0])
@@ -1406,7 +1527,22 @@ class FlowRecord:
         payload: Any = None,
         values: dict[str, Any] | None = None,
     ) -> FlowRecord:
-        """Build a record from the server's answer. The client calls it for you."""
+        """Build a record from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+            payload: The payload, already read with the codec.
+            values: The named values, already read with the codec.
+
+        Example:
+            Try a handler without a server:
+
+            >>> from ferricstore import FlowRecord
+            >>> def pack(order):
+            ...     return f"packed {order.payload}"
+            >>> pack(FlowRecord.from_resp({"id": "order-1", "type": "order"}, payload="3 books"))
+            'packed 3 books'
+        """
         return cls(
             id=_str(_get(value, "id")),
             type=_str(_get(value, "type")),

@@ -71,13 +71,14 @@ class SyncProtocolSubscriptionMixin:
         Raises:
             FerricStoreError: The server does not know wake-ups, or the connection is closed.
 
-        Example::
+        Example:
+            Be told as soon as an order waits::
 
-            from ferricstore import ProtocolAdapter
+                from ferricstore import ProtocolAdapter
 
-            adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
-            adapter.subscribe_flow_wake("order", state="queued", limit=10)
-            event = adapter.wait_event(timeout=30)
+                adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+                adapter.subscribe_flow_wake("order", state="queued", limit=10)
+                event = adapter.wait_event(timeout=30)
         """
         payload = _flow_wake_payload(
             type,
@@ -131,12 +132,13 @@ class SyncProtocolSubscriptionMixin:
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
-        Example::
+        Example:
+            Ask on every connection that opens from now on::
 
-            from ferricstore import ProtocolAdapter
+                from ferricstore import ProtocolAdapter
 
-            adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
-            adapter.register_flow_wake_subscription("order", state="queued", limit=10)
+                adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+                adapter.register_flow_wake_subscription("order", state="queued", limit=10)
         """
         payload = _flow_wake_payload(
             type,
@@ -207,13 +209,14 @@ class AsyncProtocolSubscriptionMixin:
         Raises:
             FerricStoreError: The server does not know wake-ups, or the connection is closed.
 
-        Example::
+        Example:
+            Be told as soon as an order waits::
 
-            from ferricstore import AsyncProtocolAdapter
+                from ferricstore import AsyncProtocolAdapter
 
-            adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
-            await adapter.subscribe_flow_wake("order", state="queued", limit=10)
-            event = await adapter.wait_event(timeout=30)
+                adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+                await adapter.subscribe_flow_wake("order", state="queued", limit=10)
+                event = await adapter.wait_event(timeout=30)
         """
         payload = _flow_wake_payload(
             type,
@@ -267,12 +270,13 @@ class AsyncProtocolSubscriptionMixin:
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
-        Example::
+        Example:
+            Ask on every connection that opens from now on::
 
-            from ferricstore import AsyncProtocolAdapter
+                from ferricstore import AsyncProtocolAdapter
 
-            adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
-            adapter.register_flow_wake_subscription("order", state="queued", limit=10)
+                adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+                adapter.register_flow_wake_subscription("order", state="queued", limit=10)
         """
         payload = _flow_wake_payload(
             type,

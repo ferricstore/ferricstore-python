@@ -58,6 +58,7 @@ def _is_protocol_url(value: str) -> bool:
 
 _CURRENT_PARTITION = object()
 
+#: The ``WorkerConfig`` fields that a workflow worker uses.
 WORKFLOW_WORKER_CONFIG_KEYS = frozenset(
     {
         "batch_size",

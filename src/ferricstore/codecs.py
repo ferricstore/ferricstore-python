@@ -30,6 +30,15 @@ class Codec(Protocol):
 
         Args:
             value: What the caller gave, ``None`` included.
+
+        Returns:
+            The bytes that are kept on the server.
+
+        Example:
+            What the client calls when you create a Flow::
+
+                def encode(self, value):
+                    return msgpack.packb(value)
         """
 
     def decode(self, value: bytes | None) -> Any:
@@ -37,6 +46,15 @@ class Codec(Protocol):
 
         Args:
             value: The bytes, or ``None`` when there is nothing.
+
+        Returns:
+            What a handler gets as ``payload``, ``result`` or a named value.
+
+        Example:
+            What the client calls when a worker claims a Flow::
+
+                def decode(self, value):
+                    return None if value is None else msgpack.unpackb(value)
         """
 
 
@@ -54,13 +72,21 @@ class RawCodec:
     """
 
     def encode(self, value: Any) -> bytes:
-        """Return the value as bytes. Text is encoded as UTF-8, ``None`` becomes ``b""``.
+        r"""Return the value as bytes. Text is encoded as UTF-8, ``None`` becomes ``b""``.
 
         Args:
             value: The bytes or text.
 
+        Returns:
+            The bytes.
+
         Raises:
             TypeError: The value is something else, such as a dict.
+
+        Example:
+            >>> from ferricstore import RawCodec
+            >>> RawCodec().encode("café")
+            b'caf\xc3\xa9'
         """
         if value is None:
             return b""
@@ -77,6 +103,14 @@ class RawCodec:
 
         Args:
             value: The bytes.
+
+        Returns:
+            The same object.
+
+        Example:
+            >>> from ferricstore import RawCodec
+            >>> RawCodec().decode(b"3 books").decode()
+            '3 books'
         """
         return value
 
@@ -103,8 +137,16 @@ class JsonCodec:
         Args:
             value: Anything ``json.dumps`` takes.
 
+        Returns:
+            The JSON.
+
         Raises:
             TypeError: JSON has no form for the value.
+
+        Example:
+            >>> from ferricstore import JsonCodec
+            >>> JsonCodec().encode({"sku": "book-7", "items": 3})
+            b'{"items":3,"sku":"book-7"}'
         """
         return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
@@ -114,8 +156,16 @@ class JsonCodec:
         Args:
             value: The JSON, or ``None``, which stays ``None``.
 
+        Returns:
+            The object.
+
         Raises:
             json.JSONDecodeError: The bytes are not JSON: another codec wrote them.
+
+        Example:
+            >>> from ferricstore import JsonCodec
+            >>> JsonCodec().decode(b'{"items":3}')
+            {'items': 3}
         """
         if value is None:
             return None

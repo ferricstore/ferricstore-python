@@ -60,12 +60,16 @@ from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
 if TYPE_CHECKING:
     from ferricstore.client_core import FlowClient
 
+#: A function that handles one claimed Flow. It may be ``async`` or plain.
 AsyncFlowHandler = Callable[[AsyncFlowJob], Any | Awaitable[Any]]
 
+#: A function that handles many claimed Flows at once. It may be ``async`` or plain.
 AsyncFlowBatchHandler = Callable[[list[AsyncFlowJob]], Any | Awaitable[Any]]
 
+#: What a worker does when a handler raises: an ``ExceptionPolicy`` or its name.
 AsyncErrorMode = ExceptionPolicy | str
 
+#: A function that handles one Flow in one state. It may be ``async`` or plain.
 AsyncWorkflowHandler = Callable[[Any], Any | Awaitable[Any]]
 
 #: How many Flows one batch of an ``async`` worker finishes or moves at most.
@@ -73,6 +77,7 @@ FLOW_MANY_BATCH_LIMIT = 1000
 
 _CURRENT_PARTITION = object()
 
+#: The ``WorkerConfig`` fields that an ``async`` queue worker uses.
 ASYNC_QUEUE_WORKER_CONFIG_KEYS = frozenset(
     {
         "workers",
@@ -123,6 +128,7 @@ async def _close_async_resource(
     )
 
 
+#: The ``WorkerConfig`` fields that an ``async`` workflow uses.
 ASYNC_WORKFLOW_CONFIG_KEYS = frozenset(
     {
         "workers",
