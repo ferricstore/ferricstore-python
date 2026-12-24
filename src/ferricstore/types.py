@@ -376,8 +376,8 @@ class PubSubMessage:
     Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
     Attributes:
-        kind: ``"message"``, or ``"pmessage"`` when it came through a pattern.
-            ``"event"`` for anything else the server sent.
+        kind: ``"message"``, ``"pmessage"`` when it came through a pattern, or
+            ``"smessage"`` from a sharded channel. ``"event"`` for anything else.
         channel: The channel it was sent to.
         message: What was sent, run through the client's codec, or the bytes with
             ``decode=False``.
@@ -387,10 +387,10 @@ class PubSubMessage:
     Example:
         Tell open browser pages that an order changed::
 
-            with client.pubsub() as session:
-                session.subscribe("orders")
-                for event in session.listen():
-                    push_to_browser(event.channel, event.message)
+            session = client.pubsub_session()
+            session.subscribe("orders")
+            for event in session.listen():
+                push_to_browser(event.channel, event.message)
     """
 
     kind: str

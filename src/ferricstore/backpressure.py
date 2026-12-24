@@ -22,11 +22,30 @@ _MAX_RETRY_AFTER_MS = 2**64 - 1
 
 @dataclass(frozen=True, slots=True)
 class BackpressurePolicy:
-    """Client-side policy for server-declared safe retries and shared pressure.
+    """How long the client waits and tries again when the server says it is busy.
 
-    It governs safe producer retries and idempotent Flow query reads. Timeouts
-    and disconnects after a mutation can have unknown commit outcome and are
-    never retried by this helper.
+    A busy server refuses a request and says whether repeating it is safe. The client
+    then waits and repeats it, for queries and for calls that make Flows. It never
+    repeats a write whose answer was lost, because that write may have been done.
+
+    Attributes:
+        enabled: ``False`` gives you the server's refusal at once.
+        max_retries: How often to try again. ``None`` leaves that to
+            ``max_elapsed_ms``.
+        max_elapsed_ms: Stop trying after this many milliseconds, and raise
+            :class:`OverloadedError`. ``None`` leaves that to ``max_retries``.
+        base_delay_ms: The first wait, in milliseconds. It doubles each time. A longer
+            wait that the server asks for wins.
+        max_delay_ms: The longest wait, in milliseconds.
+        jitter: How much waits differ, as a part of the wait, so that clients do not
+            all return at the same moment.
+        shared: ``True`` lets all clients of one server in this program wait
+            together. ``False`` keeps this client's waits to itself.
+
+    Example:
+        A web server that must answer fast gives up after half a second::
+
+            client = FlowClient.from_url(url, backpressure=BackpressurePolicy(max_elapsed_ms=500))
     """
 
     enabled: bool = True

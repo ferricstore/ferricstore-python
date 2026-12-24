@@ -1,3 +1,5 @@
+"""Workers that claim Flows, run a handler for each, and finish them."""
+
 from __future__ import annotations
 
 import contextlib
@@ -108,7 +110,34 @@ def _is_protocol_url(value: str) -> bool:
 
 
 class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
-    """High-level queue worker for the optimized FerricFlow hot path."""
+    """Claims Flows of one type, runs your handler for each, and finishes them.
+
+    ``Queue.worker()`` makes one for a queue. Make one yourself to work on
+    several states, or on partitions you choose.
+
+    Without a partition setting it sees only Flows that were made without a partition.
+    ``partition_key="ANY"`` takes all of them.
+
+    Example:
+        A GPU worker that takes any customer's job, and first those for the model it
+        has loaded:
+
+        >>> from ferricstore import QueueFlowWorker
+        >>> client.create("img-1", type="render", partition_key="model-a", payload="a cat")
+        b'OK'
+        >>> worker = QueueFlowWorker(
+        ...     client,
+        ...     type="render",
+        ...     partition_key="ANY",
+        ...     prefer_partitions=["model-a"],
+        ...     claim_payload=True,
+        ... )
+        >>> def render(job):
+        ...     print("drawing", job.payload.decode())
+        >>> result = worker.run_once(render)
+        drawing a cat
+        >>> worker.close()
+    """
 
     def __init__(
         self,
@@ -152,6 +181,69 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         empty_claim_cooldown_s: float | None = None,
         partial_claim_cooldown_s: float | None = None,
     ) -> None:
+        """Prepare a worker. Nothing runs before ``run``, ``start`` or ``run_once``.
+
+        Args:
+            client: The client, or an address.
+            type: The type of Flow to work on.
+            worker: The name to claim with. A new one with the host's name when left out.
+            state: The state to claim from. Every state when left out.
+            states: Several states to claim from. Give this or ``state``.
+            concurrency: How many threads run the handler.
+            batch_size: How many Flows to claim at once.
+            lease_ms: How long the worker holds a claimed Flow, in milliseconds. Choose
+                longer than a whole batch takes, or call ``extend_lease`` in the handler:
+                when it runs out, another worker starts the same work.
+            priority: Only Flows of this priority. ``None`` takes all, highest first.
+            reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
+                worker.
+            reclaim_ratio: How much of a claim goes to those first, in percent.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+            claim_values: Names of the named values to load with each Flow.
+            claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
+            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            block_ms: When nothing is due, let the server hold the claim up to this many
+                milliseconds and answer as soon as there is work. Less delay and fewer
+                requests than ``idle_sleep_s`` alone.
+            claim_scan_block_ms: Used instead of ``block_ms`` after the scan of
+                ``scan_before_blocking``.
+            idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
+            max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
+                idle worker asks less often. The same as ``idle_sleep_s`` when left out.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            complete_independent: ``True`` finishes each Flow of a batch on its own, so one
+                refusal does not stop the others.
+            partition_key: Only this partition, or ``"ANY"`` for all of them.
+            partition_keys: Only these partitions. Give this or ``partition_key``.
+            claim_partition_batch_size: How many of ``partition_keys`` one claim asks.
+            claim_drain_batches: How many batches to take from the same partitions before
+                the worker moves on to the next ones.
+            claim_prefetch: How many claims to have waiting at the server while handlers
+                run. Needs ``block_ms``. Their leases run while they wait.
+            protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
+                server only; with ferricstore2 use ``block_ms`` or a push subscription.
+            scan_before_blocking: ``True`` asks each of ``partition_keys`` once before it
+                waits for all of them.
+            complete_async_depth: Finish up to this many batches in the background, while
+                the next handlers run. ``0`` waits for each.
+            fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
+                request. Only without payloads and named values, and when no handler failed.
+            completion_clients: Clients to spread the finishing calls over.
+            claim_client: Another client, or an address, for the claims, so that a claim that
+                waits does not hold up the rest.
+            command_connections: How many connections to use for everything but claims. Only
+                when ``client`` is an address.
+            claim_connections: How many connections to use for claims. Only when ``client`` or
+                ``claim_client`` is an address.
+            empty_claim_cooldown_s: How long not to ask a partition again after it had
+                nothing, in seconds. At most a millisecond when left out.
+            partial_claim_cooldown_s: The same after it had less than a full batch.
+        """
         runtime_config = QueueWorkerRuntimeConfig.build(
             state=state,
             states=states,
@@ -317,13 +409,70 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         )
 
     def run(self, handler: FlowHandler) -> None:
+        """Work until ``stop`` or ``drain`` is called. It blocks the thread that calls it.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function.
+
+        Raises:
+            RuntimeError: The worker is closed, or runs already.
+
+        Example:
+            ::
+
+                def send(job):
+                    deliver(job.payload)
+
+                worker.run(send)
+        """
         self.run_forever(handler)
 
     def run_forever(self, handler: FlowHandler) -> None:
+        """Work until ``stop`` or ``drain`` is called. ``run`` is the shorter name.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function.
+
+        Raises:
+            RuntimeError: The worker is closed, or runs already.
+
+        Example:
+            ::
+
+                worker.run_forever(send)
+        """
         self._begin_run(active_thread=threading.current_thread())
         self._run_loop(handler, batch_handler=False)
 
     def run_batch_forever(self, handler: FlowBatchHandler) -> None:
+        """Work until ``stop`` or ``drain`` is called, with one handler call per batch.
+
+        For work that is cheaper together, such as rows for one database insert. The
+        batch has one outcome: what the handler returns is the result of every Flow in it,
+        and an exception makes all of them retry.
+
+        Args:
+            handler: The function. It gets a list of Flows.
+
+        Raises:
+            RuntimeError: The worker is closed, or runs already.
+
+        Example:
+            ::
+
+                def store(jobs):
+                    database.insert_many([job.payload for job in jobs])
+
+                worker.run_batch_forever(store)
+        """
         self._begin_run(active_thread=threading.current_thread())
         self._run_loop(handler, batch_handler=True)
 
@@ -334,6 +483,38 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         batch_handler: bool = False,
         daemon: bool = True,
     ) -> QueueFlowWorker:
+        """Work in a thread in the background, and go on at once.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function.
+            batch_handler: ``True`` gives it a list of Flows, as ``run_batch_forever``
+                does.
+            daemon: ``True`` lets the program end while the thread still runs. Call
+                ``drain`` before that, or Flows wait for their lease to run out.
+
+        Returns:
+            The worker. Its errors come out of ``join`` and ``close``.
+
+        Raises:
+            RuntimeError: The worker is closed, or runs already.
+
+        Example:
+            >>> import time
+            >>> from ferricstore import QueueFlowWorker
+            >>> client.create("mail-1", type="email")
+            b'OK'
+            >>> worker = QueueFlowWorker(client, type="email").start(lambda job: "sent")
+            >>> while worker.stats.completed < 1:
+            ...     time.sleep(0.01)
+            >>> worker.close()
+            >>> client.get("mail-1").state
+            'completed'
+        """
+
         def start_thread() -> None:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("worker already started")
@@ -356,6 +537,25 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         return self
 
     def join(self, timeout: float | None = None) -> QueueFlowWorkerResult:
+        """Wait until the background thread ends, after ``stop`` or because of an error.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+
+        Raises:
+            Exception: Whatever ended the thread, such as a lost connection.
+
+        Example:
+            ::
+
+                worker.start(send)
+                serve_web_pages()
+                worker.stop()
+                print(worker.join().completed, "e-mails sent")
+        """
         thread = self._run_gate.synchronized(lambda: self._thread)
         if thread is not None:
             thread.join(timeout)
@@ -394,10 +594,12 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
 
     @property
     def is_running(self) -> bool:
+        """Whether the worker claims Flows at the moment. For a health check."""
         return self._run_gate.synchronized(lambda: self._running)
 
     @property
     def stats(self) -> QueueFlowWorkerResult:
+        """What the worker did since it was started. ``run_once`` is not counted."""
         return self._totals
 
     def _run_loop(
@@ -450,6 +652,18 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 self._run_gate.synchronized(finish_loop)
 
     def stop(self) -> None:
+        """Ask the worker to end. Handlers that run may finish.
+
+        It returns at once and may be called from a signal handler. Flows that were claimed
+        but not started are still worked; ``drain`` hands them back instead.
+
+        Example:
+            ::
+
+                worker.stop()
+                worker.join()
+        """
+
         def stop_running() -> None:
             self._running = False
             self._stop_event.set()
@@ -461,19 +675,73 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
     ) -> QueueFlowWorkerResult:
         """Stop, and hand back every Flow this worker does not finish in ``timeout``.
 
-        No more Flows are claimed. Claimed Flows whose handler has not started
-        are released at once, and running handlers may finish. When the time is
-        up, finished Flows are settled and the others released: Python cannot
-        stop their threads, but nothing such a handler still sends for its Flow
-        is taken. Called from the worker's own thread, as a signal handler may
-        be, it only asks, and ``run`` returns once the running handler is done.
+        For the end of a program: other workers get the Flows at once instead of waiting
+        for the leases to run out.
+
+        No more Flows are claimed. Claimed Flows whose handler has not started are released
+        at once, and running handlers may finish. When the time is up, finished Flows are
+        settled and the others released: Python cannot stop their threads, but nothing such
+        a handler still sends for its Flow is taken. Called from the worker's own thread, as
+        a signal handler may be, it only asks, and ``run`` returns once the running handler
+        is done.
+
+        Args:
+            timeout: How long running handlers may take, in seconds. ``None`` waits for
+                all of them.
+            reason: Stored with each Flow that is handed back.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+            ``released`` is what was handed back.
+
+        Raises:
+            FerricStoreError: The server could not take the Flows back. FerricStore
+                0.12.26 cannot: there they come free when their lease runs out.
+
+        Example:
+            Stop well when the system asks for it::
+
+                worker = emails.worker(concurrency=20)
+                signal.signal(signal.SIGTERM, lambda *_: worker.drain(timeout=20))
+                worker.run(send)
         """
         return drain_queue_worker(self, timeout, reason)
 
     def close(self, timeout: float | None = 5.0) -> None:
+        """Stop, wait for the handlers, and close the connections this worker opened.
+
+        A client you passed in stays open. The worker cannot be started again. Unlike
+        ``drain`` it works on Flows that are claimed already.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+
+        Raises:
+            CloseTimeoutError: Handlers still run. Call it again to wait longer.
+
+        Example:
+            ::
+
+                try:
+                    worker.run(send)
+                finally:
+                    worker.close()
+        """
         close_queue_worker(self, timeout)
 
     def flush(self) -> QueueFlowWorkerResult:
+        """Wait until everything ``complete_async_depth`` put in the background is stored.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+
+        Example:
+            ::
+
+                worker = emails.worker(complete_async_depth=4)
+                worker.run_once(send)
+                worker.flush()
+        """
         return self._drain_pending_completions(block=True)
 
     def _finish_pending_claims_for_close(self) -> None:
@@ -550,6 +818,33 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         return wait_event(timeout=timeout_s) is not None
 
     def run_once(self, handler: FlowHandler) -> QueueFlowWorkerResult:
+        """Claim one batch, run the handler for each Flow, and return. For tests and cron jobs.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+            ``claimed`` is 0 when nothing was due.
+
+        Raises:
+            RuntimeError: The worker is closed.
+
+        Example:
+            >>> from ferricstore import QueueFlowWorker
+            >>> client.create("mail-1", type="email")
+            b'OK'
+            >>> worker = QueueFlowWorker(client, type="email")
+            >>> def send(job):
+            ...     raise ConnectionError("mail server is down")
+            >>> (worker.run_once(send)).retried
+            1
+            >>> worker.close()
+        """
         if not self._begin_invocation():
             return QueueFlowWorkerResult()
         try:
@@ -558,6 +853,31 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             self._invocations.end()
 
     def run_batch_once(self, handler: FlowBatchHandler) -> QueueFlowWorkerResult:
+        """Claim one batch, call the handler once with all of it, and return.
+
+        The batch has one outcome: what the handler returns is the result of every Flow in
+        it, and an exception makes all of them retry.
+
+        Args:
+            handler: The function. It gets a list of Flows.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+
+        Raises:
+            RuntimeError: The worker is closed.
+
+        Example:
+            >>> from ferricstore import CreateItem, QueueFlowWorker
+            >>> rows = [CreateItem("row-1", "a"), CreateItem("row-2", "b")]
+            >>> made = client.create_many(None, rows, type="import")
+            >>> worker = QueueFlowWorker(client, type="import", claim_payload=True)
+            >>> def store(jobs):
+            ...     print("storing", sorted(job.payload for job in jobs))
+            >>> result = worker.run_batch_once(store)
+            storing [b'a', b'b']
+            >>> worker.close()
+        """
         if not self._begin_invocation():
             return QueueFlowWorkerResult()
         try:
@@ -582,6 +902,32 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         claim_credit: int | None = None,
         block_ms: int | None = None,
     ) -> QueueFlowWorkerResult:
+        """Claim one batch from partitions you name now, and call the handler once with it.
+
+        For a program that decides itself which customer is next.
+
+        Args:
+            handler: The function. It gets a list of Flows.
+            partition_keys: Where to claim from. Nothing is claimed when it is empty.
+            claim_credit: How many Flows to take at most.
+            block_ms: Let the server hold the claim up to this many milliseconds.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+
+        Raises:
+            RuntimeError: The worker is closed.
+
+        Example:
+            >>> from ferricstore import QueueFlowWorker
+            >>> client.create("row-1", type="import", partition_key="acme")
+            b'OK'
+            >>> worker = QueueFlowWorker(client, type="import")
+            >>> result = worker.run_batch_once_for_partition_keys(lambda jobs: None, ["acme"])
+            >>> result.completed
+            1
+            >>> worker.close()
+        """
         self._invocations.begin("queue worker is closing")
         try:
             keys = list(validate_partition_key_sequence(partition_keys))

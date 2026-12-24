@@ -1,3 +1,5 @@
+"""Queues: Flows with one state, and workers that run a handler for each."""
+
 from __future__ import annotations
 
 import contextlib
@@ -27,7 +29,27 @@ def _close_resource_safely(resource: Any) -> None:
 
 
 class Queue:
-    """High-level durable queue bound to one FerricFlow type/state."""
+    """One type of work: put it in here, and make workers for it here.
+
+    Made by ``QueueClient.queue(...)``.
+
+    Example:
+        Send e-mails in the background, so that a web page does not wait for them:
+
+        >>> from ferricstore import QueueClient
+        >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+        >>> emails = queues.queue(type="email")
+        >>> emails.enqueue("welcome-ann", payload="ann@example.com")
+        b'OK'
+        >>> def send(job):
+        ...     print("sending to", job.payload.decode())
+        >>> worker = emails.worker()
+        >>> (worker.run_once(send)).completed
+        sending to ann@example.com
+        1
+        >>> worker.close()
+        >>> queues.close()
+    """
 
     def __init__(
         self,
@@ -40,6 +62,17 @@ class Queue:
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> None:
+        """Make a queue over a client you already have. Usually ``client.queue(...)`` is easier.
+
+        Args:
+            client: The client to send with.
+            claim_client: Another client for the workers' claims.
+            type: The type of Flow that belongs to this queue.
+            state: The state its Flows wait in.
+            retry_policy: How to retry, for ``install_policy``.
+            worker_config: Settings for the workers made here.
+            value_config: How handlers read named values.
+        """
         self.client = client
         self.claim_client = claim_client if claim_client is not None else client
         self.type = type
@@ -56,6 +89,37 @@ class Queue:
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
     ) -> FlowRecord | bytes:
+        """Put one piece of work in the queue.
+
+        Args:
+            id: The Flow's id. Choose one that names the work, such as
+                ``"invoice-42"``: the same id again is refused, so a call you repeat does
+                not do the work twice.
+            payload: The input for the handler, run through the client's codec.
+            max_active_ms: Give up on it this many milliseconds from now, or
+                ``"infinity"``.
+            **attrs: Anything else ``create`` takes, such as ``partition_key``,
+                ``run_at_ms``, ``priority`` or ``idempotent``.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowAlreadyExistsError: There is a Flow with this id. With
+                ``idempotent=True`` one with the same content is accepted.
+
+        Example:
+            Remind a customer tomorrow:
+
+            >>> import time
+            >>> from ferricstore import QueueClient
+            >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> reminders = queues.queue(type="reminder")
+            >>> tomorrow = int(time.time() * 1000) + 24 * 60 * 60 * 1000
+            >>> reminders.enqueue("cart-7", payload="ann@example.com", run_at_ms=tomorrow)
+            b'OK'
+            >>> queues.close()
+        """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
         return self.client.enqueue(
@@ -73,6 +137,28 @@ class Queue:
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
     ) -> list[Any] | Any:
+        """Put many pieces of work in the queue with one request.
+
+        Args:
+            items: One :class:`CreateItem` for each.
+            max_active_ms: Give up on them this many milliseconds from now, or
+                ``"infinity"``.
+            **attrs: Anything else ``create_many`` takes, for all of them, such as
+                ``partition_key`` or ``priority``.
+
+        Returns:
+            One answer per item, in the same order: ``b"OK"``, or ``[b"error", reason]``
+            for one that was refused.
+
+        Example:
+            >>> from ferricstore import CreateItem, QueueClient
+            >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> letters = queues.queue(type="newsletter")
+            >>> readers = ["ann@example.com", "bob@example.com"]
+            >>> letters.enqueue_many([CreateItem(f"may:{who}", who) for who in readers])
+            [b'OK', b'OK']
+            >>> queues.close()
+        """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
         return self.client.enqueue_many(
@@ -83,6 +169,28 @@ class Queue:
         )
 
     def worker(self, **kwargs: Any) -> QueueFlowWorker:
+        """Make a worker for this queue.
+
+        It loads each Flow's payload; pass ``claim_payload=False`` when the handler does
+        not need it. The settings of ``worker_config`` apply, and the arguments here win.
+
+        Args:
+            **kwargs: Settings of :class:`QueueFlowWorker`, such as
+                ``concurrency`` and ``batch_size``. A worker without ``partition_key`` sees
+                only Flows made without a partition; ``partition_key="ANY"`` takes all.
+
+        Returns:
+            A worker. Start it with ``run(handler)`` or ``start(handler)``.
+
+        Example:
+            ::
+
+                def send(job):
+                    deliver(job.payload)
+
+                worker = emails.worker(concurrency=20, batch_size=20)
+                worker.run(send)
+        """
         from ferricstore.worker import QUEUE_WORKER_CONFIG_KEYS, QueueFlowWorker
 
         worker_kwargs = (
@@ -115,6 +223,42 @@ class Queue:
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of this type, such as how often to retry.
+
+        Call it once when a program starts: the server keeps it, and it counts for every
+        worker. What you leave out stays as it is, unless you say ``replace=True``.
+
+        Args:
+            retry_policy: How to retry failed work of this type.
+            retry: The same thing under a shorter name. Give only one of the two.
+                The queue's own when both are left out.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created, or
+                ``"infinity"``.
+            max_releases: How often a Flow may be released before it fails. Needs
+                ferricstore2.
+            replace: ``True`` puts everything you leave out back to the default.
+            expected_generation: Change it only when the policy still has this
+                ``generation``.
+
+        Returns:
+            A :class:`PolicySnapshot` with the policy as it now is.
+
+        Example:
+            Try an e-mail up to five times, and wait longer each time:
+
+            >>> from ferricstore import QueueClient, RetryPolicy
+            >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> emails = queues.queue(type="email")
+            >>> policy = emails.install_policy(
+            ...     retry_policy=RetryPolicy(
+            ...         max_retries=5, backoff="exponential", base_ms=1_000, max_ms=60_000
+            ...     )
+            ... )
+            >>> policy.retry["max_retries"]
+            5
+            >>> queues.close()
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -129,7 +273,23 @@ class Queue:
 
 
 class QueueClient:
-    """High-level client for durable queue workloads."""
+    """The place to start with queues: connects, and makes queues and their workers.
+
+    It holds two connections, so that a worker that waits for work does not hold up new
+    work. Everything a :class:`FlowClient` can do is here as well, for example
+    ``queues.get("invoice-42")``. For work with several steps use
+    :class:`WorkflowClient`.
+
+    Example:
+        >>> from ferricstore import QueueClient
+        >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+        >>> videos = queues.queue(type="video")
+        >>> videos.enqueue("cat-1080p", payload="cat.mov")
+        b'OK'
+        >>> (queues.get("cat-1080p")).state
+        'queued'
+        >>> queues.close()
+    """
 
     def __init__(
         self,
@@ -141,6 +301,15 @@ class QueueClient:
         value_config: ValueConfig | None = None,
         _owns_clients: bool = False,
     ) -> None:
+        """Use a client you already have. ``from_url`` is the usual way.
+
+        Args:
+            client: The client, or an address.
+            claim_client: Another client or address for the workers' claims.
+            retry_policy: How to retry, for every queue made here.
+            worker_config: Settings for every worker made here.
+            value_config: How handlers read named values.
+        """
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
             default_workers=1,
@@ -204,6 +373,29 @@ class QueueClient:
         value_config: ValueConfig | None = None,
         **kwargs: Any,
     ) -> QueueClient:
+        """Connect to a server, with settings for all queues made here.
+
+        Args:
+            url: The address, such as ``ferric://127.0.0.1:6388``.
+            retry_policy: How to retry. It takes effect when a queue's
+                ``install_policy`` is called.
+            worker_config: Settings for every worker.
+            value_config: How handlers read named values.
+            **kwargs: What ``FlowClient.from_url`` takes, such as ``codec`` and
+                ``timeout``.
+
+        Returns:
+            The client. Close it at the end.
+
+        Example:
+            ::
+
+                queues = QueueClient.from_url(
+                    "ferrics://mailer:secret@db.example.com",
+                    codec=JsonCodec(),
+                    worker_config=WorkerConfig(concurrency=20, batch_size=20),
+                )
+        """
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
             default_workers=1,
@@ -272,6 +464,28 @@ class QueueClient:
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> Queue:
+        """Get the queue for one type of work. It sends nothing: a queue needs no setup.
+
+        Args:
+            type: The type of Flow.
+            state: The state its Flows wait in.
+            retry_policy: How to retry. This client's when left out.
+            worker_config: Settings for its workers. This client's when left out; the two
+                are not mixed.
+            value_config: How handlers read named values. This client's when left out.
+
+        Returns:
+            A :class:`Queue`.
+
+        Raises:
+            RuntimeError: This client is closed.
+
+        Example:
+            ::
+
+                emails = queues.queue(type="email", worker_config=WorkerConfig(concurrency=50))
+                videos = queues.queue(type="video", worker_config=WorkerConfig(concurrency=2))
+        """
         resolved_worker_config = worker_config if worker_config is not None else self.worker_config
         return Queue(
             self.flow,
@@ -296,6 +510,35 @@ class QueueClient:
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of one type, also state by state.
+
+        Args:
+            type: The type of Flow.
+            retry_policy: How to retry failed work of this type.
+            retry: The same thing under a shorter name. Give only one of the two.
+                This client's when both are left out.
+            states: Policies for single states: a :class:`RetryPolicy` or
+                :class:`FlowStatePolicy` for each name.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created, or
+                ``"infinity"``.
+            max_releases: How often a Flow may be released before it fails. Needs
+                ferricstore2.
+            replace: ``True`` puts everything you leave out back to the default.
+            expected_generation: Change it only when the policy still has this
+                ``generation``.
+
+        Returns:
+            A :class:`PolicySnapshot` with the policy as it now is.
+
+        Example:
+            >>> from ferricstore import QueueClient, RetryPolicy
+            >>> queues = QueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> policy = queues.install_policy("email", retry_policy=RetryPolicy(max_retries=5))
+            >>> policy.type
+            'email'
+            >>> queues.close()
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -311,6 +554,16 @@ class QueueClient:
         return self.flow.install_policy(type, **kwargs)
 
     def close(self) -> None:
+        """Close the connections this client opened. Stop its workers first.
+
+        A client that you passed in stays open. Calling it twice does no harm.
+
+        Example:
+            ::
+
+                worker.drain()
+                queues.close()
+        """
         self._close_coordinator.run(self._close_owned_clients)
 
     def _close_owned_clients(self) -> None:
@@ -345,6 +598,7 @@ class QueueClient:
         close_resources_sync(resources)
 
     def __getattr__(self, name: str) -> Any:
+        """Give everything else, such as ``get`` and ``history``, from the client underneath."""
         return getattr(self.flow, name)
 
 
