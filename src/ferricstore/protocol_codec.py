@@ -89,7 +89,26 @@ class DecodeBudget:
 
 
 def encode_value(value: Any, *, max_bytes: int | None = None) -> bytes:
-    """Encode one value into a single growing buffer with an explicit depth bound."""
+    """Write one value the way it goes over the wire.
+
+    For tests and for programs that speak the protocol themselves.
+
+    Args:
+        value: ``None``, a boolean, a number, text, ``bytes``, or a list or dict of these.
+        max_bytes: Stop with an error when the result would be longer.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        FerricStoreError: The value has a type the protocol does not know, is nested too
+            deeply, or is longer than ``max_bytes``.
+
+    Example:
+        >>> from ferricstore.protocol import decode_value, encode_value
+        >>> decode_value(encode_value({"id": "order-1", "items": [1, 2]}))
+        ({b'id': b'order-1', b'items': [1, 2]}, b'')
+    """
     max_bytes = validate_optional_nonnegative_int(max_bytes, name="max_bytes")
     stream = io.BytesIO()
     _write_value(_ValueWriter(stream.write, max_bytes=max_bytes), value, depth=0)
@@ -112,7 +131,26 @@ def decode_value(
     *,
     max_collection_items: int | None = None,
 ) -> tuple[Any, bytes]:
-    """Decode one value and return its unconsumed suffix."""
+    """Read one value from what came over the wire.
+
+    For tests and for programs that speak the protocol themselves.
+
+    Args:
+        data: The bytes.
+        max_collection_items: Stop with an error when the lists and maps in it have more
+            items than this together.
+
+    Returns:
+        The value, and the bytes behind it. Text comes back as ``bytes``.
+
+    Raises:
+        FerricStoreError: The bytes are not a complete value.
+
+    Example:
+        >>> from ferricstore.protocol import decode_value, encode_value
+        >>> decode_value(encode_value("paid") + b"rest")
+        (b'paid', b'rest')
+    """
     if not data:
         raise FerricStoreError("protocol value is empty")
     value, offset = decode_value_at(

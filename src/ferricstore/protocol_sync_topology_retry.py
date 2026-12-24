@@ -53,6 +53,34 @@ class SyncTopologyRetryMixin:
         def refresh_topology(self) -> RoutingTopology: ...
 
     def execute_command(self, *args: Any) -> Any:
+        """Send one command to the node that is responsible for its key, and wait for its answer.
+
+        When that node says it is no longer responsible, the pool asks for the new layout and
+        tries once more, but only for a command that is safe to send twice. Others raise
+        the error.
+
+        Args:
+            *args: The command's name, then its arguments, as texts, bytes or numbers.
+
+        Returns:
+            The answer as the server sent it: texts and the keys of maps are ``bytes``.
+
+        Raises:
+            FerricStoreError: The server refused the command, or no node could be reached.
+            InvalidCommandError: The keys of the command belong to different shards, or the SDK
+                could not read the command. Nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import TopologyProtocolAdapterPool
+            >>> adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> adapter.execute_command(
+            ...     "FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued"
+            ... )
+            b'OK'
+            >>> adapter.close()
+        """
         route_data = self._route_data(args)
         if route_data is None:
             return self._execute_control_method("execute_command", args)

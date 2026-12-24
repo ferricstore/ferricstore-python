@@ -96,6 +96,47 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         _fixed_lane_id: int | None = None,
         _is_session_adapter: bool = False,
     ) -> None:
+        """Describe a connection. It opens at the first command.
+
+        ``from_url`` does the same from an address, and is what you usually want.
+
+        Args:
+            host: The server's host name or IP address.
+            port: The server's port. 6388 without TLS; servers usually offer TLS on 6389.
+            username: The user to sign in as. ``"default"`` when you give only a password.
+            password: The password. Without it the connection does not sign in.
+            tls: ``True`` encrypts the connection and checks the server's certificate.
+            timeout: How long to wait for an answer, in seconds, and for the connection to open.
+                ``None`` waits for ever.
+            client_name: A name for this connection, shown by the server's ``CLIENT LIST``.
+            compression: ``"zlib"`` makes large requests and answers smaller at the cost of
+                time. Worth it only on a slow network.
+            lanes: How many queues share the connection. Requests in different queues do not wait
+                for each other at the server.
+            write_drain_bytes: How many bytes to write before waiting until the network took
+                them. ``0`` waits after every request.
+            ssl_context: Your own TLS settings: a private certificate authority, or a client
+                certificate. It must check the server's certificate and host name.
+            heartbeat_interval: Check after this many seconds of silence that the connection
+                still lives. ``None`` or ``0`` never checks.
+            heartbeat_timeout: Close the connection when such a check gets no answer within this
+                many seconds.
+            max_response_bytes: Refuse a larger answer: protection against running out of
+                memory. ``None`` accepts any size.
+            max_response_chunks: Refuse an answer in more pieces than this.
+            max_decompressed_response_bytes: Refuse an answer that grows larger than this when it
+                is decompressed.
+            max_event_queue_size: How many events to keep until ``wait_event`` takes them. One
+                more ends in an error, so that a program that stopped reading notices.
+            max_decoded_collection_items: Refuse an answer with more list and map items than
+                this.
+            max_inflight_requests: Refuse a request when this many are under way.
+            max_pending_request_bytes: Refuse a request when this many bytes are under way.
+            max_batch_items: Refuse a batch with more commands than this.
+
+        Raises:
+            ValueError: An option is out of range.
+        """
         runtime_config = ProtocolRuntimeConfig.build(
             timeout=timeout,
             heartbeat_interval=heartbeat_interval,
@@ -186,18 +227,22 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
 
     @property
     def events(self) -> list[Any]:
+        """The events that arrived and that no ``wait_event`` has taken yet, oldest first."""
         return list(self._events)
 
     @property
     def backpressure_scope(self) -> tuple[str, bool, str, int, str]:
+        """What names the server and user, so that clients of the same one slow down together."""
         return ("protocol", self.tls, self.host.lower(), self.port, self.username)
 
     @property
     def pending_request_count(self) -> int:
+        """How many requests wait for an answer now. ``max_inflight_requests`` limits it."""
         return self._pending_request_budget().count
 
     @property
     def pending_request_bytes(self) -> int:
+        """How many bytes the waiting requests have. ``max_pending_request_bytes`` limits it."""
         return self._pending_request_budget().total_bytes
 
     def _pending_request_budget(self) -> PendingRequestBudget:
@@ -231,18 +276,85 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._pending_request_budget().release(request_id)
 
     def add_event_listener(self, listener: Callable[[], None]) -> None:
+        """Have a function called whenever an event arrives or the connection fails.
+
+        Use it to wake a loop that waits for several things. Read the events themselves with
+        ``wait_event``. The same function twice counts once.
+
+        Args:
+            listener: A function without arguments. It runs in the event loop, so only set a
+            flag in it.
+
+        Example:
+            >>> import asyncio
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> arrived = asyncio.Event()
+            >>> adapter.add_event_listener(arrived.set)
+            >>> adapter.remove_event_listener(arrived.set)
+            >>> await adapter.close()
+        """
         if listener not in self._event_listeners:
             self._event_listeners.append(listener)
 
     def remove_event_listener(self, listener: Callable[[], None]) -> None:
+        """Stop calling a function that ``add_event_listener`` registered.
+
+        Args:
+            listener: The same function. One that is not registered is ignored.
+
+        Example:
+            >>> import asyncio
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> arrived = asyncio.Event()
+            >>> adapter.add_event_listener(arrived.set)
+            >>> adapter.remove_event_listener(arrived.set)
+            >>> await adapter.close()
+        """
         with contextlib.suppress(ValueError):
             self._event_listeners.remove(listener)
 
     def add_idle_listener(self, listener: Callable[[], None]) -> None:
+        """Have a function called whenever the last request under way has its answer.
+
+        Topology pools use it to close a connection to a node that left, once nothing waits on
+        it. The same function twice counts once.
+
+        Args:
+            listener: A function without arguments.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> quiet = []
+            >>> def note():
+            ...     quiet.append("nothing under way")
+            >>> adapter.add_idle_listener(note)
+            >>> await adapter.execute_command("PING")
+            b'PONG'
+            >>> quiet[-1]
+            'nothing under way'
+            >>> await adapter.close()
+        """
         if listener not in self._idle_listeners:
             self._idle_listeners.append(listener)
 
     def remove_idle_listener(self, listener: Callable[[], None]) -> None:
+        """Stop calling a function that ``add_idle_listener`` registered.
+
+        Args:
+            listener: The same function. One that is not registered is ignored.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> def note():
+            ...     print("nothing under way")
+            >>> adapter.add_idle_listener(note)
+            >>> adapter.remove_idle_listener(note)
+            >>> await adapter.close()
+        """
         with contextlib.suppress(ValueError):
             self._idle_listeners.remove(listener)
 
@@ -256,10 +368,53 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         async_fail_push_subscriptions(self, exc)
 
     async def supports_flow_push_delivery(self) -> bool:
+        """Tell whether the server can send Flows to a subscriber by itself. It connects first.
+
+        ferricstore2 can; a FerricStore server cannot.
+
+        Returns:
+            ``True`` when ``AsyncFlowClient.open_push_subscription`` works on this server.
+
+        Raises:
+            FerricStoreError: No server answered.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.supports_flow_push_delivery()
+            True
+            >>> await adapter.close()
+        """
         await cast(Any, self)._ensure_connected()
         return adapter_supports_flow_push(self)
 
     async def open_flow_push_subscription(self, **kwargs: Any) -> AsyncFlowPushSubscription:
+        """Open a push subscription on this connection.
+
+        ``AsyncFlowClient.open_push_subscription`` is what a program uses: it calls this and
+        turns the answers into Flows. Needs ferricstore2.
+
+        Args:
+            **kwargs: ``flow_type``, ``worker`` and ``initial_credits``, and if you like
+                ``max_batch``, ``state``, ``lease_ms``, ``partition_key``, ``partition_keys``,
+                ``priority``, ``prefer_partitions``, ``prefer_window_ms`` and
+                ``reclaim_expired``.
+
+        Returns:
+            A subscription. Without a ``decoder`` its ``recv`` returns the server's rows.
+
+        Raises:
+            FerricStoreError: The server cannot send Flows by itself.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> jobs = await adapter.open_flow_push_subscription(
+            ...     flow_type="resize", worker="w1", initial_credits=1
+            ... )
+            >>> await jobs.close()
+            >>> await adapter.close()
+        """
         return await async_open_push_subscription(self, **kwargs)
 
     async def _enqueue_event(self, value: Any) -> None:
@@ -275,6 +430,28 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
             raise error
 
     async def wait_event(self, timeout: float | None = None) -> Any | None:
+        """Wait for the next message the server sent by itself, such as a wake-up for ready Flows.
+
+        Args:
+            timeout: Wait at most this many seconds. ``0`` only looks, and ``None`` waits for
+                ever.
+
+        Returns:
+            The event, a dict with ``b"event"`` and ``b"payload"``, or ``None`` when none came in
+            time.
+
+        Raises:
+            FerricStoreError: The connection was lost or closed, or more events came than
+                ``max_event_queue_size``. Subscribe again, and look for work yourself once: you
+                may have missed some.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> print(await adapter.wait_event(timeout=0.01))
+            None
+            >>> await adapter.close()
+        """
         timeout = validate_optional_thread_wait_seconds(
             timeout,
             name="wait_event timeout",
@@ -301,12 +478,42 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
             return None
 
     def pause_heartbeat(self) -> None:
+        """Stop checking whether the connection still lives.
+
+        The SDK does this while a transaction is open on the connection, because the check would
+        become part of it. It counts: call ``resume_heartbeat`` as often as this.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> adapter.pause_heartbeat()
+            >>> adapter.resume_heartbeat()
+            >>> await adapter.close()
+        """
         self._heartbeat_pause_count += 1
 
     def resume_heartbeat(self) -> None:
+        """Check again whether the connection still lives, after ``pause_heartbeat``.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> adapter.pause_heartbeat()
+            >>> adapter.resume_heartbeat()
+            >>> await adapter.close()
+        """
         self._heartbeat_pause_count = max(self._heartbeat_pause_count - 1, 0)
 
     async def close(self) -> None:
+        """Close the connection for good. A second call does nothing.
+
+        Requests still under way end in an error. Finish your work first.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.close()
+        """
         coordinator = getattr(self, "_close_coordinator", None)
         if coordinator is None:
             coordinator = AsyncCloseCoordinator()
@@ -317,21 +524,76 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         await self._close_transport(mark_closed=True)
 
     async def invalidate(self) -> None:
-        """Drop connection-local state while keeping this adapter reusable."""
+        """Drop the connection. The next command opens a new one.
+
+        Use it when the connection may be in an unknown state, such as after a transaction that
+        broke off. Requests still under way end in an error.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.invalidate()
+            >>> await adapter.execute_command("PING")
+            b'PONG'
+            >>> await adapter.close()
+        """
         await self._close_transport(
             FerricStoreError("protocol connection was invalidated"),
             mark_closed=False,
         )
 
     async def acquire_session(self: _StateAdapter) -> _StateAdapter:
-        """Create a dedicated lazy connection for connection-affine commands."""
+        """Open another connection with the same settings, for you alone.
+
+        Some commands change the connection they run on: ``WATCH`` and ``MULTI``,
+        ``SUBSCRIBE``, ``CLIENT SETNAME``. Send these on a session, so that they do not touch
+        others who use the adapter.
+
+        Returns:
+            A new :class:`AsyncProtocolAdapter`. Close it when you are done.
+
+        Raises:
+            FerricStoreError: The adapter is closed.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> session = await adapter.acquire_session()
+            >>> await session.execute_command("PING")
+            b'PONG'
+            >>> await session.close()
+            >>> await adapter.close()
+        """
         return self._new_session_adapter(fixed_lane_id=None)
 
     async def acquire_session_on_lane(
         self: _StateAdapter,
         lane_id: int,
     ) -> _StateAdapter:
-        """Create a dedicated lazy connection pinned to one topology route lane."""
+        """Open another connection for you alone that sends everything on one lane.
+
+        A lane is one of the queues that share a connection: the server works through one lane
+        in order, and through different lanes at the same time.
+        The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
+
+        Args:
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            A new :class:`AsyncProtocolAdapter`. Close it when you are done.
+
+        Raises:
+            FerricStoreError: The adapter is closed.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> session = await adapter.acquire_session_on_lane(1)
+            >>> await session.execute_command("PING")
+            b'PONG'
+            >>> await session.close()
+            >>> await adapter.close()
+        """
         return self._new_session_adapter(fixed_lane_id=lane_id)
 
     def _new_session_adapter(

@@ -138,13 +138,41 @@ class FlowWakeSubscription:
 
 
 class FlowWakeSubscriptionRegistry:
-    """Own the server's single active flow-wake filter across connections."""
+    """Remembers what wake-ups a pool asked for, to ask again on new connections.
+
+    For adapters you write yourself. There is one request at a time: a new one replaces the
+    old one.
+
+    Example:
+        >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+        >>> asked = FlowWakeSubscriptionRegistry()
+        >>> asked.remember(("order",), {"state": "queued"})
+        True
+        >>> len(asked.snapshot())
+        1
+    """
 
     def __init__(self) -> None:
+        """Start with nothing asked for."""
         self._lock = threading.Lock()
         self._item: FlowWakeSubscription | None = None
 
     def remember(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> bool:
+        """Note what ``subscribe_flow_wake`` was called with.
+
+        Args:
+            args: Its arguments without a name.
+            kwargs: Its named arguments. Lists are copied.
+
+        Returns:
+            ``True`` when this is something new.
+
+        Example:
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> asked = FlowWakeSubscriptionRegistry()
+            >>> asked.remember(("order",), {}), asked.remember(("order",), {})
+            (True, False)
+        """
         # Subscription filters contain caller-owned ``states`` and
         # ``partition_keys`` lists.  Snapshot collection values so reconnects
         # keep the filter that was actually installed on live connections.
@@ -158,11 +186,36 @@ class FlowWakeSubscriptionRegistry:
             return changed
 
     def snapshot(self) -> tuple[FlowWakeSubscription, ...]:
+        """Get what was asked for.
+
+        Returns:
+            A tuple with one entry, which has ``args`` and ``kwargs``, or ``()``.
+
+        Example:
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> FlowWakeSubscriptionRegistry().snapshot()
+            ()
+        """
         with self._lock:
             return () if self._item is None else (self._item,)
 
     def activate_sync(self, adapter: Any) -> list[Any]:
-        """Activate subscriptions on an eagerly connected synchronous adapter."""
+        """Ask for the same wake-ups on another connection.
+
+        Args:
+            adapter: The connection, a :class:`ProtocolAdapter` or something like it.
+
+        Returns:
+            What the server answered. ``[]`` when nothing was asked for.
+
+        Example:
+            >>> from ferricstore import ProtocolAdapter
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> FlowWakeSubscriptionRegistry().activate_sync(adapter)
+            []
+            >>> adapter.close()
+        """
         replies: list[Any] = []
         subscribe = getattr(adapter, "subscribe_flow_wake", None)
         register = getattr(adapter, "register_flow_wake_subscription", None)
@@ -174,7 +227,19 @@ class FlowWakeSubscriptionRegistry:
         return replies
 
     def register_for_reconnect(self, adapter: Any) -> None:
-        """Record subscriptions on a lazy adapter for its next connection."""
+        """Have a connection ask for the same wake-ups when it opens the next time.
+
+        Args:
+            adapter: The connection. One without ``register_flow_wake_subscription`` is left as it
+                is.
+
+        Example:
+            >>> from ferricstore import ProtocolAdapter
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> FlowWakeSubscriptionRegistry().register_for_reconnect(adapter)
+            >>> adapter.close()
+        """
         register = getattr(adapter, "register_flow_wake_subscription", None)
         if not callable(register):
             return
