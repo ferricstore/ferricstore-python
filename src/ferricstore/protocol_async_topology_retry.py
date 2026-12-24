@@ -1,3 +1,5 @@
+"""Sends a command again when the ``async`` cluster pool's map was old."""
+
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +50,8 @@ class AsyncTopologyRetryMixin:
             args: tuple[Any, ...],
         ) -> tuple[PreparedCommand, dict[str, Any]] | None: ...
 
-        async def refresh_topology(self) -> RoutingTopology: ...
+        async def refresh_topology(self) -> RoutingTopology:
+            """Given by the pool this is mixed into."""
 
     async def execute_command(self, *args: Any) -> Any:
         """Send one command to the node that is responsible for its key, and wait for its answer.

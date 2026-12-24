@@ -1,3 +1,5 @@
+"""Sends a command again when the cluster pool's map was old."""
+
 from __future__ import annotations
 
 import contextlib
@@ -50,7 +52,8 @@ class SyncTopologyRetryMixin:
             args: tuple[Any, ...],
         ) -> tuple[PreparedCommand, dict[str, Any]] | None: ...
 
-        def refresh_topology(self) -> RoutingTopology: ...
+        def refresh_topology(self) -> RoutingTopology:
+            """Given by the pool this is mixed into."""
 
     def execute_command(self, *args: Any) -> Any:
         """Send one command to the node that is responsible for its key, and wait for its answer.

@@ -1,3 +1,5 @@
+"""Reads the server's answer about query indexes."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

@@ -36,6 +36,7 @@ from ferricstore.schedule_types import (
 from ferricstore.schedule_types import ScheduleFireResult as ScheduleFireResult
 from ferricstore.schedule_types import ScheduleRecord as ScheduleRecord
 
+#: The name of a partition: text or bytes. Flows of one partition live on one shard.
 PartitionKey: TypeAlias = str | bytes
 
 if TYPE_CHECKING:
@@ -126,6 +127,7 @@ class FlowStatePolicy:
     retry: RetryPolicy | None = None
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         normalize_flow_state_mode(self.mode)
 
     @classmethod
@@ -225,6 +227,7 @@ class BudgetPolicy:
     attribute_prefix: str = "governance_budget"
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not callable(self.scope) and not (isinstance(self.scope, str) and self.scope != ""):
             raise ValueError("scope must be a non-empty string or callable")
         validate_positive_int(self.amount, name="amount")
@@ -346,6 +349,7 @@ class BudgetResult:
         return data
 
     def __getitem__(self, key: str) -> Any:
+        """Read one field by its name. A name that is not there raises ``KeyError``."""
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -469,6 +473,7 @@ class PubSubMessage:
         return data
 
     def __getitem__(self, key: str) -> Any:
+        """Read one field by its name. A name that is not there raises ``KeyError``."""
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -903,6 +908,7 @@ class ChildSpec:
     max_active_ms: int | float | str | None = None
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         normalize_optional_max_active_ms(self.max_active_ms)
 
 
@@ -942,6 +948,7 @@ class CreateItem:
     max_active_ms: int | float | str | None = None
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         normalize_optional_max_active_ms(self.max_active_ms)
 
 

@@ -1,3 +1,5 @@
+"""Prepares a command for one connection or for a cluster pool."""
+
 from __future__ import annotations
 
 from collections.abc import Callable

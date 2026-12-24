@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from ferricstore.types import BudgetPolicy, BudgetResult, FlowStateMode
 
 
+#: How many Flows one batch of a workflow worker finishes or moves at most.
 FLOW_MANY_BATCH_LIMIT = 1000
 
 
@@ -303,7 +304,9 @@ for _pickle_type in (StateConfig, WorkflowWorkerResult, Transition, Complete, Re
 del _pickle_type
 
 
+#: What a handler returns to say what comes next.
 Outcome = Transition | Complete | Retry | Fail | Release
+#: A function that handles one Flow in one state.
 Handler = Callable[[Any], Outcome]
 
 

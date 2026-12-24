@@ -1,3 +1,5 @@
+"""Reads fields of the server's answers; the base of the result classes."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping

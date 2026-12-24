@@ -1,3 +1,5 @@
+"""Reads and writes the values of the native protocol."""
+
 from __future__ import annotations
 
 import io
@@ -67,12 +69,14 @@ class DecodeBudget:
     __slots__ = ("remaining",)
 
     def __init__(self, max_collection_items: int | None) -> None:
+        """Allow this many items. ``None`` means no limit."""
         self.remaining = validate_optional_nonnegative_int(
             max_collection_items,
             name="max_collection_items",
         )
 
     def consume(self, count: int) -> None:
+        """Count the items of one collection, and raise when the answer has too many."""
         if self.remaining is None:
             return
         if count > self.remaining:
@@ -82,9 +86,11 @@ class DecodeBudget:
         self.remaining -= count
 
     def checkpoint(self) -> int | None:
+        """Remember how many items are left, before a format is tried."""
         return self.remaining
 
     def restore(self, checkpoint: int | None) -> None:
+        """Go back to a remembered count, after a format did not fit."""
         self.remaining = checkpoint
 
 

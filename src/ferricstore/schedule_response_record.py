@@ -1,3 +1,5 @@
+"""Reads one schedule from the server's answer."""
+
 from __future__ import annotations
 
 from typing import Any

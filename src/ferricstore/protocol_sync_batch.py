@@ -1,3 +1,5 @@
+"""Batches, pipelines and futures on the native connections."""
+
 from __future__ import annotations
 
 import socket

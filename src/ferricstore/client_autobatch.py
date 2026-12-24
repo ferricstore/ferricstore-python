@@ -1,3 +1,5 @@
+"""A client that gathers calls from many threads into batches by itself."""
+
 from __future__ import annotations
 
 import atexit

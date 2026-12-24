@@ -1,3 +1,5 @@
+"""Keeps compact requests within the size the server accepts."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator

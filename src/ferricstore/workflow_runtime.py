@@ -1816,6 +1816,7 @@ _WORKFLOW_CLIENT_EXPORTS = frozenset({"WorkflowClient"})
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name not in _WORKFLOW_CLIENT_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from ferricstore import workflow_client
@@ -1824,4 +1825,5 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | _WORKFLOW_CLIENT_EXPORTS)

@@ -1,3 +1,5 @@
+"""The client itself: making one, closing it, and sending commands."""
+
 from __future__ import annotations
 
 import builtins

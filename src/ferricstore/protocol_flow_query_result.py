@@ -1,3 +1,5 @@
+"""Reads the compact answer to a query."""
+
 from __future__ import annotations
 
 import struct

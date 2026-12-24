@@ -1,3 +1,5 @@
+"""Writes frames, puts parts of an answer together and unpacks them."""
+
 from __future__ import annotations
 
 import errno

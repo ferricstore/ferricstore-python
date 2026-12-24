@@ -1,3 +1,5 @@
+"""Reads the parts of commands that have a counted or marked list of arguments."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

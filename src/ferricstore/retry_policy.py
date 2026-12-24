@@ -58,6 +58,7 @@ class RetryPolicy:
     exhausted_to: str = "failed"
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         validate_bounded_nonnegative_int(
             self.max_retries,
             name="max_retries",

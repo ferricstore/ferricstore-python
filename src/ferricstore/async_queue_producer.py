@@ -1,3 +1,5 @@
+"""Creating Flows through an ``async`` queue."""
+
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence

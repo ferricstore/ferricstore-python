@@ -191,6 +191,7 @@ class FlowQueryError(FerricStoreError):
         self.context = context
 
     def __str__(self) -> str:
+        """The message with its code, the place in the query, and the hint."""
         header = f"{self.message} [{self.code}]"
         if self.position is not None:
             header = (
@@ -307,6 +308,7 @@ class FlowQueryIndexServices(Mapping[str, Any]):
     raw: dict[Any, Any]
 
     def __getitem__(self, key: str) -> Any:
+        """Read one service's state by its name. An unknown name raises ``KeyError``."""
         if key in {"registry", "lifecycle_worker", "statistics_store", "statistics_worker"}:
             return getattr(self, key)
         if key in self.raw:
@@ -317,9 +319,11 @@ class FlowQueryIndexServices(Mapping[str, Any]):
         raise KeyError(key)
 
     def __iter__(self) -> Iterator[str]:
+        """Go through the names of the services."""
         yield from self._keys()
 
     def __len__(self) -> int:
+        """How many services the server told about."""
         return len(self._keys())
 
     def _keys(self) -> tuple[str, ...]:

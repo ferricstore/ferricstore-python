@@ -1,3 +1,5 @@
+"""Reads what firing a schedule did."""
+
 from __future__ import annotations
 
 from typing import Any

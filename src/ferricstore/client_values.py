@@ -1,3 +1,5 @@
+"""Named values and shared values."""
+
 from __future__ import annotations
 
 import builtins

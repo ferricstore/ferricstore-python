@@ -1,3 +1,5 @@
+"""What one run of a queue worker did."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

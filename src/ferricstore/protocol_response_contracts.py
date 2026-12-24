@@ -1,3 +1,5 @@
+"""Checks that an answer has as many items as the request asked for."""
+
 from __future__ import annotations
 
 from enum import Enum

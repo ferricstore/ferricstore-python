@@ -1,3 +1,5 @@
+"""Shared helpers for batches: grouping items, comparing them, and sending groups side by side."""
+
 from __future__ import annotations
 
 import threading

@@ -1,3 +1,5 @@
+"""Tries a query again when the server says that this is safe."""
+
 from __future__ import annotations
 
 import time

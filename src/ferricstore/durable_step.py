@@ -1,3 +1,5 @@
+"""What ``client.step`` and ``ctx.step`` need to keep and find a step's result."""
+
 from __future__ import annotations
 
 import hashlib

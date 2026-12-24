@@ -1,3 +1,5 @@
+"""``MSET`` and ``MGET`` whose keys live on several servers."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

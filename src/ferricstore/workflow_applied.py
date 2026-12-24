@@ -1,3 +1,5 @@
+"""The result of a step that was applied, or that waits for a gate."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, replace

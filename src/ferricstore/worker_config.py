@@ -86,6 +86,7 @@ class ValueConfig:
     local_cache: bool = False
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         validate_optional_nonnegative_int(
             self.value_max_bytes,
             name="value_max_bytes",
@@ -225,6 +226,7 @@ class WorkerConfig:
     partial_claim_cooldown_s: float | None = None
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         for name in _OPTIONAL_POSITIVE_FIELDS:
             validate_optional_positive_int(getattr(self, name), name=name)
         for name in _OPTIONAL_NONNEGATIVE_FIELDS:

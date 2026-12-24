@@ -1,3 +1,5 @@
+"""Pipelines, transactions and pub/sub sessions."""
+
 from __future__ import annotations
 
 import builtins

@@ -27,6 +27,7 @@ from ferricstore.protocol_push import (
 
 
 def async_push_registry(adapter: Any) -> dict[int, asyncio.Queue[tuple[str, Any]]]:
+    """Get the inboxes of a connection's push subscriptions, made when missing."""
     subs = getattr(adapter, "_push_subscriptions", None)
     if subs is None:
         subs = {}
@@ -35,6 +36,7 @@ def async_push_registry(adapter: Any) -> dict[int, asyncio.Queue[tuple[str, Any]
 
 
 def async_dispatch_push_batch(adapter: Any, value: Any) -> None:
+    """Put Flows the server pushed into the inbox of their subscription."""
     if not isinstance(value, tuple) or len(value) != 3:
         return
     sub_id, kind, payload = value
@@ -45,6 +47,7 @@ def async_dispatch_push_batch(adapter: Any, value: Any) -> None:
 
 
 def async_fail_push_subscriptions(adapter: Any, exc: BaseException) -> None:
+    """End every push subscription of a connection that was lost."""
     subs = getattr(adapter, "_push_subscriptions", None)
     if not subs:
         return
@@ -143,6 +146,7 @@ class AsyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
+        """Take over an accepted subscription. ``open_push_subscription`` does this."""
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id
@@ -262,9 +266,11 @@ class AsyncFlowPushSubscription:
             self._adapter._response_value(response)
 
     async def __aenter__(self) -> AsyncFlowPushSubscription:
+        """Give the subscription, so that ``async with`` closes it at the end."""
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        """Close the subscription."""
         await self.close()
 
 

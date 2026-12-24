@@ -1,3 +1,5 @@
+"""Turns an answer into a value or an error."""
+
 from __future__ import annotations
 
 from typing import Any

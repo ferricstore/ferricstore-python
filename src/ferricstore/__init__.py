@@ -1,8 +1,32 @@
+"""FerricStore for Python: work that is kept on a server until it is done, and shared data.
+
+A Flow is one unit of work, such as an order to charge or a video to encode. The server keeps
+it, gives it to one worker at a time, and gives it to another when the first one dies.
+``FlowClient`` creates and claims Flows and, on the FerricStore (Elixir) server, holds
+key-value commands too. ``Queue`` and ``WorkflowClient`` build on it, so that you write only
+the handler. Every class has an ``async`` twin whose name starts with ``Async``.
+
+Example:
+    >>> from ferricstore import FlowClient
+    >>> client = FlowClient.from_url("ferric://127.0.0.1:6388")
+    >>> client.create("order-1", type="order", payload="3 books")
+    b'OK'
+    >>> [order] = client.claim_due("order", worker="shop-1", limit=1)
+    >>> order.payload
+    b'3 books'
+    >>> client.complete(
+    ...     "order-1", lease_token=order.lease_token, fencing_token=order.fencing_token
+    ... )
+    b'OK'
+    >>> client.close()
+"""
+
 from __future__ import annotations
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
+#: The version of this package.
 __version__ = "0.20.0"
 
 _EXPORTS: dict[str, tuple[str, str]] = {
@@ -206,6 +230,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     try:
         module_name, attribute_name = _EXPORTS[name]
     except KeyError:
@@ -216,6 +241,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | set(__all__))
 
 

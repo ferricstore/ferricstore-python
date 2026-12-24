@@ -1,3 +1,5 @@
+"""Batches and pipelines on the ``async`` native connections."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -41,7 +43,8 @@ class AsyncProtocolBatchMixin:
         max_batch_items: int | None
         max_pending_request_bytes: int | None
 
-        async def execute_command(self, *args: Any) -> Any: ...
+        async def execute_command(self, *args: Any) -> Any:
+            """Given by the adapter this is mixed into."""
 
         async def _request(
             self,

@@ -1,3 +1,5 @@
+"""The requests of a connection that wait for an answer."""
+
 from __future__ import annotations
 
 import socket

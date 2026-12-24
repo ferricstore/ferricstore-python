@@ -1,3 +1,5 @@
+"""Numbers and names of the native protocol."""
+
 from __future__ import annotations
 
 import struct

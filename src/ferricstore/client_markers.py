@@ -1,3 +1,5 @@
+"""A marker that tells a plain client from an ``async`` one."""
+
 from __future__ import annotations
 
 

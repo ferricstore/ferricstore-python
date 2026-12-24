@@ -1,3 +1,5 @@
+"""Collects ``enqueue`` calls of an ``async`` queue into batches."""
+
 from __future__ import annotations
 
 import asyncio

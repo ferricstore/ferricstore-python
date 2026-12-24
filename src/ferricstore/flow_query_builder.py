@@ -1,3 +1,5 @@
+"""Builds the queries behind ``list``, ``search``, ``failures`` and their siblings."""
+
 from __future__ import annotations
 
 import time
@@ -32,6 +34,7 @@ from ferricstore.flow_query_selectors import (
     normalize_flow_selector_segment,
 )
 
+#: The latest time a query can name, in milliseconds since 1970.
 MAX_FLOW_QUERY_TIME = 9_007_199_254_740_991
 _LINEAGE_SELECTORS = frozenset({"parent_flow_id", "root_flow_id", "correlation_id"})
 _LINEAGE_OPTION_NAMES = (

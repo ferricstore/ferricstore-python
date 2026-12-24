@@ -1,3 +1,5 @@
+"""Sends a prepared command on a native connection."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod

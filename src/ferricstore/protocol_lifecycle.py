@@ -1,3 +1,5 @@
+"""Counts waiting requests and ends those that take too long."""
+
 from __future__ import annotations
 
 import heapq
@@ -6,8 +8,11 @@ from collections.abc import Callable
 
 from ferricstore.config_validation import validate_optional_positive_int
 
+#: How many requests of one connection may wait for an answer by default.
 DEFAULT_MAX_INFLIGHT_REQUESTS = 4_096
+#: How many bytes of such requests are kept by default: 64 MiB.
 DEFAULT_MAX_PENDING_REQUEST_BYTES = 64 * 1024 * 1024
+#: How many commands one batch may hold by default.
 DEFAULT_MAX_BATCH_ITEMS = 10_000
 
 

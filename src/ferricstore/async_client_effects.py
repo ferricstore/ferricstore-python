@@ -1,3 +1,5 @@
+"""Outside effects that must happen once, for the ``async`` client."""
+
 from __future__ import annotations
 
 import builtins

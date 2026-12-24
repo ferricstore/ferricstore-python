@@ -1,3 +1,5 @@
+"""How creating Flows waits and tries again while the server is overloaded."""
+
 from __future__ import annotations
 
 import math
@@ -57,6 +59,7 @@ class BackpressurePolicy:
     shared: bool = True
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         validate_bool(self.enabled, name="enabled")
         validate_bool(self.shared, name="shared")
         validate_optional_nonnegative_int(self.max_retries, name="max_retries")
@@ -75,6 +78,8 @@ class _BackpressureState:
 
 
 class BackpressureController:
+    """Waits and counts for one server, as a ``BackpressurePolicy`` says."""
+
     _shared_states: ClassVar[weakref.WeakValueDictionary[Hashable, _BackpressureState]] = (
         weakref.WeakValueDictionary()
     )
@@ -86,6 +91,7 @@ class BackpressureController:
         *,
         scope: Hashable | None = None,
     ) -> None:
+        """Use the overload count shared by all clients of ``scope``, or an own one."""
         self.policy = policy or BackpressurePolicy()
         self.scope = scope
         self._state = self._shared_state_for(scope) if self.policy.shared else _BackpressureState()
@@ -106,6 +112,9 @@ class BackpressureController:
         elapsed_s: float | None = None,
         remaining_s: float | None = None,
     ) -> bool:
+        """Wait while the server is known to be overloaded. ``False`` when the wait would take
+        too long.
+        """
         started = time.monotonic()
         while True:
             delay = self._wait_delay()
@@ -124,6 +133,9 @@ class BackpressureController:
         elapsed_s: float | None = None,
         remaining_s: float | None = None,
     ) -> bool:
+        """Wait while the server is known to be overloaded. ``False`` when the wait would take
+        too long.
+        """
         import asyncio
 
         started = time.monotonic()
@@ -139,6 +151,7 @@ class BackpressureController:
             await asyncio.sleep(delay)
 
     def can_retry(self, attempt: int, *, elapsed_s: float | None = None) -> bool:
+        """Whether the policy allows one more try after this many."""
         if not self.policy.enabled:
             return False
         max_elapsed_ms = self.policy.max_elapsed_ms
@@ -160,6 +173,7 @@ class BackpressureController:
         elapsed_s: float | None = None,
         remaining_s: float | None = None,
     ) -> bool:
+        """Note a refusal and wait before the next try. ``False`` when that would take too long."""
         delay = self._reserve_overload_delay(
             attempt,
             retry_after_ms,
@@ -180,6 +194,7 @@ class BackpressureController:
         elapsed_s: float | None = None,
         remaining_s: float | None = None,
     ) -> bool:
+        """Note a refusal and wait before the next try. ``False`` when that would take too long."""
         import asyncio
 
         delay = self._reserve_overload_delay(
@@ -216,6 +231,7 @@ class BackpressureController:
         elapsed_s: float | None = None,
         remaining_s: float | None = None,
     ) -> bool:
+        """Wait as the server asked, for a refusal that was no overload."""
         import asyncio
 
         delay = self._retry_after_delay(retry_after_ms)
@@ -226,6 +242,7 @@ class BackpressureController:
         return True
 
     def record_success(self) -> None:
+        """Note that a request went through, which shortens the next wait."""
         if not self.policy.enabled:
             return
         state = self._state
@@ -356,6 +373,7 @@ def backpressure_scope_for(executor: Any) -> Hashable:
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name == "asyncio":
         value = import_module("asyncio")
         globals()[name] = value

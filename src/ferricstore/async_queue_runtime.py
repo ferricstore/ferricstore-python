@@ -68,6 +68,7 @@ AsyncErrorMode = ExceptionPolicy | str
 
 AsyncWorkflowHandler = Callable[[Any], Any | Awaitable[Any]]
 
+#: How many Flows one batch of an ``async`` worker finishes or moves at most.
 FLOW_MANY_BATCH_LIMIT = 1000
 
 _CURRENT_PARTITION = object()

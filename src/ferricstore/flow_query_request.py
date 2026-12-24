@@ -1,3 +1,5 @@
+"""Builds the ``FLOW.QUERY`` command and checks its parameters."""
+
 from __future__ import annotations
 
 import math

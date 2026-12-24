@@ -65,6 +65,7 @@ class FerricStoreError(RuntimeError):
         safe_to_retry: bool | None = None,
         retry_after_ms: int | None = None,
     ) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(message)
         self.message = message
         self.raw = raw
@@ -160,6 +161,7 @@ class StalePolicyGenerationError(FerricStoreError):
     code = "stale_policy_generation"
 
     def __init__(self, message: str, *, raw: Any = None) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(
             message,
             raw=raw,
@@ -214,6 +216,7 @@ class EffectAlreadyReservedError(FerricStoreError):
     code = "effect_already_reserved"
 
     def __init__(self, reservation: Any) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(
             "workflow effect is already reserved; external call was not replayed",
             raw=reservation,
@@ -297,6 +300,7 @@ class RequestOutcomeUnknownError(FerricStoreError):
     code = "request_outcome_unknown"
 
     def __init__(self, message: str, *, raw: Any = None) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(
             message,
             raw=raw,
@@ -343,6 +347,7 @@ class OverloadedError(FerricStoreError):
         retryable: bool | None = None,
         safe_to_retry: bool | None = None,
     ) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(
             message,
             raw=raw,
@@ -392,6 +397,7 @@ class HttpError(FerricStoreError):
         safe_to_retry: bool | None = None,
         retry_after_ms: int | None = None,
     ) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
         super().__init__(
             message,
             raw=raw,

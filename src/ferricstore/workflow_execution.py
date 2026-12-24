@@ -1,3 +1,5 @@
+"""Runs the handlers of a workflow and applies their outcomes."""
+
 from __future__ import annotations
 
 import builtins

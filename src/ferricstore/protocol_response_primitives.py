@@ -1,3 +1,5 @@
+"""Reads single numbers and byte strings of compact answers."""
+
 from __future__ import annotations
 
 import struct

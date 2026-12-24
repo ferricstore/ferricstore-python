@@ -1,3 +1,5 @@
+"""Options and state of one ``async`` native connection."""
+
 from __future__ import annotations
 
 import asyncio

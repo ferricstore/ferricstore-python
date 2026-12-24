@@ -1,3 +1,5 @@
+"""Which server gets a command, and how a batch is split between servers."""
+
 from __future__ import annotations
 
 import threading
@@ -14,17 +16,21 @@ class ControlEndpointSelector:
     """Keep one ordered, last-known-good control endpoint view for sync and async pools."""
 
     def __init__(self, seed_urls: Sequence[str]) -> None:
+        """Start with the addresses the user gave."""
         self._seed_urls = tuple(dict.fromkeys(seed_urls))
         self._last_good_url: str | None = None
 
     def mark_success(self, url: str) -> None:
+        """Remember the address that answered, to ask it first the next time."""
         self._last_good_url = url
 
     @property
     def preferred_url(self) -> str | None:
+        """The address that answered last. ``None`` when none has yet."""
         return self._last_good_url
 
     def candidates(self, discovered_urls: Iterable[str] = ()) -> list[str]:
+        """List the addresses to try, the best first, each once."""
         urls: list[str] = []
         if self._last_good_url is not None:
             urls.append(self._last_good_url)
@@ -43,11 +49,14 @@ class RouteKind(Enum):
 
 @dataclass(frozen=True, slots=True)
 class RouteDecision:
+    """Where one command goes: any server, one shard, or nowhere because its keys are apart."""
+
     kind: RouteKind
     key: str | bytes | None = None
     slots: tuple[int, ...] = ()
 
     def require_routable_key(self) -> str | bytes | None:
+        """Get the key that decides the server, and raise when the keys are on several shards."""
         if self.kind is RouteKind.CROSS_SHARD:
             raise InvalidCommandError(
                 "multi-key commands require all keys to hash to the same slot"
@@ -60,6 +69,7 @@ def route_for_keys(
     *,
     slot_for_key: Callable[[str | bytes], int],
 ) -> RouteDecision:
+    """Decide where a command goes from its keys."""
     first_key: str | bytes | None = None
     first_slot = 0
     for key in keys:
@@ -133,6 +143,8 @@ def route_for_command(
 
 @dataclass(frozen=True, slots=True)
 class FlowWakeSubscription:
+    """The arguments of a wake-up request, kept to repeat it on another connection."""
+
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
@@ -253,6 +265,8 @@ CommandT = TypeVar("CommandT")
 
 @dataclass(slots=True)
 class RouteBatchGroup(Generic[TargetT, CommandT]):
+    """The commands of a batch that go to one server, with their places in the batch."""
+
     target: TargetT
     indexes: list[int]
     commands: list[CommandT]
@@ -268,6 +282,8 @@ class RoutedBatchTarget(Generic[TargetT]):
 
 @dataclass(frozen=True, slots=True)
 class RouteBatchPlan(Generic[TargetT, CommandT]):
+    """A batch split by server."""
+
     groups: tuple[RouteBatchGroup[TargetT, CommandT], ...]
     command_count: int
 
@@ -278,6 +294,7 @@ class RouteBatchPlan(Generic[TargetT, CommandT]):
         *,
         group_key: Callable[[TargetT], Hashable] | None = None,
     ) -> RouteBatchPlan[TargetT, CommandT]:
+        """Split a batch by server, and keep the order within each."""
         groups: dict[Hashable, RouteBatchGroup[TargetT, CommandT]] = {}
         count = 0
         for index, (target, command) in enumerate(routed_commands):
@@ -289,6 +306,7 @@ class RouteBatchPlan(Generic[TargetT, CommandT]):
         return cls(tuple(groups.values()), count)
 
     def merge(self, group_values: Sequence[Sequence[Any]]) -> list[Any]:
+        """Put the servers' answers back into the order of the batch."""
         if len(group_values) != len(self.groups):
             raise FerricStoreError("topology batch returned invalid group cardinality")
         results: list[Any] = [None] * self.command_count
@@ -308,6 +326,7 @@ def validate_single_slot(
     *,
     slot_for_key: Callable[[str | bytes], int],
 ) -> str | bytes | None:
+    """Get the key that decides the shard of all these keys, and raise when they are apart."""
     decision = route_for_keys(keys, slot_for_key=slot_for_key)
     return decision.require_routable_key()
 

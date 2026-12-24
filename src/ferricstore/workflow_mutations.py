@@ -1,3 +1,5 @@
+"""Turns outcomes into the commands that finish or move a Flow."""
+
 from __future__ import annotations
 
 from collections.abc import Callable

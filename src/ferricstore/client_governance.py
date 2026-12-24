@@ -1,3 +1,5 @@
+"""Budgets, limits, circuits and approvals."""
+
 from __future__ import annotations
 
 import builtins

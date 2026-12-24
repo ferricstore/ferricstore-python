@@ -1,3 +1,5 @@
+"""What an effect in a handler needs to tell a repeat from a first call."""
+
 from __future__ import annotations
 
 from collections.abc import Callable

@@ -1,3 +1,5 @@
+"""Chooses the connection for a command in the cluster pool."""
+
 from __future__ import annotations
 
 import contextlib

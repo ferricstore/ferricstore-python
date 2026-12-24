@@ -1,3 +1,5 @@
+"""Outside effects that must happen once."""
+
 from __future__ import annotations
 
 import builtins

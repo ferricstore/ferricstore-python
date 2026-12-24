@@ -1,3 +1,5 @@
+"""Size limits, time limits, slots and server maps shared by the native connections."""
+
 from __future__ import annotations
 
 import contextlib

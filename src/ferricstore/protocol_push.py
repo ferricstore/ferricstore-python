@@ -43,6 +43,7 @@ from ferricstore.protocol_transport_commands import compact_preferred_claim_requ
 
 
 def adapter_supports_flow_push(adapter: Any) -> bool:
+    """Whether the server of this connection can push Flows."""
     codecs = getattr(adapter, "_compact_response_codecs", None)
     return isinstance(codecs, dict) and codecs.get(_OP_FLOW_PUSH_BATCH) == "flow_push_batch_v1"
 
@@ -137,6 +138,7 @@ def _try_execute_complete_and_claim(
 
 
 def sync_handle_unsolicited(adapter: Any, response: ProtocolResponse) -> None:
+    """Give a frame nobody asked for to its push subscription, or to the events."""
     if response.opcode == _OP_FLOW_PUSH_BATCH:
         sync_dispatch_push_batch(adapter, response.value)
     else:
@@ -150,6 +152,7 @@ def sync_send_no_reply(
     payload: bytes,
     flags: int = 0,
 ) -> None:
+    """Send a request the server does not answer."""
     custom = getattr(adapter, "_send_no_reply", None)
     if custom is not None:
         custom(opcode, lane_id, payload, flags)
@@ -176,6 +179,7 @@ def sync_send_no_reply(
 
 
 def sync_unregister_push_subscription(adapter: Any, subscription_id: int) -> None:
+    """Forget a push subscription of this connection."""
     custom = getattr(adapter, "_unregister_push_subscription", None)
     if custom is not None:
         custom(subscription_id)
@@ -201,6 +205,7 @@ def build_push_claim_payload(
     prefer_partitions: Sequence[str | bytes] | None = None,
     prefer_window_ms: int | None = None,
 ) -> dict[str, Any]:
+    """Turn the options of a push subscription into the claim the server repeats for it."""
     claim_payload: dict[str, Any] = {
         "type": flow_type,
         "worker": worker,
@@ -229,6 +234,7 @@ def build_push_claim_payload(
 
 
 def push_return_mode(*, include_state: bool, include_attributes: bool) -> str:
+    """Name the row format that has the fields asked for."""
     if include_state and include_attributes:
         return "JOBS_COMPACT_STATE_ATTRS"
     if include_state:
@@ -241,6 +247,7 @@ def push_return_mode(*, include_state: bool, include_attributes: bool) -> str:
 def sync_push_registry(
     adapter: Any,
 ) -> tuple[threading.Lock, dict[int, queue.Queue[tuple[str, Any]]]]:
+    """Get the lock and the inboxes of a connection's push subscriptions, made when missing."""
     lock = getattr(adapter, "_push_lock", None)
     if lock is None:
         lock = threading.Lock()
@@ -253,6 +260,7 @@ def sync_push_registry(
 
 
 def sync_dispatch_push_batch(adapter: Any, value: Any) -> None:
+    """Put Flows the server pushed into the inbox of their subscription."""
     if not isinstance(value, tuple) or len(value) != 3:
         return
     sub_id, kind, payload = value
@@ -264,6 +272,7 @@ def sync_dispatch_push_batch(adapter: Any, value: Any) -> None:
 
 
 def sync_fail_push_subscriptions(adapter: Any, exc: BaseException) -> None:
+    """End every push subscription of a connection that was lost."""
     lock = getattr(adapter, "_push_lock", None)
     subs = getattr(adapter, "_push_subscriptions", None)
     if not subs:
@@ -414,6 +423,7 @@ class SyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
+        """Take over an accepted subscription. ``open_push_subscription`` does this."""
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id
@@ -531,9 +541,11 @@ class SyncFlowPushSubscription:
             self._adapter._response_value(response)
 
     def __enter__(self) -> SyncFlowPushSubscription:
+        """Give the subscription, so that ``with`` closes it at the end."""
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        """Close the subscription."""
         self.close()
 
 

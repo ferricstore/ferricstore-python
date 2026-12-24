@@ -1,3 +1,5 @@
+"""Checks the options of a native connection."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

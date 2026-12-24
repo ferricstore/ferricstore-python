@@ -1,3 +1,5 @@
+"""Sends commands of many ``async`` tasks in one HTTP request."""
+
 from __future__ import annotations
 
 import threading

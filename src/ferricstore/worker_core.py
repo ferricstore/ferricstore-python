@@ -1,3 +1,5 @@
+"""Shared by all workers: waiting while idle, counting calls, stopping, reading batch answers."""
+
 from __future__ import annotations
 
 import inspect

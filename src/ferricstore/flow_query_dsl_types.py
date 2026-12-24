@@ -84,6 +84,7 @@ class FlowEventField:
     _metadata_name: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if self._metadata_name is not None:
             normalize_flow_selector_segment(
                 self._metadata_name,
@@ -121,6 +122,7 @@ class FlowRunMapField:
     selector: str
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not isinstance(self.selector, str):
             raise TypeError("Flow run map field must be text")
         if self.selector not in {"attributes", "state_meta"}:
@@ -146,6 +148,7 @@ class FlowQueryParameter:
     name: str
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not isinstance(self.name, str):
             raise TypeError("Flow query parameter name must be text")
         validate_flow_query_parameter_name(self.name)
@@ -207,6 +210,7 @@ class FlowPredicate:
     operands: tuple[_FlowOperand, ...] = ()
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not isinstance(self.field, FlowField):
             raise TypeError("FlowPredicate field must be a FlowField")
         object.__setattr__(self, "operands", tuple(self.operands))
@@ -244,6 +248,7 @@ class FlowOrder:
     direction: str
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not isinstance(self.field, FlowField):
             raise TypeError("FlowOrder field must be a FlowField")
         if self.direction not in {"ASC", "DESC"}:
@@ -280,6 +285,7 @@ class FlowField:
     _metadata_name: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if not isinstance(self.name, str):
             raise TypeError("Flow query field name must be text")
         normalized = self.name.lower()

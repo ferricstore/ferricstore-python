@@ -1195,6 +1195,7 @@ _ASYNC_WORKFLOW_CLIENT_EXPORTS = frozenset({"AsyncWorkflowClient"})
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name not in _ASYNC_WORKFLOW_CLIENT_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from ferricstore import async_workflow_client
@@ -1203,4 +1204,5 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | _ASYNC_WORKFLOW_CLIENT_EXPORTS)

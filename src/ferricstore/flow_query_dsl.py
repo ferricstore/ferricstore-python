@@ -27,7 +27,9 @@ from ferricstore.flow_query_request import (
     normalize_flow_query_params,
 )
 
+#: What a query reads: ``runs`` are Flows as they are now, ``events`` are their history.
 FlowQuerySource = Literal["runs", "events"]
+#: What a query gives back: one record, many records, or how many there are.
 FlowQueryReturn = Literal["record", "records", "count"]
 
 
@@ -83,6 +85,7 @@ class FlowQuery:
     _bindings: tuple[tuple[str, Any], ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
+        """Refuse values that could not work, before anything is sent."""
         if self.source not in {"runs", "events"}:
             raise ValueError("Flow query source must be 'runs' or 'events'")
         object.__setattr__(self, "predicates", tuple(self.predicates))

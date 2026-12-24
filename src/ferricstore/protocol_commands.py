@@ -1,3 +1,5 @@
+"""Turns a command and its arguments into a native request."""
+
 from __future__ import annotations
 
 from typing import Any
