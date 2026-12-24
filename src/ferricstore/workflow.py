@@ -1,3 +1,5 @@
+"""Workflows for programs that use threads. Everything here is also in ``ferricstore``."""
+
 from __future__ import annotations
 
 # ruff: noqa: SIM905

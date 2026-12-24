@@ -1,3 +1,5 @@
+"""Workflows for ``asyncio`` programs: states, their handlers, and running them."""
+
 from __future__ import annotations
 
 import asyncio
@@ -91,10 +93,36 @@ from ferricstore.workflow_types import (
 
 
 class AsyncWorkflow(_AsyncWorkflowProducerMixin):
-    """Simple async state-machine workflow runtime.
+    """One type of Flow, the handlers for its states, and the worker that runs them.
 
-    Handlers receive compact claimed jobs by default and return one of:
-    Transition, Complete, Retry, Fail, or any plain value to complete with that value.
+    Made by ``AsyncWorkflowClient.workflow(...)``. Unlike the sync workflow it is its own
+    worker: ``run()`` works until ``stop()``.
+
+    A handler gets an :class:`AsyncWorkflowContext`. It returns what happens next:
+    :func:`transition`, :func:`complete`, :func:`retry`, :func:`fail` or :func:`release`.
+    Any other value, ``None`` too, completes the Flow with that value as its result. An
+    exception means another attempt, unless ``exception_policy`` says otherwise. Payloads
+    are not loaded unless you ask for them with ``claim_payload=True``.
+
+    Example:
+        >>> from ferricstore import AsyncWorkflowClient, complete, transition
+        >>> flows = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
+        >>> orders = flows.workflow(
+        ...     type="order", initial_state="charge", states=["charge", "ship"], claim_payload=True
+        ... )
+        >>> @orders.state("charge")
+        ... async def charge(ctx):
+        ...     print("charging for", ctx.payload.decode())
+        ...     return transition("ship")
+        >>> @orders.state("ship")
+        ... async def ship(ctx):
+        ...     return complete(result="on its way")
+        >>> await orders.start_flow("order-1", payload="3 books")
+        b'OK'
+        >>> [(await orders.run_once()).applied, (await orders.run_once()).applied]
+        charging for 3 books
+        [1, 1]
+        >>> await flows.close()
     """
 
     def __init__(
@@ -131,6 +159,56 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
+        """Make a workflow. ``AsyncWorkflowClient.workflow(...)`` is usually easier.
+
+        Args:
+            client: The client to send with, or an address.
+            claim_client: Another client, or an address, for the claims, so that a claim that
+                waits does not hold up the rest.
+            type: The type of Flow that belongs to this workflow.
+            states: The states that get a handler. ``[initial_state]`` when left out.
+            initial_state: The state a new Flow starts in. The first of ``states`` when left
+                out.
+            partition_by: Names of facts that decide the partition, such as
+                ``("customer",)``. Pass ``customer="ann"`` when you start a Flow: all Flows of
+                that customer then share a partition, so they can be found together and can
+                share values.
+            partition_key: Work only on this partition, or ``"ANY"`` for all of them. When left
+                out, only on Flows created without a partition.
+            partition_keys: Work only on these partitions. Give this or ``partition_key``.
+            workers: How many claim loops ``run`` starts.
+            concurrency: How many handlers of one batch run at the same time.
+            command_connections: How many connections to use for everything but claims. Only
+                when ``client`` is an address.
+            claim_connections: How many connections to use for claims. Only when ``client`` or
+                ``claim_client`` is an address.
+            batch_size: How many Flows to claim at once.
+            claim_partition_batch_size: How many of ``partition_keys`` one claim asks.
+            server_shards: Kept for older programs; not used by workflows.
+            idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
+            block_ms: When nothing is due, let the server hold the claim up to this many
+                milliseconds and answer as soon as there is work. Less delay and fewer
+                requests than ``idle_sleep_s`` alone.
+            producer_loop_thread: ``True`` sends new Flows from a thread of their own, so that
+                busy handlers do not hold them up. Only when ``client`` is an address.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            retry_policy: How to retry, for ``install_policy``.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+            priority: Only Flows of this priority: 0, 1 or 2.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+            claim_values: Names of the named values to load with each Flow.
+            claim_payload: ``True`` loads the payloads.
+            value_max_bytes: Sent to the server, but no server release acts on it yet.
+
+        Raises:
+            ValueError: ``initial_state`` is not one of ``states``, both names of a pair were
+                given, or a setting is out of range.
+        """
         workers = validate_positive_int(workers, name="workers")
         server_shards = _validate_server_shards(server_shards)
         concurrency = validate_positive_int(concurrency, name="concurrency")
@@ -269,6 +347,40 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         retry_policy: RetryPolicy | None = None,
         budget: BudgetPolicy | None = None,
     ) -> Callable[[AsyncWorkflowHandler], AsyncWorkflowHandler]:
+        """Make a function the handler of a state. Use it as a decorator.
+
+        Args:
+            state_name: The state. It must be one of ``states``.
+            mode: ``"fifo"`` works the Flows of a partition one after the other, for example
+                the events of one customer. ``"parallel"`` is the default. The server gets
+                it with ``install_policy``.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            retry_policy: How to retry work of this state. The server gets it with
+                ``install_policy``.
+            budget: A spending limit the worker keeps for this state. See
+                :class:`BudgetPolicy`.
+
+        Returns:
+            The decorator. It returns the function unchanged.
+
+        Raises:
+            ValueError: The state is not one of ``states`` or has a handler already, or both
+                names of a pair were given.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> cards = AsyncWorkflowClient(client).workflow(type="card", initial_state="charge")
+            >>> @cards.state("charge", exception_policy="fail")
+            ... async def charge(ctx):
+            ...     return "paid"
+            >>> await cards.start_flow("card-1")
+            b'OK'
+            >>> (await cards.run_once()).applied
+            1
+        """
         return self.on(
             state_name,
             mode=mode,
@@ -288,6 +400,32 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         retry_policy: RetryPolicy | None = None,
         budget: BudgetPolicy | None = None,
     ) -> Callable[[AsyncWorkflowHandler], AsyncWorkflowHandler]:
+        """The same as ``state``.
+
+        Args:
+            state_name: The state. It must be one of ``states``.
+            mode: ``"fifo"`` or ``"parallel"``.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            retry_policy: How to retry work of this state.
+            budget: A spending limit the worker keeps for this state.
+
+        Returns:
+            The decorator. It returns the function unchanged.
+
+        Raises:
+            ValueError: The state is not one of ``states`` or has a handler already, or both
+                names of a pair were given.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> cards = AsyncWorkflowClient(client).workflow(type="card", initial_state="charge")
+            >>> @cards.on("charge")
+            ... async def charge(ctx):
+            ...     return "paid"
+        """
         if state_name not in self.states:
             raise ValueError(f"unknown workflow state: {state_name!r}")
         if exception_policy is not None and on_error is not None:
@@ -334,6 +472,44 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat this workflow's Flows: attempts, waits, limits.
+
+        It sends the ``mode`` and ``retry_policy`` you gave to the states as well. Call it once
+        when your program starts, before the first Flow.
+
+        Args:
+            retry_policy: How to retry failed work of this workflow. The workflow's own
+                ``retry_policy`` when left out.
+            retry: The same thing under a shorter name. Give only one of the two.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created.
+                ``"infinity"`` never gives up.
+            max_releases: How often in a row a Flow may be released before a release counts
+                as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            expected_generation: Write only when the policy still has this ``generation``,
+                from ``policy_get``. Use it when several programs change the policy.
+            replace: ``True`` (the default here) takes away settings of an earlier policy
+                that you do not name now. ``False`` keeps them.
+
+        Returns:
+            The policy as stored, a :class:`PolicySnapshot`.
+
+        Raises:
+            StalePolicyGenerationError: Another program changed the policy, and you gave
+                ``expected_generation``.
+
+        Example:
+            Two attempts for a charge, five for everything else:
+
+            >>> from ferricstore import RetryPolicy, AsyncWorkflowClient
+            >>> orders = AsyncWorkflowClient(client).workflow(type="order", initial_state="charge")
+            >>> @orders.state("charge", retry_policy=RetryPolicy(max_retries=2))
+            ... async def charge(ctx):
+            ...     return "paid"
+            >>> policy = await orders.install_policy(retry_policy=RetryPolicy(max_retries=5))
+            >>> policy.retry["max_retries"]
+            5
+        """
         state_policies: dict[str, FlowStatePolicyLike] = {
             state_name: FlowStatePolicy(
                 mode=self.state_modes.get(state_name),
@@ -369,6 +545,38 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         result: Any = None,
         **attrs: Any,
     ) -> bytes:
+        """Create Flows and take them through a row of steps to the end, in one request.
+
+        For work this process does at once and wants a record of. No handler runs.
+
+        Args:
+            items: An id, a dict with an ``"id"``, or a :class:`CreateItem` for each Flow.
+            states: The states they pass through. Give this or ``steps``.
+            steps: How many steps, up to 1,000, named ``step_1``, ``step_2`` and so on.
+            worker: Your name. It shows in the history.
+            payload: The payload for all of them.
+            result: The result for all of them.
+            **attrs: The facts named in ``partition_by``, and anything else
+                ``AsyncFlowClient.run_steps_many`` takes.
+
+        Returns:
+            ``b"OK"``.
+
+        Raises:
+            FlowAlreadyExistsError: One of the ids is taken.
+
+        Example:
+            Note an import that is already done:
+
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> imports = AsyncWorkflowClient(client).workflow(type="import")
+            >>> await imports.run_steps_many(
+            ...     ["import-may", "import-june"], states=["read", "store"], worker="nightly"
+            ... )
+            b'OK'
+            >>> (await client.get("import-may")).state
+            'completed'
+        """
         self._ensure_open()
         partition_key = pop_workflow_partition_key(attrs, self.partition_by)
 
@@ -399,6 +607,33 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         worker_index: int = 0,
         state: str | None = None,
     ) -> AsyncWorkflowWorkerResult:
+        """Ask for work once, and handle what comes.
+
+        For a test, or a program that a timer starts. The states take turns: each call asks
+        for the next one.
+
+        Args:
+            worker_index: Which claim loop to act as, when several share the partitions.
+            state: Ask for this state instead of the next one.
+
+        Returns:
+            An :class:`AsyncWorkflowWorkerResult` with the counts.
+
+        Raises:
+            ValueError: The state has no handler.
+            RuntimeError: The workflow is closed.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> notify = AsyncWorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... async def send(ctx):
+            ...     return "sent"
+            >>> await notify.start_flow("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> (await notify.run_once()).applied
+            1
+        """
         return await self._invocations.run_while_open(
             lambda: self._run_once_untracked(worker_index=worker_index, state=state),
             closed_message="workflow is closed",
@@ -511,11 +746,49 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         return grouped
 
     async def run(self) -> None:
+        """Work until ``stop()`` or ``drain()`` is called.
+
+        Raises:
+            RuntimeError: It runs already, or is closed.
+
+        Example:
+            A program that does nothing else::
+
+                async def main():
+                    flows = AsyncWorkflowClient.from_url(url)
+                    orders = flows.workflow(type="order", initial_state="charge", block_ms=5_000)
+                    orders.on("charge")(charge)
+                    await orders.run()
+        """
         self.start_workers()
         await self.join()
 
     def start_workers(self) -> list[asyncio.Task[None]]:
-        """Start workflow consumers and return their owned tasks."""
+        """Start the claim loops in the background and return at once.
+
+        Returns:
+            The tasks, one for each of ``workers``. The workflow owns them: end them with
+            ``stop``, ``drain`` or ``close``.
+
+        Raises:
+            RuntimeError: They run already, or the workflow is closed.
+
+        Example:
+            Work beside a web server in the same program:
+
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> notify = AsyncWorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... async def send(ctx):
+            ...     return "sent"
+            >>> await notify.start_flow("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import asyncio
+            >>> tasks = notify.start_workers()
+            >>> await asyncio.sleep(0.3)
+            >>> (await notify.drain()).applied
+            1
+        """
         self._ensure_open()
         if self._tasks:
             raise RuntimeError("workflow already started")
@@ -528,6 +801,28 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
     def start(
         self, id: str | None = None, *, payload: Any = None, **attrs: Any
     ) -> list[asyncio.Task[None]] | Awaitable[Any]:
+        """Do not use it in new code: it starts a Flow or the claim loops, depending on ``id``.
+
+        Use ``start_flow(id, ...)`` or ``start_workers()``. This one still works and gives a
+        ``DeprecationWarning``.
+
+        Args:
+            id: Starts a Flow with this id. Starts the claim loops when left out.
+            payload: The new Flow's input.
+            **attrs: What ``start_flow`` takes.
+
+        Returns:
+            What ``start_flow`` or ``start_workers`` returns.
+
+        Raises:
+            TypeError: A payload or facts were given without ``id``.
+
+        Example:
+            What to write instead::
+
+                await orders.start_flow("order-1", payload="3 books")
+                orders.start_workers()
+        """
         warnings.warn(
             "AsyncWorkflow.start() is deprecated; use start_flow(id, ...) to create a flow "
             "or start_workers() to start consumers",
@@ -542,6 +837,26 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         return self.start_workers()
 
     async def join(self) -> AsyncWorkflowWorkerResult:
+        """Wait until the claim loops have ended, and raise what made one end.
+
+        Returns:
+            The counts since ``start_workers``, an :class:`AsyncWorkflowWorkerResult`.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> notify = AsyncWorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... async def send(ctx):
+            ...     return "sent"
+            >>> await notify.start_flow("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import asyncio
+            >>> tasks = notify.start_workers()
+            >>> await asyncio.sleep(0.3)
+            >>> notify.stop()
+            >>> (await notify.join()).applied
+            1
+        """
         if self._tasks:
             joined = asyncio.gather(*self._tasks)
             try:
@@ -556,6 +871,18 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         return self._totals
 
     def stop(self) -> None:
+        """Ask the claim loops to end. It does not wait: ``join`` does.
+
+        No more Flows are claimed. Batches that are being handled are finished first. To stop
+        within a time limit use ``drain``.
+
+        Example:
+            Stop when the container ends::
+
+                loop = asyncio.get_running_loop()
+                loop.add_signal_handler(signal.SIGTERM, orders.stop)
+                await orders.run()
+        """
         self._running = False
         self._stop_event.set()
         try:
@@ -573,12 +900,39 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
     async def drain(
         self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
     ) -> AsyncWorkflowWorkerResult:
-        """Stop, and hand back every Flow not finished in ``timeout``.
+        """Stop within a time limit, and give back every Flow that is not finished.
 
-        No more Flows are claimed. Claimed Flows whose handler has not started
-        are released at once, and running handlers may finish. When the time is
-        up, handlers still running are cancelled, finished outcomes are applied
-        and the other Flows released.
+        Use it when your program must end, for example on a new release. No more Flows are
+        claimed. Claimed Flows whose handler has not started are released at once, and running
+        handlers may finish. When the time is up, handlers that still run are cancelled,
+        finished answers are stored and the other Flows released, so that another worker
+        takes them right away instead of after the lease.
+
+        Releasing needs ferricstore2 0.2.11 or newer. The FerricStore server refuses it, and
+        there the Flows come back when their lease runs out.
+
+        Args:
+            timeout: How long running handlers may take, in seconds. ``None`` waits for them
+                without end.
+            reason: A short word for the history of the released Flows, up to 64 bytes.
+
+        Returns:
+            The counts since ``start_workers``. ``released`` says how many went back.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> notify = AsyncWorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... async def send(ctx):
+            ...     return "sent"
+            >>> await notify.start_flow("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import asyncio
+            >>> tasks = notify.start_workers()
+            >>> await asyncio.sleep(0.3)
+            >>> result = await notify.drain(timeout=20)
+            >>> result.applied, result.released
+            (1, 0)
         """
         deadline = CloseDeadline.start(timeout)
         self._drain.begin(reason)
@@ -611,6 +965,26 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         await apply_taken_batch(self, held, record=record)
 
     async def close(self, timeout: float | None = 5.0) -> None:
+        """Stop, wait for the running handlers, and close the connections the workflow opened.
+
+        A client you passed in stays open. A closed workflow cannot be used again.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+
+        Raises:
+            CloseTimeoutError: Handlers still run. Call it again to wait on.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> notify = AsyncWorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... async def send(ctx):
+            ...     return "sent"
+            >>> await notify.start_flow("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> await notify.close()
+        """
         deadline = CloseDeadline.start(timeout)
         if self._closed:
             return

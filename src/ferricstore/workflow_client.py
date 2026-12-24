@@ -1,3 +1,5 @@
+"""Make workflows: Flows that go through several states, with a handler for each."""
+
 from __future__ import annotations
 
 import builtins
@@ -23,7 +25,34 @@ if TYPE_CHECKING:
 
 
 class WorkflowClient:
-    """High-level client for durable state-machine workflows."""
+    """A client that makes workflows.
+
+    Use a workflow when work has steps, such as charge, pack and ship: each step gets
+    its own handler, attempts and lease, and a crash goes on from the last step that was
+    stored. For work with one step a :class:`QueueClient` is enough.
+
+    Everything the :class:`FlowClient` can do is here too: ``flows.get(...)`` is
+    passed on.
+
+    Example:
+        >>> from ferricstore import WorkflowClient, complete, transition
+        >>> flows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+        >>> orders = flows.workflow(type="order", initial_state="charge")
+        >>> @orders.state("charge")
+        ... def charge(ctx):
+        ...     return transition("ship")
+        >>> @orders.state("ship")
+        ... def ship(ctx):
+        ...     return complete(result="on its way")
+        >>> orders.start("order-1", payload="3 books")
+        b'OK'
+        >>> worker = orders.worker()
+        >>> [worker.run_once().applied, worker.run_once().applied]
+        [1, 1]
+        >>> (flows.get("order-1")).state
+        'completed'
+        >>> flows.close()
+    """
 
     def __init__(
         self,
@@ -35,6 +64,16 @@ class WorkflowClient:
         value_config: ValueConfig | None = None,
         _owns_clients: bool = False,
     ) -> None:
+        """Make a workflow client from a client you have. Use ``from_url`` for an address.
+
+        Args:
+            client: A :class:`FlowClient`, or an address.
+            claim_client: Another one for the workers' claims, so that a claim that waits
+                for work does not hold up the rest.
+            retry_policy: How to retry, for every workflow made here.
+            worker_config: Settings for all workers made here. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+        """
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
             default_workers=1,
@@ -98,6 +137,36 @@ class WorkflowClient:
         value_config: ValueConfig | None = None,
         **kwargs: Any,
     ) -> WorkflowClient:
+        """Connect to a server and make a workflow client.
+
+        Close it when you are done: it owns its connections.
+
+        Args:
+            url: Where the server is, such as ``"ferric://127.0.0.1:6388"``.
+            retry_policy: How to retry, for every workflow made here.
+            worker_config: Settings for all workers made here. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+            **kwargs: How to connect. For ``ferric://`` the usual ones are ``timeout``
+                (seconds to wait for an answer, 30), ``max_connections`` (1), ``username``
+                and ``password``, and ``ssl_context``; all are listed at
+                :class:`ProtocolAdapter`. For ``http://`` see
+                :class:`HttpAdapter`.
+
+        Returns:
+            The client.
+
+        Example:
+            Dicts as payloads, and a minute of patience for the server:
+
+            >>> from ferricstore import WorkflowClient, JsonCodec
+            >>> flows = WorkflowClient.from_url(
+            ...     "ferric://127.0.0.1:6388", codec=JsonCodec(), timeout=60
+            ... )
+            >>> orders = flows.workflow(type="order")
+            >>> orders.start("order-1", payload={"books": 3})
+            b'OK'
+            >>> flows.close()
+        """
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
             default_workers=1,
@@ -167,6 +236,38 @@ class WorkflowClient:
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> FlowWorkflow:
+        """Make a workflow: one type of Flow, and the handlers for its states.
+
+        Nothing is sent to the server. Add a handler for each state with ``@workflow.state``.
+
+        Args:
+            type: The type of Flow that belongs to this workflow.
+            initial_state: The state a new Flow starts in.
+            partition_by: Names of facts that decide the partition, such as
+                ``("customer",)``. Pass ``customer="ann"`` when you start a Flow: all Flows of
+                that customer then share a partition, so they can be found together and can
+                share values.
+            retry_policy: How to retry. The client's when left out.
+            worker_config: Settings for all its workers. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+
+        Returns:
+            A :class:`FlowWorkflow`.
+
+        Example:
+            Find all orders of one customer at once:
+
+            >>> from ferricstore import WorkflowClient
+            >>> flows = WorkflowClient(client)
+            >>> orders = flows.workflow(
+            ...     type="order", initial_state="charge", partition_by=["customer"]
+            ... )
+            >>> orders.start("order-1", customer="ann")
+            b'OK'
+            >>> of_ann = orders.partition_key({"customer": "ann"})
+            >>> [order.id for order in orders.list(state="charge", partition_key=of_ann)]
+            ['order-1']
+        """
         from ferricstore.workflow_runtime import FlowWorkflow
 
         resolved_worker_config = worker_config if worker_config is not None else self.worker_config
@@ -194,6 +295,36 @@ class WorkflowClient:
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of a type: attempts, waits, limits.
+
+        A workflow has its own ``install_policy``, which also sends what you gave to
+        ``@workflow.state``. Call one of them once when your program starts.
+
+        Args:
+            type: The type of Flow.
+            retry_policy: How to retry failed work of this type. The client's when left out.
+            retry: The same thing under a shorter name. Give only one of the two.
+            states: Settings for single states: a :class:`FlowStatePolicy` for each name.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created.
+                ``"infinity"`` never gives up.
+            max_releases: How often in a row a Flow may be released before a release counts
+                as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            expected_generation: Write only when the policy still has this ``generation``,
+                from ``policy_get``. Use it when several programs change the policy.
+            replace: ``True`` (the default here) takes away settings of an earlier policy
+                that you do not name now. ``False`` keeps them.
+
+        Returns:
+            The policy as stored, a :class:`PolicySnapshot`.
+
+        Example:
+            >>> from ferricstore import RetryPolicy, WorkflowClient
+            >>> flows = WorkflowClient(client)
+            >>> policy = flows.install_policy("order", retry_policy=RetryPolicy(max_retries=5))
+            >>> policy.retry["max_retries"]
+            5
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -209,9 +340,19 @@ class WorkflowClient:
         return self.flow.install_policy(type, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
+        """Pass every other name on to the :class:`FlowClient` it sends with."""
         return getattr(self.flow, name)
 
     def close(self) -> None:
+        """Close the connections this client opened.
+
+        A client you passed in stays open: close it yourself. Stop the workers first.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> flows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+            >>> flows.close()
+        """
         self._close_coordinator.run(self._close_owned_clients)
 
     def _close_owned_clients(self) -> None:
