@@ -15,12 +15,13 @@ import ferricstore.async_worker as async_worker_facade
 import ferricstore.client as client_facade
 import ferricstore.protocol as protocol_facade
 import ferricstore.workflow as workflow_facade
+from tests.source_lines import code_lines, module_code_lines, node_code_lines
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "ferricstore"
 
 
 def _module_lines(name: str) -> int:
-    return len((PACKAGE / f"{name}.py").read_text().splitlines())
+    return module_code_lines(PACKAGE / f"{name}.py")
 
 
 def _top_level_imports(name: str) -> set[str]:
@@ -80,19 +81,18 @@ def _class_node(module: str, class_name: str) -> ast.ClassDef:
 
 
 def _class_lines(module: str, class_name: str) -> int:
-    node = _class_node(module, class_name)
-    assert node.end_lineno is not None
-    return node.end_lineno - node.lineno + 1
+    source = (PACKAGE / f"{module}.py").read_text()
+    return node_code_lines(source, _class_node(module, class_name))
 
 
 def _function_metrics(module: str, function_name: str) -> tuple[int, int]:
-    tree = ast.parse((PACKAGE / f"{module}.py").read_text())
+    source = (PACKAGE / f"{module}.py").read_text()
+    tree = ast.parse(source)
     function = next(
         node
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name
     )
-    assert function.end_lineno is not None
     branches = sum(
         isinstance(
             node,
@@ -100,7 +100,7 @@ def _function_metrics(module: str, function_name: str) -> tuple[int, int]:
         )
         for node in ast.walk(function)
     )
-    return function.end_lineno - function.lineno + 1, branches
+    return node_code_lines(source, function), branches
 
 
 def _method_metrics(module: str, class_name: str, method_name: str) -> tuple[int, int]:
@@ -109,7 +109,6 @@ def _method_metrics(module: str, class_name: str, method_name: str) -> tuple[int
         for node in _class_node(module, class_name).body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == method_name
     )
-    assert method.end_lineno is not None
     branches = sum(
         isinstance(
             node,
@@ -117,7 +116,8 @@ def _method_metrics(module: str, class_name: str, method_name: str) -> tuple[int
         )
         for node in ast.walk(method)
     )
-    return method.end_lineno - method.lineno + 1, branches
+    source = (PACKAGE / f"{module}.py").read_text()
+    return node_code_lines(source, method), branches
 
 
 def test_stateful_runtime_classes_have_bounded_responsibilities() -> None:
@@ -498,15 +498,14 @@ def test_sync_protocol_adapter_aggregate_runtime_surface_is_bounded() -> None:
         )
         if method is None:
             return 0
-        source = Path(inspect.getsourcefile(method) or "")
-        tree = ast.parse(source.read_text())
+        source = Path(inspect.getsourcefile(method) or "").read_text()
+        tree = ast.parse(source)
         node = next(
             item
             for item in tree.body
             if isinstance(item, ast.ClassDef) and item.name == runtime_class.__name__
         )
-        assert node.end_lineno is not None
-        return node.end_lineno - node.lineno + 1
+        return node_code_lines(source, node)
 
     implementation_lines = sum(
         runtime_class_lines(base)
@@ -868,9 +867,9 @@ def test_large_sdk_facades_are_thin_and_implementations_are_bounded() -> None:
 def test_handwritten_production_modules_stay_below_one_thousand_lines() -> None:
     """Keep decomposed implementation modules reviewable as the SDK grows."""
     oversized = {
-        path.name: len(path.read_text().splitlines())
+        path.name: code_lines(path.read_text())
         for path in PACKAGE.glob("*.py")
-        if len(path.read_text().splitlines()) > 1_000
+        if code_lines(path.read_text()) > 1_000
     }
 
     assert not oversized

@@ -10,6 +10,7 @@ from ferricstore import AsyncFlowClient, FerricStoreError, FlowClient
 from ferricstore.async_workflow_budget import AsyncWorkflowBudget
 from ferricstore.types import BudgetResult
 from ferricstore.workflow_budget import WorkflowBudget
+from tests.source_lines import module_code_lines
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "ferricstore"
 
@@ -27,7 +28,7 @@ def _class_methods(module: str, class_name: str) -> set[str]:
 
 
 def _line_count(module: str) -> int:
-    return len((PACKAGE / f"{module}.py").read_text().splitlines())
+    return module_code_lines(PACKAGE / f"{module}.py")
 
 
 def test_schedule_api_has_a_bounded_domain_mixin() -> None:
