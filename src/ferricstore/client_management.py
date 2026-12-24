@@ -252,7 +252,7 @@ class _ClientManagementMixin(_ClientMixinBase):
             ),
         )
 
-    def telemetry_flow_query(
+    def _telemetry_flow_query(
         self,
         attrs: Mapping[str, Any] | None = None,
         **kwargs: Any,
@@ -268,17 +268,43 @@ class _ClientManagementMixin(_ClientMixinBase):
             ),
         )
 
+    def telemetry_flow_query(
+        self,
+        attrs: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> builtins.list[Any]:
+        """Deprecated: sends legacy Elixir-only ``FERRICSTORE.TELEMETRY FLOW_QUERY``.
+
+        Unsupported on ``ferricstore2`` / embedded nodes. Use ``query()``
+        (``FLOW.QUERY`` / FQL1) instead.
+        """
+        warnings.warn(
+            "telemetry_flow_query() is deprecated; it sends legacy Elixir-only "
+            "FERRICSTORE.TELEMETRY FLOW_QUERY (unsupported on ferricstore2 / embedded nodes). "
+            "Use query() (FLOW.QUERY / FQL1) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._telemetry_flow_query(attrs, **kwargs)
+
     def flow_query(
         self,
         attrs: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> builtins.list[Any]:
+        """Deprecated: sends legacy Elixir-only ``FERRICSTORE.TELEMETRY FLOW_QUERY``.
+
+        Unsupported on ``ferricstore2`` / embedded nodes. Use ``query()``
+        (``FLOW.QUERY`` / FQL1) instead.
+        """
         warnings.warn(
-            "flow_query() is telemetry, not FQL; use telemetry_flow_query()",
+            "flow_query() is deprecated; it sends legacy Elixir-only "
+            "FERRICSTORE.TELEMETRY FLOW_QUERY (unsupported on ferricstore2 / embedded nodes). "
+            "Use query() (FLOW.QUERY / FQL1) instead.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.telemetry_flow_query(attrs, **kwargs)
+        return self._telemetry_flow_query(attrs, **kwargs)
 
     def flow_history(
         self,
@@ -286,6 +312,18 @@ class _ClientManagementMixin(_ClientMixinBase):
         attrs: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> builtins.list[Any]:
+        """Deprecated: sends legacy Elixir-only ``FERRICSTORE.TELEMETRY FLOW_HISTORY``.
+
+        Unsupported on ``ferricstore2`` / embedded nodes. Use ``history()``
+        (``FLOW.HISTORY``) instead.
+        """
+        warnings.warn(
+            "flow_history() is deprecated; it sends legacy Elixir-only "
+            "FERRICSTORE.TELEMETRY FLOW_HISTORY (unsupported on ferricstore2 / embedded nodes). "
+            "Use history() (FLOW.HISTORY) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return cast(
             builtins.list[Any],
             _normalize_admin_response(
