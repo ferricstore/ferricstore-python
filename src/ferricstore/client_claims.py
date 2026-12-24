@@ -133,7 +133,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 server uses 25.
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
-                already loaded.
+                already loaded. Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_record: ``False`` returns the small :class:`ClaimedFlow` rows of
@@ -269,7 +269,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 server uses 25.
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
-                already loaded.
+                already loaded. Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_record: ``False`` returns the small :class:`ClaimedFlow` rows of
@@ -446,7 +446,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 server uses 25.
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
-                already loaded.
+                already loaded. Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -570,7 +570,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 server uses 25.
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
-                already loaded.
+                already loaded. Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -687,6 +687,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 named values come whole.
             include_attributes: ``False`` leaves the attributes out, to save bytes.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
 
@@ -1474,6 +1475,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired: Whether to take Flows whose lease ran out as well.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
@@ -1634,6 +1636,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired: Whether to take Flows whose lease ran out as well.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.

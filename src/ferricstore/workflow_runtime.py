@@ -418,6 +418,7 @@ class Workflow(_WorkflowProducerMixin):
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             block_ms: When nothing is due, wait up to this many milliseconds for something.
@@ -559,6 +560,7 @@ class Workflow(_WorkflowProducerMixin):
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
 
@@ -625,6 +627,7 @@ class Workflow(_WorkflowProducerMixin):
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
 

@@ -98,6 +98,7 @@ async def async_open_push_subscription(
         reclaim_ratio: How much goes to those first, in percent.
         priority: Only this priority.
         prefer_partitions: Partitions to take from first, best first, up to 16.
+            Needs ferricstore2 0.2.12 or newer.
         prefer_window_ms: How long a Flow may be passed over for a preferred one, in
             milliseconds.
         decoder: Turns the server's rows into what ``recv`` returns. The rows themselves when

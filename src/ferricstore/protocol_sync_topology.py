@@ -623,7 +623,8 @@ class TopologyProtocolAdapterPool(
 
         Returns:
             A dict with the answer as ``value`` and the times as ``trace``. ``trace["client"]``
-            holds microseconds, such as ``request_total_us``.
+            holds microseconds, such as ``request_total_us``. Read them with ``get``: one is missing
+            when the answer came before the client had noted it.
 
         Raises:
             FerricStoreError: The server refused the command, or does not allow traces.
@@ -634,7 +635,7 @@ class TopologyProtocolAdapterPool(
             >>> from ferricstore import TopologyProtocolAdapterPool
             >>> adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
             >>> answer = adapter.execute_command_with_trace("PING")
-            >>> answer["value"], answer["trace"]["client"]["encode_us"] >= 0
+            >>> answer["value"], answer["trace"]["client"].get("encode_us", 0) >= 0
             (b'PONG', True)
             >>> adapter.close()
         """

@@ -710,6 +710,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             reclaim_expired: Whether to take Flows whose lease ran out as well.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.

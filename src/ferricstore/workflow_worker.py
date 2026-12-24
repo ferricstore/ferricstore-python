@@ -106,6 +106,7 @@ class WorkflowWorker:
                 does unless you say ``False``.
             reclaim_ratio: How much of a claim goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,

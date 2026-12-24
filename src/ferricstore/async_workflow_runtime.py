@@ -199,6 +199,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             value_config: How handlers read named values. See :class:`ValueConfig`.
             priority: Only Flows of this priority: 0, 1 or 2.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             claim_values: Names of the named values to load with each Flow.

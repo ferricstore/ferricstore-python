@@ -155,6 +155,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
                 of the worker. See :class:`ExceptionPolicy`.
             on_error: The older name of ``exception_policy``. Give only one of the two.
             prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
         """
