@@ -102,6 +102,16 @@ class _MappingResult(Mapping[str, Any]):
     raw: dict[str, Any] | None
 
     def to_dict(self) -> dict[str, Any]:
+        """Get the server's whole answer as a plain dict, for a log or for JSON.
+
+        Returns:
+            A new dict. ``{}`` when the server sent nothing.
+
+        Example:
+            >>> policy = client.install_policy("mail", max_active_ms=60_000)
+            >>> policy.to_dict()["max_active_ms"]
+            60000
+        """
         return dict(self.raw or {})
 
     def __getitem__(self, key: str) -> Any:
