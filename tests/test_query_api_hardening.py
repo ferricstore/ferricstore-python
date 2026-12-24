@@ -712,26 +712,96 @@ def test_empty_nested_state_metadata_is_not_treated_as_a_search_predicate() -> N
     assert executor.calls == []
 
 
-def test_telemetry_flow_query_has_an_unambiguous_name_and_legacy_alias() -> None:
-    executor = ProtocolRecordingExecutor([], [])
+def test_legacy_telemetry_flow_query_and_history_methods_emit_deprecation_warnings() -> None:
+    executor = ProtocolRecordingExecutor([], [], [])
     client = FlowClient(executor)
 
-    assert client.telemetry_flow_query({"type": "invoice"}, state="queued") == []
-    with pytest.deprecated_call(match="telemetry_flow_query"):
+    with pytest.warns(DeprecationWarning) as telemetry_warnings:
+        assert client.telemetry_flow_query({"type": "invoice"}, state="queued") == []
+    assert len(telemetry_warnings) == 1
+    assert telemetry_warnings[0].filename == __file__
+    telemetry_msg = str(telemetry_warnings[0].message)
+    assert "FERRICSTORE.TELEMETRY FLOW_QUERY" in telemetry_msg
+    assert "ferricstore2" in telemetry_msg
+    assert "query()" in telemetry_msg
+    assert "FLOW.QUERY" in telemetry_msg
+
+    with pytest.warns(DeprecationWarning) as flow_query_warnings:
         assert client.flow_query({"type": "invoice"}, state="queued") == []
+    assert len(flow_query_warnings) == 1
+    assert flow_query_warnings[0].filename == __file__
+    flow_query_msg = str(flow_query_warnings[0].message)
+    assert "FERRICSTORE.TELEMETRY FLOW_QUERY" in flow_query_msg
+    assert "ferricstore2" in flow_query_msg
+    assert "query()" in flow_query_msg
+    assert "FLOW.QUERY" in flow_query_msg
 
-    expected = ("FERRICSTORE.TELEMETRY", "FLOW_QUERY", "TYPE", "invoice", "STATE", "queued")
-    assert executor.calls == [expected, expected]
+    with pytest.warns(DeprecationWarning) as history_warnings:
+        assert client.flow_history("flow-1", {"include": "metadata"}) == []
+    assert len(history_warnings) == 1
+    assert history_warnings[0].filename == __file__
+    history_msg = str(history_warnings[0].message)
+    assert "FERRICSTORE.TELEMETRY FLOW_HISTORY" in history_msg
+    assert "ferricstore2" in history_msg
+    assert "history()" in history_msg
+    assert "FLOW.HISTORY" in history_msg
+
+    expected_query = ("FERRICSTORE.TELEMETRY", "FLOW_QUERY", "TYPE", "invoice", "STATE", "queued")
+    expected_history = ("FERRICSTORE.TELEMETRY", "FLOW_HISTORY", "flow-1", "INCLUDE", "metadata")
+    assert executor.calls == [expected_query, expected_query, expected_history]
 
 
-def test_async_telemetry_flow_query_has_an_unambiguous_name_and_legacy_alias() -> None:
+def test_async_legacy_telemetry_flow_query_and_history_methods_emit_deprecation_warnings() -> None:
     async def run() -> None:
-        executor = AsyncProtocolRecordingExecutor([], [])
+        executor = AsyncProtocolRecordingExecutor([], [], [])
         client = AsyncFlowClient(executor)
 
-        assert await client.telemetry_flow_query({"type": "invoice"}, state="queued") == []
-        with pytest.deprecated_call(match="telemetry_flow_query"):
+        with pytest.warns(DeprecationWarning) as telemetry_warnings:
+            assert await client.telemetry_flow_query({"type": "invoice"}, state="queued") == []
+        assert len(telemetry_warnings) == 1
+        assert telemetry_warnings[0].filename == __file__
+        telemetry_msg = str(telemetry_warnings[0].message)
+        assert "FERRICSTORE.TELEMETRY FLOW_QUERY" in telemetry_msg
+        assert "ferricstore2" in telemetry_msg
+        assert "query()" in telemetry_msg
+        assert "FLOW.QUERY" in telemetry_msg
+
+        with pytest.warns(DeprecationWarning) as flow_query_warnings:
             assert await client.flow_query({"type": "invoice"}, state="queued") == []
+        assert len(flow_query_warnings) == 1
+        assert flow_query_warnings[0].filename == __file__
+        flow_query_msg = str(flow_query_warnings[0].message)
+        assert "FERRICSTORE.TELEMETRY FLOW_QUERY" in flow_query_msg
+        assert "ferricstore2" in flow_query_msg
+        assert "query()" in flow_query_msg
+        assert "FLOW.QUERY" in flow_query_msg
+
+        with pytest.warns(DeprecationWarning) as history_warnings:
+            assert await client.flow_history("flow-1", {"include": "metadata"}) == []
+        assert len(history_warnings) == 1
+        assert history_warnings[0].filename == __file__
+        history_msg = str(history_warnings[0].message)
+        assert "FERRICSTORE.TELEMETRY FLOW_HISTORY" in history_msg
+        assert "ferricstore2" in history_msg
+        assert "history()" in history_msg
+        assert "FLOW.HISTORY" in history_msg
+
+        expected_query = (
+            "FERRICSTORE.TELEMETRY",
+            "FLOW_QUERY",
+            "TYPE",
+            "invoice",
+            "STATE",
+            "queued",
+        )
+        expected_history = (
+            "FERRICSTORE.TELEMETRY",
+            "FLOW_HISTORY",
+            "flow-1",
+            "INCLUDE",
+            "metadata",
+        )
+        assert executor.calls == [expected_query, expected_query, expected_history]
 
     asyncio.run(run())
 

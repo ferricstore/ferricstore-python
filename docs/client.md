@@ -42,7 +42,7 @@ The HTTP URL is the endpoint base URL; the adapter appends `/v1/commands`.
 | Attribute discovery | `attributes`, `attribute_values` |
 | Schedules | `schedule_create`, `schedule_get`, `schedule_fire`, `schedule_pause`, `schedule_resume`, `schedule_delete`, `schedule_fire_due`, `schedule_list` |
 | Governance | `effect_reserve`, `effect_confirm`, `effect_fail`, `effect_compensate`, `effect_get`, `governance_ledger`, `approval_request`, `approval_approve`, `approval_reject`, `approval_get`, `approval_list`, `governance_overview`, `circuit_open`, `circuit_close`, `circuit_get`, `budget_reserve`, `budget_commit`, `budget_release`, `budget_get`, `budget_list`, `limit_lease`, `limit_spend`, `limit_release`, `limit_get`, `limit_list` |
-| Management reads/writes | `capabilities`, `acl_*`, `ensure_namespace`, `get_namespace`, `list_namespaces`, `delete_namespace`, `set_quota`, `get_quota`, `quota_usage`, `cluster_info`, `namespace_usage`, `telemetry_flow_query`, `flow_history`, `invocation_*` |
+| Management reads/writes | `capabilities`, `acl_*`, `ensure_namespace`, `get_namespace`, `list_namespaces`, `delete_namespace`, `set_quota`, `get_quota`, `quota_usage`, `cluster_info`, `namespace_usage`, `telemetry_flow_query` (deprecated), `flow_history` (deprecated), `invocation_*` |
 | Policy/cleanup | `install_policy`, `policy_get`, `retention_cleanup` |
 
 `from_url` selects the native or HTTP adapter from the URL scheme. HTTP

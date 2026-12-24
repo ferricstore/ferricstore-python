@@ -258,8 +258,12 @@ client.acl_set_user("platform_worker", ["on", "+PING", "+@read", "~tenant:acme:*
 client.ensure_namespace("tenant:acme:", {"owner": "platform"})
 client.set_quota("tenant:acme:", {"keys": 100_000, "bytes": 1_000_000_000})
 usage = client.namespace_usage("tenant:acme:")
-flows = client.telemetry_flow_query({"type": "order", "state": "failed"})
 ```
+
+> Legacy Elixir-only telemetry wrappers (`telemetry_flow_query`, `flow_query`,
+> and `flow_history`) are deprecated and unsupported on `ferricstore2` /
+> embedded nodes; use `query()` (`FLOW.QUERY` / FQL1) and `history()`
+> (`FLOW.HISTORY`) instead.
 
 ## FlowClient basics
 
