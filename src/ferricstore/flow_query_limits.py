@@ -1,3 +1,5 @@
+"""The limits of a Flow query, which the server sets and the client checks first."""
+
 from __future__ import annotations
 
 from typing import Final

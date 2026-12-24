@@ -1,3 +1,5 @@
+"""The fields, conditions and orders a :class:`FlowQuery` is made of."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -69,7 +71,15 @@ _PREDICATE_ARITIES: dict[str, int | None] = {
 
 @dataclass(frozen=True, slots=True)
 class FlowEventField:
-    """A validated selector for the event result's ``fields`` map."""
+    """What to return of an event: all its ``fields``, or one of them.
+
+    Made by ``FlowFields.fields`` and ``FlowFields.event_field(name)``.
+
+    Example:
+        >>> from ferricstore import FlowFields
+        >>> FlowFields.event_field("event").selector
+        "fields['event']"
+    """
 
     _metadata_name: str | None = field(default=None, repr=False)
 
@@ -84,6 +94,7 @@ class FlowEventField:
 
     @property
     def selector(self) -> str:
+        """How the field is written in the query text."""
         if self._metadata_name is None:
             return "fields"
         return flow_metadata_selector("fields", self._metadata_name)
@@ -91,7 +102,21 @@ class FlowEventField:
 
 @dataclass(frozen=True, slots=True)
 class FlowRunMapField:
-    """A complete allowlisted metadata map in a projected run result."""
+    """What to return of a Flow: all its attributes, or all its state facts.
+
+    Use ``FlowFields.attributes`` and ``FlowFields.state_metadata``.
+
+    Attributes:
+        selector: ``"attributes"`` or ``"state_meta"``.
+
+    Raises:
+        ValueError: ``selector`` is something else.
+
+    Example:
+        >>> from ferricstore import FlowFields
+        >>> FlowFields.attributes.selector
+        'attributes'
+    """
 
     selector: str
 
@@ -104,7 +129,19 @@ class FlowRunMapField:
 
 @dataclass(frozen=True, slots=True)
 class FlowQueryParameter:
-    """A named FQL parameter whose value is supplied with :meth:`FlowQuery.bind`."""
+    """A value in a query that you fill in later. Made by :func:`flow_param`.
+
+    Attributes:
+        name: The name to use with ``bind``.
+
+    Raises:
+        ValueError: The name is no name the query language allows, or begins with ``_fql_``.
+
+    Example:
+        >>> from ferricstore import flow_param
+        >>> flow_param("shop").name
+        'shop'
+    """
 
     name: str
 
@@ -120,7 +157,23 @@ class FlowQueryParameter:
 
 
 def flow_param(name: str) -> FlowQueryParameter:
-    """Create a named parameter placeholder for a composable Flow query."""
+    """Leave a value of a query open, to fill in with ``FlowQuery.bind``.
+
+    Args:
+        name: The name to use with ``bind``. Letters, digits and ``_``.
+
+    Returns:
+        A :class:`FlowQueryParameter`. Use it in place of a value.
+
+    Raises:
+        ValueError: The name is not allowed.
+
+    Example:
+        >>> from ferricstore import FlowFields, FlowQuery, flow_param
+        >>> count = FlowQuery.runs().where(FlowFields.partition_key.eq(flow_param("shop")))
+        >>> client.query(count.return_count().bind(shop="north")).count
+        0
+    """
 
     return FlowQueryParameter(name)
 
@@ -135,7 +188,19 @@ _FlowOperand = FlowQueryParameter | _FlowBoundValue
 
 @dataclass(frozen=True, slots=True)
 class FlowPredicate:
-    """An immutable predicate produced by a :class:`FlowField`."""
+    """One condition of a query. Made by the methods of :class:`FlowField`.
+
+    Attributes:
+        field: The field it looks at.
+        operator: ``"eq"``, ``"in"``, ``"between"``, ``"from_to"``, ``"null"`` or
+            ``"missing"``.
+        operands: The values it compares with.
+
+    Example:
+        >>> from ferricstore import FlowFields
+        >>> FlowFields.state.eq("failed").operator
+        'eq'
+    """
 
     field: FlowField
     operator: str
@@ -160,7 +225,20 @@ class FlowPredicate:
 
 @dataclass(frozen=True, slots=True)
 class FlowOrder:
-    """An immutable FQL ordering expression."""
+    """What a query sorts by. Made by ``field.asc()`` and ``field.desc()``.
+
+    Attributes:
+        field: The field.
+        direction: ``"ASC"`` or ``"DESC"``.
+
+    Raises:
+        ValueError: The field cannot be sorted by.
+
+    Example:
+        >>> from ferricstore import FlowFields
+        >>> FlowFields.updated_at_ms.desc().direction
+        'DESC'
+    """
 
     field: FlowField
     direction: str
@@ -176,7 +254,26 @@ class FlowOrder:
 
 @dataclass(frozen=True, slots=True)
 class FlowField:
-    """A validated FQL field selector and predicate factory."""
+    """A field of a Flow, to filter, sort or return by.
+
+    Take one from :class:`FlowFields`. Its methods make the conditions.
+
+    Attributes:
+        name: The field's name.
+
+    Raises:
+        ValueError: There is no such field.
+
+    Example:
+        >>> from ferricstore import FlowFields, FlowQuery
+        >>> client.create("order-1", type="order", partition_key="shop", attributes={"plan": "pro"})
+        b'OK'
+        >>> pro = FlowQuery.runs().where(
+        ...     FlowFields.partition_key.eq("shop"), FlowFields.attribute("plan").eq("pro")
+        ... )
+        >>> client.query(pro.return_count()).count
+        1
+    """
 
     name: str
     _state: str | None = field(default=None, repr=False)
@@ -221,14 +318,48 @@ class FlowField:
 
     @classmethod
     def attribute(cls, name: str) -> FlowField:
+        """The field for one attribute. ``FlowFields.attribute`` is the same.
+
+        Args:
+            name: The attribute's name, up to 64 bytes.
+
+        Returns:
+            The field.
+
+        Raises:
+            ValueError: The name is empty, too long or reserved.
+
+        Example:
+            >>> from ferricstore import FlowField
+            >>> FlowField.attribute("plan").eq("pro").operator
+            'eq'
+        """
         return cls("attribute", _metadata_name=name)
 
     @classmethod
     def state_meta(cls, state: str, name: str) -> FlowField:
+        """The field for one state fact. ``FlowFields.state_meta`` is the same.
+
+        Args:
+            state: The state the fact is about.
+            name: The fact's name, up to 64 bytes.
+
+        Returns:
+            The field.
+
+        Raises:
+            ValueError: A name is empty, too long or reserved.
+
+        Example:
+            >>> from ferricstore import FlowField
+            >>> FlowField.state_meta("failed", "reason").eq("timeout").operator
+            'eq'
+        """
         return cls("state_meta", _state=state, _metadata_name=name)
 
     @property
     def selector(self) -> str:
+        """How the field is written in the query text."""
         if self.name == "attribute":
             metadata_name = self._metadata_name
             if metadata_name is None:
@@ -244,6 +375,9 @@ class FlowField:
 
     @property
     def value_kind(self) -> str:
+        """What its values are: ``"integer"``, ``"keyword"`` for text, or ``"dynamic"`` for an
+        attribute or state fact, which can be either.
+        """
         if self.name in _INTEGER_FIELDS:
             return "integer"
         if self.name in _KEYWORD_FIELDS:
@@ -252,20 +386,61 @@ class FlowField:
 
     @property
     def orderable(self) -> bool:
+        """Whether ``asc()`` and ``desc()`` work: for numbers, times and ``event_id``."""
         return self.name in _ORDERABLE_FIELDS and self._metadata_name is None
 
     @property
     def is_time(self) -> bool:
+        """Whether it is a time, for which ``from_to`` works."""
         return self.name in _TIME_FIELDS and self._metadata_name is None
 
     @property
     def is_metadata(self) -> bool:
+        """Whether it is an attribute or a state fact, not a field that every Flow has."""
         return self._metadata_name is not None
 
     def eq(self, value: Any) -> FlowPredicate:
+        """The field is equal to this value.
+
+        The kind counts: the text ``"5"`` is not equal to the number 5. An attribute that is a
+        list matches when one of its items does.
+
+        Args:
+            value: The value, or a :func:`flow_param`.
+
+        Returns:
+            The condition, for ``where``.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> failed = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.state.eq("failed")
+            ... )
+            >>> client.query(failed.return_count()).count
+            0
+        """
         return FlowPredicate(self, "eq", (_operand(value),))
 
     def in_(self, *values: Any) -> FlowPredicate:
+        """The field is equal to one of these values.
+
+        Args:
+            *values: 1 to 20 different values.
+
+        Returns:
+            The condition, for ``where``.
+
+        Raises:
+            ValueError: There are no values or more than 20.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> open_orders = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.state.in_("queued", "running")
+            ... )
+            >>> client.query(open_orders.return_count()).count
+            0
+        """
         if not values:
             raise ValueError("Flow query IN requires at least one value")
         if len(values) > MAX_FLOW_QUERY_IN_VALUES:
@@ -273,28 +448,167 @@ class FlowField:
         return FlowPredicate(self, "in", tuple(_operand(value) for value in values))
 
     def between(self, lower: Any, upper: Any) -> FlowPredicate:
+        """The field is in this range, both ends included.
+
+        There is no "greater than": give a far upper end instead.
+
+        Args:
+            lower: The smallest value.
+            upper: The largest value.
+
+        Returns:
+            The condition, for ``where``.
+
+        Example:
+            Flows that were tried three times or more:
+
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> hard = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.attempts.between(3, 1_000)
+            ... )
+            >>> client.query(hard.return_count()).count
+            0
+        """
         return FlowPredicate(self, "between", (_operand(lower), _operand(upper)))
 
     def from_to(self, lower: Any, upper: Any) -> FlowPredicate:
+        """The time is in this range, the end left out.
+
+        Use it for days and hours: the end of one is the start of the next.
+
+        Args:
+            lower: The first moment, in milliseconds since 1970.
+            upper: The moment after the last one.
+
+        Returns:
+            The condition, for ``where``.
+
+        Raises:
+            ValueError: The field is no time. Use ``between``.
+
+        Example:
+            What was created in the last hour:
+
+            >>> import time
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> client.create("order-1", type="order", partition_key="shop")
+            b'OK'
+            >>> now = int(time.time() * 1000) + 1_000
+            >>> last_hour = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"),
+            ...     FlowFields.created_at_ms.from_to(now - 3_600_000, now),
+            ... )
+            >>> client.query(last_hour.return_count()).count
+            1
+        """
         if not self.is_time:
             raise ValueError("Flow query FROM/TO requires a timestamp field")
         return FlowPredicate(self, "from_to", (_operand(lower), _operand(upper)))
 
     def is_null(self) -> FlowPredicate:
+        """The field is not set, such as ``parent_flow_id`` of a Flow without a parent.
+
+        For an attribute that was never given use ``is_missing``.
+
+        Returns:
+            The condition, for ``where``.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> client.create("order-1", type="order", partition_key="shop")
+            b'OK'
+            >>> without_parent = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.parent_flow_id.is_null()
+            ... )
+            >>> client.query(without_parent.return_count()).count
+            1
+        """
         return FlowPredicate(self, "null")
 
     def is_missing(self) -> FlowPredicate:
+        """The Flow does not have this attribute or state fact.
+
+        Returns:
+            The condition, for ``where``.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> client.create("order-1", type="order", partition_key="shop")
+            b'OK'
+            >>> without_plan = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.attribute("plan").is_missing()
+            ... )
+            >>> client.query(without_plan.return_count()).count
+            1
+        """
         return FlowPredicate(self, "missing")
 
     def asc(self) -> FlowOrder:
+        """Sort by this field, the smallest or oldest first. Flows without it come last.
+
+        Returns:
+            The order, for ``order_by``.
+
+        Raises:
+            ValueError: The field cannot be sorted by.
+
+        Example:
+            >>> from ferricstore import FlowFields
+            >>> FlowFields.created_at_ms.asc().direction
+            'ASC'
+        """
         return FlowOrder(self, "ASC")
 
     def desc(self) -> FlowOrder:
+        """Sort by this field, the largest or newest first. Flows without it come last.
+
+        Returns:
+            The order, for ``order_by``.
+
+        Raises:
+            ValueError: The field cannot be sorted by.
+
+        Example:
+            >>> from ferricstore import FlowFields
+            >>> FlowFields.updated_at_ms.desc().direction
+            'DESC'
+        """
         return FlowOrder(self, "DESC")
 
 
 class FlowFields:
-    """Namespace containing every FQL1 built-in field and safe metadata selectors."""
+    """All fields a query can use.
+
+    Attributes:
+        partition_key: The Flow's partition.
+        run_id: The Flow's id. It comes back as ``id``.
+        event_id: The event's id. Event queries only.
+        type: The Flow's type.
+        state: The state it is in; ``"running"`` while a worker holds it.
+        version: A number that grows with each change.
+        priority: 0, 1 or 2.
+        created_at_ms: When it was created, in milliseconds since 1970.
+        updated_at_ms: When it last changed.
+        next_run_at_ms: When it may be claimed next.
+        lease_deadline_ms: When the worker's lease runs out.
+        attempts: How often work on it was started in its state.
+        run_state: The state a running Flow was claimed from.
+        max_active_ms: How long it may take before the server gives up on it.
+        parent_flow_id: The Flow that started it as a child.
+        root_flow_id: The Flow it all began with.
+        correlation_id: Your own id for what belongs together.
+        attributes: All attributes, to return only.
+        state_metadata: All state facts, to return only.
+        fields: All fields of an event, to return only.
+
+    Example:
+        >>> from ferricstore import FlowFields, FlowQuery
+        >>> running = FlowQuery.runs().where(
+        ...     FlowFields.partition_key.eq("shop"), FlowFields.state.eq("running")
+        ... )
+        >>> client.query(running.return_count()).count
+        0
+    """
 
     partition_key: ClassVar[FlowField] = FlowField("partition_key")
     run_id: ClassVar[FlowField] = FlowField("run_id")
@@ -319,14 +633,74 @@ class FlowFields:
 
     @staticmethod
     def attribute(name: str) -> FlowField:
+        """The field for one attribute.
+
+        Args:
+            name: The attribute's name, up to 64 bytes.
+
+        Returns:
+            The field.
+
+        Raises:
+            ValueError: The name is empty, too long or reserved.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> client.create(
+            ...     "order-1", type="order", partition_key="shop", attributes={"plan": "pro"}
+            ... )
+            b'OK'
+            >>> pro = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"), FlowFields.attribute("plan").eq("pro")
+            ... )
+            >>> client.query(pro.return_count()).count
+            1
+        """
         return FlowField.attribute(name)
 
     @staticmethod
     def state_meta(state: str, name: str) -> FlowField:
+        """The field for one state fact.
+
+        Args:
+            state: The state the fact is about.
+            name: The fact's name, up to 64 bytes.
+
+        Returns:
+            The field.
+
+        Raises:
+            ValueError: A name is empty, too long or reserved.
+
+        Example:
+            >>> from ferricstore import FlowFields, FlowQuery
+            >>> timeouts = FlowQuery.runs().where(
+            ...     FlowFields.partition_key.eq("shop"),
+            ...     FlowFields.state_meta("failed", "reason").eq("timeout"),
+            ... )
+            >>> client.query(timeouts.return_count()).count
+            0
+        """
         return FlowField.state_meta(state, name)
 
     @staticmethod
     def event_field(name: str) -> FlowEventField:
+        """One field of an event, to return in an event query.
+
+        Args:
+            name: The field's name, such as ``"event"`` or ``"state"``.
+
+        Returns:
+            A :class:`FlowEventField`.
+
+        Raises:
+            ValueError: The name is empty, too long or reserved.
+
+        Example:
+            >>> from ferricstore import FlowFields
+            >>> FlowFields.event_field("state").selector
+            "fields['state']"
+        """
         return FlowEventField(name)
 
 
