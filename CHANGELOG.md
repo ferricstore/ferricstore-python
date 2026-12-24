@@ -6,6 +6,8 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.20.0 - 2026-12-24
+
 - Formatted `FlowQueryError.__str__` to include `[code]`, optional source
   `position`, `detail`, and `Hint:` in tracebacks and logs while keeping
   `FlowQueryError.message` as the raw server message.
