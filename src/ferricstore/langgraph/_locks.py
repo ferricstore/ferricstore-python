@@ -1,3 +1,5 @@
+"""Locks that let one writer at a time change a thread or a document."""
+
 from __future__ import annotations
 
 import asyncio
