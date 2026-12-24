@@ -84,6 +84,20 @@ class FlowQueryError(FerricStoreError):
         self.position = position
         self.context = context
 
+    def __str__(self) -> str:
+        header = f"{self.message} [{self.code}]"
+        if self.position is not None:
+            header = (
+                f"{header} (at line {self.position.line}, "
+                f"column {self.position.column}, byte {self.position.byte})"
+            )
+        parts = [header]
+        if self.detail:
+            parts.append(self.detail)
+        if self.hint:
+            parts.append(f"Hint: {self.hint}")
+        return " — ".join(parts)
+
 
 @dataclass(frozen=True, slots=True)
 class FlowExplainCapabilities:

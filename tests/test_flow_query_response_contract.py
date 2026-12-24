@@ -12,7 +12,11 @@ from ferricstore.flow_query_response import (
     decode_flow_query_index_status,
     decode_flow_query_result,
 )
-from ferricstore.flow_query_types import FlowExplainCapabilities
+from ferricstore.flow_query_types import (
+    FlowExplainCapabilities,
+    FlowQueryError,
+    FlowQueryErrorPosition,
+)
 
 
 class EncodeBomb(str):
@@ -522,6 +526,99 @@ def test_diagnostic_unwraps_http_command_errors_while_preserving_the_raw_envelop
     assert error is not None
     assert error.code == "unsupported_field"
     assert error.raw is envelope
+
+
+def test_flow_query_error_str_formats_diagnostics_while_preserving_raw_message() -> None:
+    full = decode_flow_query_error(_diagnostic(), raw=_diagnostic())
+    assert full is not None
+    assert full.message == "unsupported query field"
+    assert str(full) == (
+        "unsupported query field [unsupported_field] "
+        "(at line 1, column 19, byte 18) "
+        "— Use a supported field. "
+        "— Hint: See context.supported_fields."
+    )
+
+    minimal = FlowQueryError(
+        code="unsupported_query_shape",
+        message="unsupported query shape",
+        detail=None,
+        hint=None,
+        retryable=False,
+        safe_to_retry=False,
+        retry_after_ms=0,
+        position=None,
+        context=None,
+        raw={},
+    )
+    assert minimal.message == "unsupported query shape"
+    assert str(minimal) == "unsupported query shape [unsupported_query_shape]"
+
+    empty_optional = FlowQueryError(
+        code="unsupported_query_shape",
+        message="unsupported query shape",
+        detail="",
+        hint="",
+        retryable=False,
+        safe_to_retry=False,
+        retry_after_ms=0,
+        position=None,
+        context=None,
+        raw={},
+    )
+    assert empty_optional.message == "unsupported query shape"
+    assert str(empty_optional) == "unsupported query shape [unsupported_query_shape]"
+
+    with_position = FlowQueryError(
+        code="syntax_error",
+        message="unexpected token",
+        detail=None,
+        hint=None,
+        retryable=False,
+        safe_to_retry=False,
+        retry_after_ms=0,
+        position=FlowQueryErrorPosition(byte=27, line=2, column=5),
+        context=None,
+        raw={},
+    )
+    assert with_position.message == "unexpected token"
+    assert str(with_position) == "unexpected token [syntax_error] (at line 2, column 5, byte 27)"
+
+    with_detail = FlowQueryError(
+        code="unsupported_query_shape",
+        message="unsupported query shape",
+        detail="Collection queries require partition_key equality.",
+        hint=None,
+        retryable=False,
+        safe_to_retry=False,
+        retry_after_ms=0,
+        position=None,
+        context=None,
+        raw={},
+    )
+    assert with_detail.message == "unsupported query shape"
+    assert str(with_detail) == (
+        "unsupported query shape [unsupported_query_shape] "
+        "— Collection queries require partition_key equality."
+    )
+
+    with_hint = FlowQueryError(
+        code="unsupported_query_shape",
+        message="unsupported query shape",
+        detail=None,
+        hint="Add WHERE partition_key = @partition.",
+        retryable=False,
+        safe_to_retry=False,
+        retry_after_ms=0,
+        position=None,
+        context=None,
+        raw={},
+    )
+    assert with_hint.message == "unsupported query shape"
+    assert str(with_hint) == (
+        "unsupported query shape [unsupported_query_shape] "
+        "— Hint: Add WHERE partition_key = @partition."
+    )
 
 
 def test_index_status_decodes_the_stable_v1_surface_and_preserves_raw() -> None:

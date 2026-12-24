@@ -486,7 +486,14 @@ Returns `FlowRecord | None`.
 
 ## `history`
 
-Reads recent history.
+Reads recent durable event history via `FLOW.HISTORY`, supported on both
+FerricStore and `ferricstore2` / embedded nodes. For cursor-paginated event
+reads, use `client.query(...)` with `FROM events`.
+
+> Do not use the deprecated `flow_history()` or `telemetry_flow_query()` /
+> `flow_query()` methods for Flow reads: they send legacy Elixir-only
+> `FERRICSTORE.TELEMETRY` commands and are unsupported on `ferricstore2` /
+> embedded nodes.
 
 ```python
 events = client.history("flow-1", partition_key="tenant-a:order-1", count=100)
@@ -510,8 +517,10 @@ events = client.history(
 
 ## Query Commands
 
-Use parameterized FQL for custom reads. Values belong in `params`, not in the
-query text. Every collection query must select one explicit partition.
+Use parameterized FQL1 (`client.query(...)` / `FLOW.QUERY`) for custom reads.
+Values belong in `params`, not in the query text. Every `FROM runs` collection
+or count query must select exactly one explicit `partition_key = @p` equality
+predicate.
 
 ```python
 import time
@@ -520,7 +529,7 @@ query = """
 FROM runs
 WHERE partition_key = @partition AND type = @type AND state = @state
 ORDER BY updated_at_ms DESC
-LIMIT 100
+LIMIT 25
 RETURN RECORDS
 """
 params = {"partition": "tenant-a", "type": "order", "state": "queued"}
@@ -529,6 +538,65 @@ deadline_ms = int(time.time() * 1000) + 5_000
 result = client.query(query, params, deadline_ms=deadline_ms)
 plan = client.explain(query, params, deadline_ms=deadline_ms)
 indexes = client.query_indexes()
+```
+
+`FROM runs` collection queries accept 1–2 distinct built-in integer `ORDER BY`
+fields with explicit `ASC` or `DESC`: `updated_at_ms`, `created_at_ms`,
+`next_run_at_ms` (not `run_at_ms`), `lease_deadline_ms`, `version`, `priority`,
+`attempts`, and `max_active_ms`.
+
+Copy-paste examples for the remaining FQL1 shapes:
+
+```python
+# Point lookup (partition_key is optional; run_id maps to "id" in returned record maps)
+point = client.query(
+    "FROM runs WHERE run_id = @id AND partition_key = @partition RETURN RECORD",
+    {"id": "order-1", "partition": "tenant-a"},
+)
+
+# Exact count (requires exactly one partition_key = @p equality predicate)
+total = client.query(
+    "FROM runs WHERE partition_key = @partition AND type = @type AND state = @state RETURN COUNT",
+    {"partition": "tenant-a", "type": "order", "state": "queued"},
+)
+
+# Cursor pagination (5-min TTL, bound to query digest, invalidated on restart)
+if result.page is not None and result.page.cursor is not None:
+    next_page = client.query(
+        """
+        FROM runs
+        WHERE partition_key = @partition AND type = @type AND state = @state
+        ORDER BY updated_at_ms DESC
+        LIMIT 25
+        CURSOR @cursor
+        RETURN RECORDS
+        """,
+        {**params, "cursor": result.page.cursor},
+    )
+
+# Attribute and state_meta predicates (never attr.*)
+by_customer = client.query(
+    """
+    FROM runs
+    WHERE partition_key = @partition AND attribute['customer'] = @customer
+    ORDER BY updated_at_ms DESC
+    LIMIT 25
+    RETURN RECORDS
+    """,
+    {"partition": "tenant-a", "customer": "acme"},
+)
+
+# Event history via FQL1 (requires run_id = @id and ORDER BY event_id ASC|DESC)
+events = client.query(
+    """
+    FROM events
+    WHERE run_id = @id AND partition_key = @partition
+    ORDER BY event_id ASC
+    LIMIT 50
+    RETURN RECORDS
+    """,
+    {"id": "order-1", "partition": "tenant-a"},
+)
 ```
 
 `deadline_ms` is optional and is always an absolute Unix timestamp in
@@ -542,6 +610,52 @@ planned explain instead exposes a `capabilities` map with `requested`,
 the typed result represents them as `None` (and `alternatives` as an empty
 tuple). Native compact response negotiation is transparent and does not change
 either public result type.
+
+### Common FQL1 Pitfalls (`unsupported_query_shape`)
+
+> - **Required scope:** `FROM runs ... RETURN RECORDS` and `RETURN COUNT`
+>   require exactly one `partition_key = @p` equality predicate. Point reads
+>   (`RETURN RECORD`) require `run_id = @id` (with optional
+>   `partition_key = @p`) and no `ORDER BY`/`LIMIT`/`CURSOR`. `FROM events`
+>   requires `run_id = @id` (with optional `partition_key = @p`) and
+>   `ORDER BY event_id ASC|DESC LIMIT n RETURN RECORDS`.
+> - **Attribute and state metadata selectors:** use `attribute.<name>` or
+>   `attribute['<name>']` (not `attr.*`), and `state_meta.<state>.<name>` or
+>   `state_meta['<state>']['<name>']`.
+> - **Orderable fields:** `FROM runs` allows 1–2 distinct built-in integer
+>   fields (`updated_at_ms`, `created_at_ms`, `next_run_at_ms` — not
+>   `run_at_ms` — `lease_deadline_ms`, `version`, `priority`, `attempts`,
+>   `max_active_ms`) with explicit `ASC` or `DESC`.
+> - **`LIMIT` and `CURSOR`:** `LIMIT` must be an integer literal `1..=100` (not
+>   `@param`); `CURSOR @cursor` must be a `@param` (5-minute TTL, bound to the
+>   query digest, and invalidated on server restart).
+> - **Range operators:** `FROM ... TO ...` is half-open `[a, b)` on the four
+>   timestamp fields only (`created_at_ms`, `updated_at_ms`, `next_run_at_ms`,
+>   `lease_deadline_ms`); `BETWEEN ... AND ...` is closed `[a, b]`.
+> - **Returned key mapping:** `run_id` in `WHERE`/`RETURN` maps to `"id"` in
+>   returned record maps.
+
+Server-side query diagnostics raise `FlowQueryError`. Its `str(exc)` formats
+the message, `[code]`, optional source position, `detail`, and `Hint:` while
+`exc.message` retains the raw server message:
+
+```python
+from ferricstore import FlowQueryError
+
+try:
+    client.query(
+        "FROM runs WHERE type = @type ORDER BY updated_at_ms DESC LIMIT 25 RETURN RECORDS",
+        {"type": "order"},
+    )
+except FlowQueryError as exc:
+    print(exc)
+    print(exc.code, exc.detail, exc.hint, exc.position)
+```
+
+For Flow queries and history on both FerricStore and `ferricstore2` / embedded
+nodes, always use `client.query(...)` (`FLOW.QUERY`) and `client.history(...)`
+(`FLOW.HISTORY`) rather than the deprecated legacy Elixir telemetry wrappers
+`telemetry_flow_query()` / `flow_query()` / `flow_history()`.
 
 ### Composable queries
 
