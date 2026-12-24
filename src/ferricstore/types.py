@@ -1,3 +1,7 @@
+"""The values the client takes and returns: Flow records, claimed jobs, items for
+batches, and the results of budgets, approvals, effects and locks.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
@@ -48,7 +52,24 @@ if TYPE_CHECKING:
 
 
 class FlowStateMode(str, Enum):
-    """Server scheduling mode for a Flow state."""
+    """How the server hands out the Flows that wait in one state.
+
+    Set it with ``install_policy``, through :class:`FlowStatePolicy`.
+
+    Attributes:
+        PARALLEL: As many at once as there are workers. This is the default.
+        FIFO: One at a time in each partition, in the order in which they came. The
+            next one waits until the one before has left the state. Flows in such a
+            state need a partition and cannot have a priority.
+
+    Example:
+        >>> from ferricstore import FlowStateMode, FlowStatePolicy
+        >>> policy = client.install_policy(
+        ...     "payment", states={"charge": FlowStatePolicy(mode=FlowStateMode.FIFO)}
+        ... )
+        >>> policy.states["charge"]["mode"]
+        'fifo'
+    """
 
     PARALLEL = "parallel"
     FIFO = "fifo"
@@ -62,6 +83,7 @@ def normalize_flow_state_mode(
     *,
     argument: str = "mode",
 ) -> str | None:
+    """Turn a mode given as text or as :class:`FlowStateMode` into the server's word."""
     if value is None:
         return None
     if isinstance(value, FlowStateMode):
@@ -77,10 +99,27 @@ def normalize_flow_state_mode(
 
 @dataclass(frozen=True, slots=True)
 class FlowStatePolicy:
-    """Per-state Flow policy.
+    """The rules for one state of a type, as given to ``install_policy``.
 
-    ``mode`` controls state scheduling. ``FIFO`` is opt-in per state; omitting
-    mode leaves the server default of ``PARALLEL``.
+    Attributes:
+        mode: ``FlowStateMode.FIFO`` works the state one Flow at a time in each
+            partition. Left out, workers take as many at once as they can.
+        retry: How to retry work that failed in this state. The type's own retry policy
+            when left out.
+
+    Example:
+        Charge one customer's payments in order, but send e-mails side by side:
+
+        >>> from ferricstore import FlowStatePolicy, RetryPolicy
+        >>> policy = client.install_policy(
+        ...     "order",
+        ...     states={
+        ...         "charge": FlowStatePolicy.fifo(retry=RetryPolicy(max_retries=5)),
+        ...         "notify": FlowStatePolicy.parallel(),
+        ...     },
+        ... )
+        >>> policy.states["charge"]["retry"]["max_retries"]
+        5
     """
 
     mode: FlowStateMode | str | None = None
@@ -91,10 +130,36 @@ class FlowStatePolicy:
 
     @classmethod
     def fifo(cls, *, retry: RetryPolicy | None = None) -> FlowStatePolicy:
+        """Make a policy that works the state one Flow at a time in each partition.
+
+        Use it where order matters, such as the payments of one account. Flows in the state
+        need a partition and cannot have a priority.
+
+        Args:
+            retry: How to retry work that failed in this state.
+
+        Example:
+            >>> from ferricstore import FlowStatePolicy
+            >>> FlowStatePolicy.fifo().mode
+            <FlowStateMode.FIFO: 'fifo'>
+        """
         return cls(mode=FlowStateMode.FIFO, retry=retry)
 
     @classmethod
     def parallel(cls, *, retry: RetryPolicy | None = None) -> FlowStatePolicy:
+        """Make a policy that works as many Flows at once as there are workers.
+
+        This is how a state behaves without a policy. Use it to take ``fifo`` back, or to
+        give the state its own retry rules.
+
+        Args:
+            retry: How to retry work that failed in this state.
+
+        Example:
+            >>> from ferricstore import FlowStatePolicy, RetryPolicy
+            >>> FlowStatePolicy.parallel(retry=RetryPolicy(max_retries=1)).retry.max_retries
+            1
+        """
         return cls(mode=FlowStateMode.PARALLEL, retry=retry)
 
 
@@ -106,11 +171,50 @@ else:
 
 @dataclass(frozen=True, slots=True)
 class BudgetPolicy:
-    """Workflow-state budget reservation policy.
+    """A spending limit for one state of a workflow, kept for you by the worker.
 
-    ``scope`` may be a string or a callable receiving the workflow context.
-    Automatic enforcement reserves ``amount`` before the handler runs, commits
-    actual usage on success, and releases unused reservation on failure.
+    Give it to ``@workflow.state(..., budget=...)``. The worker sets ``amount`` aside
+    before it calls your handler and spends all of it when the handler returns. When the
+    handler fails, the budget gets it back. When there is not enough left the handler is
+    not called: the Flow is retried, or fails, as the state's ``exception_policy`` says.
+
+    When you know only afterwards what was used, such as the tokens of a model, open the
+    budget in the handler with ``ctx.budget`` and commit the real amount.
+
+    Attributes:
+        scope: The budget's name, or a function that gets the workflow context and
+            returns one, for example a budget for each customer.
+        amount: How much one run uses, in a whole unit of your choice: tokens, cents.
+        limit: How much there is in one window. Needed the first time a budget is used.
+        window_ms: How long a window is, in milliseconds. Needed the first time.
+        usage_key: The name under which the amount is noted with the commit.
+        attribute_prefix: How the names of the attributes begin in which the worker
+            notes the reservation on the Flow.
+
+    Raises:
+        ValueError: ``scope`` is empty, or a number is not above 0.
+
+    Example:
+        Send at most 100 text messages an hour for each customer:
+
+        >>> from ferricstore import BudgetPolicy, WorkflowClient, complete
+        >>> flows = WorkflowClient(client)
+        >>> notify = flows.workflow(type="notify", initial_state="send")
+        >>> budget = BudgetPolicy(
+        ...     scope=lambda ctx: "sms:" + ctx.payload.decode(),
+        ...     amount=1,
+        ...     limit=100,
+        ...     window_ms=3_600_000,
+        ... )
+        >>> @notify.state("send", budget=budget)
+        ... def send(ctx):
+        ...     return complete(result="sent")
+        >>> notify.start("notify-1", payload="ann")
+        b'OK'
+        >>> notify.worker().run_once().applied
+        1
+        >>> client.budget_get("sms:ann").remaining
+        99
     """
 
     scope: str | Callable[[Any], str]
@@ -134,10 +238,36 @@ class BudgetPolicy:
 
 @dataclass(frozen=True, slots=True)
 class BudgetResult:
-    """Typed response for Flow governance budget commands.
+    """A budget, and the reservation you made in it.
 
-    The object is intentionally mapping-compatible for existing code that used
-    raw dict responses, for example ``result["reservation_id"]``.
+    Returned by ``budget_reserve``, ``budget_commit``, ``budget_release`` and
+    ``budget_get``. ``result["remaining"]`` works as well as ``result.remaining``.
+
+    Attributes:
+        scope: The budget's name.
+        limit: How much there is in one window.
+        window_ms: How long a window is, in milliseconds.
+        window_start_ms: When this window began, in milliseconds since 1970.
+        used: How much is spent or set aside in this window.
+        remaining: How much is left in this window.
+        over_budget: Whether more was used than there is. That happens when a commit is
+            larger than its reservation.
+        reservations_count: How many reservations were made in this window.
+        reservation_id: Your reservation: give it to ``budget_commit`` or
+            ``budget_release``.
+        reserved_amount: How much you set aside.
+        actual_amount: How much you committed.
+        status: Your reservation: ``"reserved"``, ``"committed"`` or ``"released"``.
+        usage: The notes you gave with the commit.
+        overage_amount: How much more you committed than you set aside.
+        reserved_at_ms: When you set it aside.
+        settled_at_ms: When you committed or released it.
+        raw: The server's whole answer.
+
+    Example:
+        >>> budget = client.budget_reserve("tokens:ann", 400, limit=1_000, window_ms=60_000)
+        >>> budget.status, budget.remaining
+        ('reserved', 600)
     """
 
     scope: str = ""
@@ -160,6 +290,7 @@ class BudgetResult:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> BudgetResult:
+        """Build a result from the server's answer. The client calls it for you."""
         raw = {_str(key): _normalize_ref_meta(item) for key, item in value.items()}
         usage = raw.get("usage")
         return cls(
@@ -183,6 +314,14 @@ class BudgetResult:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the budget as a dict, for a log line or a JSON answer.
+
+        What the server did not send is left out.
+
+        Example:
+            >>> client.budget_reserve("sms", 1, limit=10, window_ms=1_000).to_dict()["limit"]
+            10
+        """
         data: dict[str, Any] = {
             "scope": self.scope,
             "limit": self.limit,
@@ -210,18 +349,48 @@ class BudgetResult:
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Read one field by name, or ``default`` when it is not there.
+
+        Example:
+            >>> budget = client.budget_reserve("sms", 1, limit=10, window_ms=1_000)
+            >>> budget.get("remaining", 0)
+            9
+        """
         return self.to_dict().get(key, default)
 
     def items(self) -> Iterator[tuple[str, Any]]:
+        """Go through the fields as ``(name, value)`` pairs.
+
+        Example:
+            >>> budget = client.budget_reserve("sms", 1, limit=10, window_ms=1_000)
+            >>> dict(budget.items())["used"]
+            1
+        """
         return iter(self.to_dict().items())
 
 
 @dataclass(frozen=True, slots=True)
 class PubSubMessage:
-    """Typed native Pub/Sub event delivered by ``PubSubSession``.
+    """A message that arrived on a channel you subscribed to.
 
-    ``message`` is decoded by the client codec by default. Use
-    ``get_message(decode=False)`` when the application wants the raw bytes.
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        kind: ``"message"``, or ``"pmessage"`` when it came through a pattern.
+            ``"event"`` for anything else the server sent.
+        channel: The channel it was sent to.
+        message: What was sent, run through the client's codec, or the bytes with
+            ``decode=False``.
+        pattern: The pattern that matched, for ``"pmessage"``.
+        raw: The server's whole answer.
+
+    Example:
+        Tell open browser pages that an order changed::
+
+            with client.pubsub() as session:
+                session.subscribe("orders")
+                for event in session.listen():
+                    push_to_browser(event.channel, event.message)
     """
 
     kind: str
@@ -237,6 +406,7 @@ class PubSubMessage:
         *,
         decode: Callable[[Any], Any] | None = None,
     ) -> PubSubMessage:
+        """Build a message from what the server sent. The session calls it for you."""
         if isinstance(value, (list, tuple)) and value:
             kind = _str(value[0], "event")
             if kind in ("message", "smessage") and len(value) >= 3:
@@ -281,6 +451,14 @@ class PubSubMessage:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the message as a dict with ``kind``, ``channel``, ``message`` and, when there
+        is one, ``pattern``.
+
+        Example:
+            >>> from ferricstore import PubSubMessage
+            >>> PubSubMessage("message", "orders", b"order-7 paid").to_dict()
+            {'kind': 'message', 'channel': 'orders', 'message': b'order-7 paid'}
+        """
         data = {
             "kind": self.kind,
             "channel": self.channel,
@@ -294,15 +472,81 @@ class PubSubMessage:
         return self.to_dict()[key]
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Read one field by name, or ``default`` when it is not there.
+
+        Example:
+            >>> from ferricstore import PubSubMessage
+            >>> PubSubMessage("message", "orders", b"order-7 paid").get("pattern", "none")
+            'none'
+        """
         return self.to_dict().get(key, default)
 
     def items(self) -> Iterator[tuple[str, Any]]:
+        """Go through the fields as ``(name, value)`` pairs.
+
+        Example:
+            >>> from ferricstore import PubSubMessage
+            >>> dict(PubSubMessage("message", "orders", b"order-7 paid").items())["channel"]
+            'orders'
+        """
         return iter(self.to_dict().items())
 
 
 @dataclass(frozen=True, slots=True)
 class EffectResult(_MappingResult):
-    """Typed response for Flow effect governance commands."""
+    """An effect as the server recorded it: something done outside, such as a charge.
+
+    Returned by ``effect_reserve``, ``effect_confirm``, ``effect_fail``,
+    ``effect_compensate`` and ``effect_get``.
+
+    It reads like an object (``result.status``) and like the dict the server sent
+    (``result["status"]``).
+
+    Attributes:
+        id: Empty with the current servers: an effect is found by its Flow and
+            ``effect_key``.
+        flow_id: The Flow it belongs to.
+        partition_key: The Flow's partition.
+        flow_type: The Flow's type. In the dict it is ``"type"``.
+        state: The state the Flow was in.
+        effect_key: The effect's name in this Flow, such as ``"charge"``.
+        effect_type: What kind it is, such as ``"payment"``.
+        status: ``"reserved"``, ``"confirmed"``, ``"failed"`` or ``"compensated"``.
+        decision: What this call did: ``"reserved"`` means go ahead,
+            ``"already_reserved"`` means somebody was here before, so look at
+            ``status``.
+        scope: The policy scope it was checked against, when the server says it.
+        external_id: What the other system calls it, such as the charge's id.
+        error: Why it failed.
+        reason: Why it was undone.
+        operation_digest: The hash of what was to be done.
+        idempotency_key: The key you gave the other system.
+        policy_hash: The policy it was checked against.
+        policy_version: That policy's version.
+        latency_ms: How long the other system took, when you said so.
+        created_at_ms: When it was reserved, in milliseconds since 1970.
+        updated_at_ms: When it last changed.
+        reserved_at_ms: When it was reserved.
+        confirmed_at_ms: When it was confirmed.
+        failed_at_ms: When it failed.
+        compensated_at_ms: When it was undone.
+        raw: The server's whole answer.
+
+    Example:
+        Charge a card once, also when the worker runs again after a crash::
+
+            effect = client.effect_reserve(
+                job.id,
+                "charge",
+                "payment",
+                operation_digest=digest,
+                idempotency_key=f"charge:{job.id}",
+                **lease,
+            )
+            if effect.decision == "reserved":
+                charge = stripe.charge(amount, idempotency_key=effect.idempotency_key)
+                client.effect_confirm(job.id, "charge", external_id=charge.id, **lease)
+    """
 
     id: str = ""
     flow_id: str = ""
@@ -332,6 +576,7 @@ class EffectResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> EffectResult:
+        """Build a result from the server's answer. The client calls it for you."""
         raw = _raw_map(value)
         status = _str(raw.get("status"))
         created_at_ms = _optional_int(raw.get("created_at_ms"))
@@ -377,7 +622,37 @@ class EffectResult(_MappingResult):
 
 @dataclass(frozen=True, slots=True)
 class ApprovalResult(_MappingResult):
-    """Typed response for Flow approval commands."""
+    """A question for a person, and the answer.
+
+    Returned by ``approval_request``, ``approval_approve``, ``approval_reject``,
+    ``approval_get`` and ``approval_list``.
+
+    It reads like an object (``result.status``) and like the dict the server sent
+    (``result["status"]``).
+
+    Attributes:
+        id: The approval's id.
+        flow_id: The Flow that asks.
+        scope: What it is about, such as ``"refunds"``.
+        status: ``"pending"``, ``"approved"``, ``"rejected"`` or ``"expired"``.
+        reason: Why the Flow asks.
+        requested_by: Who asks.
+        approver: Who answered. In the dict it is ``"decided_by"``.
+        decision_reason: What they said.
+        assignees: Who may answer. A note for your screen: the server does not check it.
+        policy_hash: Your note on the rule that made you ask.
+        policy_version: Your note on that rule's version.
+        requested_at_ms: When it was asked, in milliseconds since 1970.
+        decided_at_ms: When it was answered.
+        expires_at_ms: When it is too late to answer.
+        raw: The server's whole answer.
+
+    Example:
+        >>> ask = client.approval_request("refund-7", flow_id="order-7", scope="refunds")
+        >>> answer = client.approval_approve("refund-7", approver="ann", reason="broken lamp")
+        >>> answer.status, answer.approver, answer.decision_reason
+        ('approved', 'ann', 'broken lamp')
+    """
 
     id: str = ""
     flow_id: str = ""
@@ -397,6 +672,7 @@ class ApprovalResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ApprovalResult:
+        """Build a result from the server's answer. The client calls it for you."""
         raw = _raw_map(value)
         assignees = raw.get("assignees")
         return cls(
@@ -419,14 +695,52 @@ class ApprovalResult(_MappingResult):
 
     @property
     def decided_by(self) -> str | None:
-        """KV-native alias for ``approver``."""
+        """Who answered: the same as ``approver``, under the server's name."""
 
         return self.approver
 
 
 @dataclass(frozen=True, slots=True)
 class CircuitBreakerStatus(_MappingResult):
-    """Typed response for Flow circuit breaker governance commands."""
+    """Whether workers may call one service now, and the rules for that.
+
+    Returned by ``circuit_open``, ``circuit_close`` and ``circuit_get``.
+
+    It reads like an object (``result.status``) and like the dict the server sent
+    (``result["status"]``).
+
+    Attributes:
+        scope: The service, such as ``"stripe"``.
+        status: ``"open"`` means do not call it, ``"half_open"`` means a few workers may
+            try, ``"closed"`` means all is well.
+        failure_threshold: Your rule: how many failures open it.
+        open_ms: How long it stays open before a worker may try again, in milliseconds.
+        opened_at_ms: When it was opened, in milliseconds since 1970.
+        failures: How many failures were counted.
+        failure_count: The same number under its newer name.
+        window_ms: Your rule: count failures over this time.
+        min_calls: Your rule: do not open before this many calls.
+        failure_rate_pct: Your rule: open at this share of failures, in percent.
+        latency_threshold_ms: Your rule: a slower answer counts as a failure.
+        error_classes: Your rule: only these kinds of error count.
+        half_open_max_probes: How many workers may try at once while it is half open.
+        half_open_success_threshold: How many tries must work to close it.
+        half_open_in_flight: How many are trying now.
+        half_open_successes: How many of them have worked.
+        half_open_started_at_ms: When the tries began.
+        last_failure_ms: When the last failure was counted.
+        last_success_ms: When the last success was counted.
+        updated_at_ms: When it last changed.
+        events: What happened to it lately, oldest first.
+        event_count: How many events there are.
+        retry_after_ms: How long to wait before the next try, when the server says it.
+        raw: The server's whole answer.
+
+    Example:
+        >>> circuit = client.circuit_open("stripe", open_ms=60_000)
+        >>> circuit.status
+        'open'
+    """
 
     scope: str = ""
     status: str = ""
@@ -455,6 +769,7 @@ class CircuitBreakerStatus(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> CircuitBreakerStatus:
+        """Build a status from the server's answer. The client calls it for you."""
         raw = _raw_map(value)
         return cls(
             scope=_str(raw.get("scope")),
@@ -488,7 +803,27 @@ class CircuitBreakerStatus(_MappingResult):
 
 @dataclass(frozen=True, slots=True)
 class GovernanceOverview(_MappingResult):
-    """Typed response for Flow governance overview commands."""
+    """Everything an operator wants on one screen. Returned by ``governance_overview``.
+
+    It reads like an object (``result.status``) and like the dict the server sent
+    (``result["status"]``).
+
+    Attributes:
+        counts: How many there are of each kind, among them ``"pending_approvals"`` and
+            ``"open_circuits"``.
+        approvals: The approvals.
+        budgets: The budgets and what is left in them.
+        limits: The limits, as the server sent them.
+        circuits: The circuits.
+        effects: The effects, when the server sends them. The current ones do not: use
+            ``governance_ledger``.
+        raw: The server's whole answer.
+
+    Example:
+        >>> ask = client.approval_request("refund-7", flow_id="order-7", scope="refunds")
+        >>> client.governance_overview().counts["pending_approvals"]
+        1
+    """
 
     counts: dict[str, Any] | None = None
     approvals: list[ApprovalResult] | None = None
@@ -500,6 +835,7 @@ class GovernanceOverview(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> GovernanceOverview:
+        """Build an overview from the server's answer. The client calls it for you."""
         raw = _raw_map(value)
         approvals = raw.get("approvals")
         budgets = raw.get("budgets")
@@ -534,6 +870,29 @@ class GovernanceOverview(_MappingResult):
 
 @dataclass(frozen=True, slots=True)
 class ChildSpec:
+    """One child to start with ``spawn_children``.
+
+    Attributes:
+        id: The child's id. Make it from the parent's id, so that a retry names the same
+            child.
+        type: The child's type: the workers of this type will do it.
+        payload: The child's input, run through the client's codec.
+        partition_key: The child's partition. The parent's when left out. Give it for
+            all children or for none.
+        values: Named values to store beside the payload, run through the client's
+            codec. They win over the values given for the whole batch.
+        value_refs: Named values given by reference (name to ``ref``).
+        attributes: Facts to filter by later, up to 16.
+        max_active_ms: Give up on the child this many milliseconds after it was
+            created. ``"infinity"`` never gives up.
+
+    Example:
+        >>> from ferricstore import ChildSpec
+        >>> scenes = [ChildSpec(f"video-7:scene-{n}", "encode-scene", f"{n}.mov") for n in (1, 2)]
+        >>> [scene.id for scene in scenes]
+        ['video-7:scene-1', 'video-7:scene-2']
+    """
+
     id: str
     type: str
     payload: Any = None
@@ -549,6 +908,30 @@ class ChildSpec:
 
 @dataclass(frozen=True, slots=True)
 class CreateItem:
+    """One Flow of a batch, for ``create_many`` and ``enqueue_many``.
+
+    Attributes:
+        id: The Flow's id.
+        payload: Its input, run through the client's codec.
+        partition_key: Its partition. ``enqueue_many`` takes it from here;
+            ``create_many`` takes it from the call.
+        values: Named values to store beside the payload, run through the client's
+            codec. They win over the values given for the whole batch.
+        value_refs: Named values given by reference (name to ``ref``).
+        attributes: Facts to filter by later, up to 16.
+        state_meta: Facts about the state it starts in, up to 16.
+        max_active_ms: Give up on it this many milliseconds after it was created.
+            ``"infinity"`` never gives up.
+
+    Example:
+        Queue one e-mail for each customer in a single request:
+
+        >>> from ferricstore import CreateItem
+        >>> mails = [CreateItem(f"welcome:{name}", name) for name in ("ann", "bob")]
+        >>> client.enqueue_many(mails, type="welcome")
+        [b'OK', b'OK']
+    """
+
     id: str
     payload: Any = None
     partition_key: PartitionKey | None = None
@@ -564,6 +947,37 @@ class CreateItem:
 
 @dataclass(frozen=True, slots=True)
 class ClaimedFlow:
+    """A Flow a worker has just taken. ``claim_flows`` and push subscriptions return it.
+
+    It carries what you need to finish the Flow: give ``lease_token``,
+    ``fencing_token`` and ``partition_key`` back with ``complete``, ``retry`` or
+    ``fail``. ``ClaimedItem`` is another name for this class.
+
+    Attributes:
+        id: The Flow.
+        lease_token: Proves that you hold it. Another claim gets another token.
+        fencing_token: A number that grows with every claim. Hand it to other systems
+            that can refuse an older one.
+        partition_key: The partition the server keeps it in.
+        type: Empty unless the claim returned whole records.
+        state: Always ``"running"`` for a claimed Flow.
+        run_state: The state it was claimed from. Only with ``include_state=True``.
+        payload: The Flow's input, or ``None`` when it was left out.
+        attributes: The Flow's attributes. Only with ``include_attributes=True``.
+
+    Example:
+        >>> client.create("order-1", type="order", payload="3 books")
+        b'OK'
+        >>> [job] = client.claim_flows("order", worker="w1")
+        >>> client.complete(
+        ...     job.id,
+        ...     lease_token=job.lease_token,
+        ...     fencing_token=job.fencing_token,
+        ...     partition_key=job.partition_key,
+        ... )
+        b'OK'
+    """
+
     id: str
     lease_token: bytes
     fencing_token: int
@@ -576,6 +990,7 @@ class ClaimedFlow:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> ClaimedFlow:
+        """Build a job from one row of the server's answer. The client calls it for you."""
         if isinstance(value, (list, tuple)):
             raw_id = value[0]
             raw_partition = value[1]
@@ -634,6 +1049,7 @@ class ClaimedFlow:
 
     @classmethod
     def from_compact_rows(cls, values: list[Any]) -> list[ClaimedFlow]:
+        """Build jobs from all rows of the server's answer. The client calls it for you."""
         items: list[ClaimedFlow] = []
         append = items.append
 
@@ -692,6 +1108,28 @@ ClaimedItem = ClaimedFlow
 
 @dataclass(frozen=True, slots=True)
 class FencedItem:
+    """One Flow to finish or move in a batch, with the proof that you hold it.
+
+    For ``complete_many``, ``retry_many``, ``fail_many``, ``transition_many`` and
+    ``cancel_many``. ``complete_jobs`` takes claimed jobs as they are.
+
+    Attributes:
+        id: The Flow.
+        fencing_token: The fencing token its claim gave you.
+        lease_token: The token its claim gave you. ``cancel_many`` works without it for
+            Flows nobody holds.
+        partition_key: Its partition, when the batch spans several.
+
+    Example:
+        >>> from ferricstore import FencedItem
+        >>> client.create("order-1", type="order", partition_key="shop")
+        b'OK'
+        >>> jobs = client.claim_flows("order", worker="w1", partition_key="shop")
+        >>> done = [FencedItem(job.id, job.fencing_token, job.lease_token) for job in jobs]
+        >>> client.complete_many("shop", done)
+        b'OK'
+    """
+
     id: str
     fencing_token: int
     lease_token: bytes | None = None
@@ -700,6 +1138,23 @@ class FencedItem:
 
 @dataclass(frozen=True, slots=True)
 class RateLimitResult:
+    """The answer of ``ratelimit_add``: go ahead, or wait.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        status: ``"allowed"`` or ``"denied"``.
+        count: How much was used in the window, this call included when it was allowed.
+        remaining: How much is left.
+        reset_ms: In how many milliseconds the window starts anew.
+
+    Example:
+        >>> from ferricstore import RateLimitResult
+        >>> answer = RateLimitResult("denied", count=100, remaining=0, reset_ms=850)
+        >>> f"try again in {answer.reset_ms} ms" if not answer.allowed else "welcome"
+        'try again in 850 ms'
+    """
+
     status: str
     count: int
     remaining: int
@@ -707,10 +1162,12 @@ class RateLimitResult:
 
     @property
     def allowed(self) -> bool:
+        """Whether you may go ahead."""
         return self.status == "allowed"
 
     @classmethod
     def from_resp(cls, value: list[Any] | tuple[Any, ...]) -> RateLimitResult:
+        """Build a result from the server's answer. The client calls it for you."""
         return cls(
             status=_str(value[0]),
             count=_int(value[1]),
@@ -721,6 +1178,28 @@ class RateLimitResult:
 
 @dataclass(frozen=True, slots=True)
 class KeyInfo:
+    """What the server knows about one key. Returned by ``key_info``.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        type: ``"string"``, ``"hash"``, ``"list"``, ``"set"``, ``"zset"``, ``"stream"``
+            or ``"none"`` when there is no such key.
+        value_size: Its size in bytes.
+        ttl_ms: How long it still lives, in milliseconds. ``-1`` for ever, ``-2`` when
+            there is no such key.
+        hot_cache_status: ``"hot"`` when the value is in memory, ``"cold"`` when the
+            next read goes to disk.
+        last_write_shard: The part of the server that keeps it.
+        raw: The server's whole answer.
+
+    Example:
+        Find out why a key is slow to read::
+
+            info = client.key_info("report:2026")
+            print(info.value_size, info.hot_cache_status)
+    """
+
     type: str
     value_size: int
     ttl_ms: int
@@ -730,6 +1209,7 @@ class KeyInfo:
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> KeyInfo:
+        """Build the info from the server's answer. The client calls it for you."""
         if isinstance(value, dict):
             raw = {_str(key): item for key, item in value.items()}
         else:
@@ -750,6 +1230,28 @@ class KeyInfo:
 
 @dataclass(frozen=True, slots=True)
 class FetchOrComputeResult:
+    """The answer of ``fetch_or_compute``: a cached value, or the order to make it.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        status: ``"hit"`` or ``"compute"``.
+        value: The cached value, for a hit.
+        hint: The hint you gave with the call, for a compute.
+        ownership_token: Proves that computing it is your job. Give it to
+            ``fetch_or_compute_result`` or ``fetch_or_compute_error``.
+
+    Example:
+        Let one process build a report while the others wait for it::
+
+            found = client.fetch_or_compute("report:today", ttl_ms=60_000)
+            if found.should_compute:
+                report = build_report()
+                client.fetch_or_compute_result(
+                    "report:today", found.ownership_token, report, ttl_ms=60_000
+                )
+    """
+
     status: str
     value: Any = None
     hint: Any = None
@@ -757,10 +1259,12 @@ class FetchOrComputeResult:
 
     @property
     def hit(self) -> bool:
+        """Whether ``value`` holds the cached value."""
         return self.status == "hit"
 
     @property
     def should_compute(self) -> bool:
+        """Whether it is your job to make the value and store it."""
         return self.status == "compute"
 
     @classmethod
@@ -770,6 +1274,7 @@ class FetchOrComputeResult:
         *,
         decode: Callable[[Any], Any],
     ) -> FetchOrComputeResult:
+        """Build a result from the server's answer. The client calls it for you."""
         if not isinstance(value, (list, tuple)) or not value:
             raise FerricStoreError("FETCH_OR_COMPUTE returned an invalid response", raw=value)
         status = _str(value[0])
@@ -788,6 +1293,50 @@ class FetchOrComputeResult:
 
 @dataclass(frozen=True, slots=True)
 class FlowRecord:
+    """A Flow as the server keeps it. Returned by ``get``, the lists, and every call with
+    ``return_record=True``.
+
+    Attributes:
+        id: The Flow's id.
+        type: Its type.
+        state: The state it is in.
+        partition_key: The partition the server keeps it in. For a Flow created without
+            one this is a name the server made up.
+        run_state: While a worker holds it: the state it was claimed from.
+        payload: Its input, when the call returns it: a claim does, ``get`` does not.
+        lease_token: The token of the worker that holds it, else empty.
+        fencing_token: A number that grows with every claim.
+        version: How often it was changed.
+        parent_flow_id: The Flow that started it.
+        root_flow_id: The Flow its family began with; itself when it has no parent.
+        correlation_id: Your id for everything that belongs to one request.
+        attributes: Facts to filter by.
+        state_meta: Facts about its states, by state.
+        indexed_state_meta: The one state fact that ``search`` can filter by, from the
+            type's policy.
+        value_refs: Its named values by reference: ``value_refs["address"]["ref"]``.
+        values: The named values you asked for.
+        value_sizes: The sizes of values the server left out. The current servers send
+            nothing here.
+        value_omitted: The values the server left out. The current servers send nothing
+            here.
+        value_missing: The values you asked for that are not there. The current servers
+            send nothing here: look for the name in ``values``.
+        max_active_ms: How long it may take in all, from when it was created.
+        result: What it was completed with, when the call returns it.
+        error: What it failed with, when the call returns it.
+        raw: The server's whole answer with ``bytes`` keys. Fields without an attribute
+            of their own are only here, such as ``raw[b"attempts"]``,
+            ``raw[b"next_run_at_ms"]`` and ``raw[b"result_ref"]``.
+
+    Example:
+        >>> client.create("order-1", type="order", attributes={"region": "eu"})
+        b'OK'
+        >>> flow = client.get("order-1")
+        >>> flow.state, flow.attributes["region"], flow.raw[b"attempts"]
+        ('queued', 'eu', 0)
+    """
+
     id: str
     type: str
     state: str
@@ -815,28 +1364,32 @@ class FlowRecord:
 
     @property
     def failure_reason(self) -> str | None:
+        """The ``reason`` of an error the server made itself, such as ``"max_active_ms"``.
+
+        ``None`` for an error a worker gave, and whenever ``error`` was not returned.
+        """
         if isinstance(self.error, dict):
             return _optional_str(self.error.get("reason"))
         return None
 
     @property
     def releases(self) -> int:
-        """How often workers handed the Flow back since it last moved on."""
+        """How often workers handed the Flow back with ``release`` since it last moved on."""
         return _optional_int(_get(self.raw or {}, "releases")) or 0
 
     @property
     def payload_ref(self) -> str | None:
-        """Where a payload too large to return inline is, for ``value_mget``."""
+        """Where to read a payload the server kept apart: give it to ``value_mget``."""
         return _optional_str(_get(self.raw or {}, "payload_ref"))
 
     @property
     def payload_size(self) -> int | None:
-        """The payload's size in bytes, when the read reported it."""
+        """The payload's size in bytes, or ``None`` when the call did not return it."""
         return _optional_int(_get(self.raw or {}, "payload_size"))
 
     @property
     def payload_omitted(self) -> bool:
-        """Whether the read left the payload out: above 64 KiB, or ``payload_max_bytes``."""
+        """Whether the server left the payload out because it was too large."""
         return _get(self.raw or {}, "payload_omitted") in (True, "true", b"true")
 
     @classmethod
@@ -846,6 +1399,7 @@ class FlowRecord:
         payload: Any = None,
         values: dict[str, Any] | None = None,
     ) -> FlowRecord:
+        """Build a record from the server's answer. The client calls it for you."""
         return cls(
             id=_str(_get(value, "id")),
             type=_str(_get(value, "type")),

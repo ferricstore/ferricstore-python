@@ -1,3 +1,5 @@
+"""The errors the SDK raises, and what to do about each."""
+
 from __future__ import annotations
 
 import re
@@ -19,7 +21,38 @@ class _RetryMetadata(TypedDict):
 
 
 class FerricStoreError(RuntimeError):
-    """Raised when FerricStore returns an error or an SDK invariant fails."""
+    """The server refused a request, or the SDK found something wrong with it.
+
+    Every error of the SDK is a subclass, so ``except FerricStoreError`` catches them all.
+    A refusal without a class of its own comes as this one.
+
+    Args:
+        message: What went wrong.
+        raw: What the server sent, or the original exception.
+        retryable: Whether the server says that a later try may work.
+        safe_to_retry: Whether the server says that nothing was done.
+        retry_after_ms: How long the server asks you to wait.
+
+    Attributes:
+        code: A short, stable name for the kind of error, for logs and metrics.
+        message: The server's text. It may change between releases: decide by the class,
+            not by the text.
+        raw: What the server sent. A governance refusal has its reason in
+            ``raw[b"code"]``.
+        retryable: ``True`` when a later try may work, ``None`` when the server did not
+            say.
+        safe_to_retry: ``True`` when nothing was done, so that sending the same request
+            again cannot do it twice.
+        retry_after_ms: How long to wait before that, in milliseconds.
+
+    Example:
+        >>> from ferricstore import FerricStoreError
+        >>> try:
+        ...     client.cancel("order-404", fencing_token=0)
+        ... except FerricStoreError as error:
+        ...     print(error.code, error.safe_to_retry)
+        flow_not_found False
+    """
 
     code = "ferricstore_error"
 
@@ -41,19 +74,88 @@ class FerricStoreError(RuntimeError):
 
 
 class FlowNotFoundError(FerricStoreError):
+    """There is no such Flow, schedule, approval or budget reservation.
+
+    Check the ``partition_key``: a Flow created with one is only found with the same one.
+    A Flow is also gone once its retention is over, 7 days after it ended unless the
+    policy says otherwise.
+
+    Example:
+        >>> from ferricstore import FlowNotFoundError
+        >>> try:
+        ...     client.cancel("order-404", fencing_token=0)
+        ... except FlowNotFoundError:
+        ...     print("nothing to cancel")
+        nothing to cancel
+    """
+
     code = "flow_not_found"
 
 
 class FlowWrongStateError(FerricStoreError):
+    """The Flow is not in the state you said it was in.
+
+    Somebody else moved it. Read it with ``get`` and decide again; do not repeat the call.
+
+    Example:
+        >>> from ferricstore import FlowWrongStateError
+        >>> client.create("order-1", type="order")
+        b'OK'
+        >>> [job] = client.claim_flows("order", worker="w1")
+        >>> try:
+        ...     client.transition(
+        ...         job.id,
+        ...         from_state="paid",
+        ...         to_state="shipped",
+        ...         lease_token=job.lease_token,
+        ...         fencing_token=job.fencing_token,
+        ...         partition_key=job.partition_key,
+        ...     )
+        ... except FlowWrongStateError:
+        ...     print("the order is not paid yet")
+        the order is not paid yet
+    """
+
     code = "flow_wrong_state"
 
 
 class StaleLeaseError(FerricStoreError):
+    """You no longer hold the Flow: your lease ran out and another worker has it.
+
+    Stop working on it and do not repeat the call: the other worker does the work now.
+    When this happens often, ``lease_ms`` is shorter than the work takes. Raise it, or
+    call ``extend_lease`` while you work.
+
+    Example:
+        Leave quietly when another worker took over::
+
+            try:
+                client.complete(job.id, lease_token=job.lease_token,
+                fencing_token=job.fencing_token)
+            except StaleLeaseError:
+                log.info("lost %s to another worker", job.id)
+    """
+
     code = "stale_lease"
 
 
 class StalePolicyGenerationError(FerricStoreError):
-    """A policy compare-and-swap used an obsolete generation."""
+    """Somebody changed the policy after you read it, so your change was not written.
+
+    Read it again with ``policy_get``, make your change on what you find, and send it with
+    the new ``generation``.
+
+    Example:
+        >>> from ferricstore import RetryPolicy, StalePolicyGenerationError
+        >>> policy = client.install_policy("order", retry=RetryPolicy())
+        >>> try:
+        ...     client.install_policy(
+        ...         "order", retry=RetryPolicy(max_retries=9), expected_generation=41
+        ...     )
+        ... except StalePolicyGenerationError:
+        ...     print("read the policy again")
+        read the policy again
+    """
 
     code = "stale_policy_generation"
 
@@ -67,11 +169,47 @@ class StalePolicyGenerationError(FerricStoreError):
 
 
 class FlowAlreadyExistsError(FerricStoreError):
+    """There is a Flow with this id already.
+
+    Often that is good news: the order was queued by your first try, whose answer got
+    lost. ``create(..., idempotent=True)`` accepts that case without an error. An effect
+    key that was used with another ``operation_digest`` and an approval id that is taken
+    raise this too.
+
+    Example:
+        >>> from ferricstore import FlowAlreadyExistsError
+        >>> client.create("order-1", type="order")
+        b'OK'
+        >>> try:
+        ...     client.create("order-1", type="order")
+        ... except FlowAlreadyExistsError:
+        ...     print("already queued")
+        already queued
+    """
+
     code = "flow_already_exists"
 
 
 class EffectAlreadyReservedError(FerricStoreError):
-    """Raised instead of replaying an external effect with an existing reservation."""
+    """A handler ran again and found that its outside call may already have been made.
+
+    ``ctx.effect(...).call(...)`` raises it instead of calling twice. Ask the other
+    system what happened, or give ``replay=`` a function that returns the first result.
+
+    Args:
+        reservation: The effect as the server has it.
+
+    Attributes:
+        reservation: The effect: look at its ``status`` and ``external_id``.
+
+    Example:
+        Look up the charge an earlier run made::
+
+            try:
+                ctx.effect("charge", "payment", idempotency_key=key).call(charge_card)
+            except EffectAlreadyReservedError as error:
+                charge = stripe.find(idempotency_key=error.reservation.idempotency_key)
+    """
 
     code = "effect_already_reserved"
 
@@ -84,19 +222,77 @@ class EffectAlreadyReservedError(FerricStoreError):
 
 
 class LockHeldError(FerricStoreError):
+    """Another owner holds the lock.
+
+    Wait and try again, or leave the work to the owner. Locks need the FerricStore
+    (Elixir) server; ferricstore2 has only Flows.
+
+    Example:
+        Let one machine build the nightly report::
+
+            try:
+                client.lock("report:nightly", owner="web-1", ttl_ms=60_000)
+            except LockHeldError:
+                return  # another machine is at it
+    """
+
     code = "lock_held"
 
 
 class LockNotOwnedError(FerricStoreError):
+    """You do not hold the lock you wanted to release or extend.
+
+    It ran out and may belong to somebody else by now. Stop the work it protected. Locks
+    need the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Example:
+        Stop when the lock was lost on the way::
+
+            try:
+                client.extend_lock("report:nightly", owner="web-1", ttl_ms=60_000)
+            except LockNotOwnedError:
+                raise SystemExit("lost the lock, another machine builds the report")
+    """
+
     code = "lock_not_owned"
 
 
 class InvalidCommandError(FerricStoreError):
+    """A command was written wrong: an argument is missing, or there is one too many.
+
+    Correct the call. The same call never works on a later try.
+
+    Example:
+        >>> from ferricstore import InvalidCommandError
+        >>> try:
+        ...     client.command("FLOW.GET")
+        ... except InvalidCommandError as error:
+        ...     print(error)
+        FLOW.GET is missing argument 1
+    """
+
     code = "invalid_command"
 
 
 class RequestOutcomeUnknownError(FerricStoreError):
-    """A mutation may have reached the server, so replay is unsafe."""
+    """The connection was lost before the answer came. The server may have done it or not.
+
+    Do not send the request again blindly. Look first: ``get`` the Flow, or repeat the call
+    in a form that is safe to repeat, such as ``create(..., idempotent=True)``. The SDK
+    never retries by itself in this case.
+
+    Args:
+        message: What went wrong.
+        raw: The original exception.
+
+    Example:
+        Queue an order exactly once over a bad network::
+
+            try:
+                client.create("order-7", type="order", payload=order)
+            except RequestOutcomeUnknownError:
+                client.create("order-7", type="order", payload=order, idempotent=True)
+    """
 
     code = "request_outcome_unknown"
 
@@ -110,6 +306,31 @@ class RequestOutcomeUnknownError(FerricStoreError):
 
 
 class OverloadedError(FerricStoreError):
+    """The server is too busy to take the request, and did not do it.
+
+    Wait ``retry_after_ms`` and try again. Creating Flows does that by itself, as the
+    client's :class:`BackpressurePolicy` says; this error means it gave up.
+
+    Args:
+        message: What went wrong.
+        raw: What the server sent.
+        retry_after_ms: How long the server asks you to wait.
+        reason: What it is short of.
+        retryable: Whether the server says that a later try may work.
+        safe_to_retry: Whether the server says that nothing was done.
+
+    Attributes:
+        reason: What the server is short of, when it says so.
+
+    Example:
+        Tell a web client when to come back::
+
+            try:
+                client.create("order-7", type="order")
+            except OverloadedError as error:
+                return Response(status=503, headers={"Retry-After": seconds(error.retry_after_ms)})
+    """
+
     code = "overloaded"
 
     def __init__(
@@ -133,7 +354,30 @@ class OverloadedError(FerricStoreError):
 
 
 class HttpError(FerricStoreError):
-    """Raised when a FerricStore HTTP endpoint rejects a request."""
+    """An ``http://`` or ``https://`` server refused a request.
+
+    Args:
+        message: What went wrong.
+        status_code: The HTTP status.
+        error_code: The server's name for the error.
+        raw: The body of the answer.
+        retryable: Whether the server says that a later try may work.
+        safe_to_retry: Whether the server says that nothing was done.
+        retry_after_ms: How long the server asks you to wait.
+
+    Attributes:
+        status_code: The HTTP status, such as 401 for a wrong password, or ``None`` when
+            no answer came.
+        error_code: The server's name for the error, when it gave one.
+
+    Example:
+        Tell a wrong password from a server that is down::
+
+            try:
+                client.get("order-1")
+            except HttpError as error:
+                print("check the password" if error.status_code == 401 else "server is down")
+    """
 
     code = "http_error"
 
@@ -167,6 +411,25 @@ def classify_server_error(
     safe_to_retry: bool | None = None,
     retry_after_ms: int | None = None,
 ) -> FerricStoreError:
+    """Turn the server's error text into the matching error class.
+
+    The client does it for you. Use it in an adapter of your own.
+
+    Args:
+        message: The server's text.
+        raw: What the server sent, kept as ``error.raw``.
+        retryable: Whether a later try may work.
+        safe_to_retry: Whether nothing was done.
+        retry_after_ms: How long to wait, in milliseconds.
+
+    Returns:
+        The error, ready to raise. :class:`FerricStoreError` when no class fits.
+
+    Example:
+        >>> from ferricstore.errors import classify_server_error
+        >>> classify_server_error("ERR flow not found").code
+        'flow_not_found'
+    """
     lower = message.lower()
     validated_retry_after_ms = _optional_retry_after_ms(retry_after_ms)
     metadata: _RetryMetadata = {
@@ -234,6 +497,21 @@ def _str_field(message: str, name: str) -> str | None:
 
 
 def map_exception(exc: Exception) -> Exception:
+    """Turn an exception of another Redis-like client into one of the SDK's.
+
+    Use it in an adapter of your own, so that callers catch the same classes everywhere.
+
+    Args:
+        exc: The exception. One that did not come from a server is returned as it is.
+
+    Returns:
+        The exception to raise.
+
+    Example:
+        >>> from ferricstore.errors import map_exception
+        >>> type(map_exception(RuntimeError("ERR flow already exists"))).__name__
+        'FlowAlreadyExistsError'
+    """
     if isinstance(exc, FerricStoreError):
         if type(exc) is FerricStoreError:
             classified = classify_server_error(

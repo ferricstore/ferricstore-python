@@ -1,3 +1,5 @@
+"""Several different endings for claimed Flows, sent as one batch."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
@@ -7,6 +9,16 @@ from typing import Any
 
 
 class MutationKind(Enum):
+    """How one claimed Flow of a batch ends.
+
+    Attributes:
+        COMPLETE: The work is done.
+        TRANSITION: It goes to another state.
+        RETRY: It failed and may be tried again.
+        RELEASE: It is handed back without counting as a failure.
+        FAIL: It failed for good.
+    """
+
     COMPLETE = "complete"
     TRANSITION = "transition"
     RETRY = "retry"
@@ -16,7 +28,28 @@ class MutationKind(Enum):
 
 @dataclass(frozen=True, slots=True)
 class JobMutation:
-    """One fenced job mutation, independent of sync/async transport details."""
+    """One entry of ``apply_job_mutations``: a claimed Flow and how it ends.
+
+    Attributes:
+        kind: How it ends.
+        job: The Flow as the claim returned it.
+        options: What else to say, under the names that ``complete``, ``transition``,
+            ``retry``, ``release`` or ``fail`` use, such as ``{"result": b"sent"}``.
+
+    Example:
+        >>> from ferricstore.mutation_core import JobMutation, MutationKind
+        >>> for name in ("ann", "bob"):
+        ...     made = client.create(f"mail-{name}", type="mail", payload=name)
+        >>> sent, bounced = client.claim_flows("mail", worker="w1", limit=2)
+        >>> answers = client.apply_job_mutations(
+        ...     [
+        ...         JobMutation(MutationKind.COMPLETE, sent, {"result": "250 OK"}),
+        ...         JobMutation(MutationKind.FAIL, bounced, {"error": "no such mailbox"}),
+        ...     ]
+        ... )
+        >>> len(answers)
+        2
+    """
 
     kind: MutationKind
     job: Any
@@ -25,7 +58,7 @@ class JobMutation:
 
 @dataclass(frozen=True, slots=True)
 class MutationBatchPlan:
-    """An ordered mutation plan whose response cardinality matches its jobs."""
+    """Several :class:`JobMutation` in the order they were given."""
 
     mutations: tuple[JobMutation, ...]
 

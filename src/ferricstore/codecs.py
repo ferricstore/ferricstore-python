@@ -1,3 +1,5 @@
+"""How payloads, results and values become bytes, and back."""
+
 from __future__ import annotations
 
 import json
@@ -6,17 +8,60 @@ from typing import Any, Protocol, runtime_checkable
 
 @runtime_checkable
 class Codec(Protocol):
+    """What the client needs to turn your objects into bytes and back.
+
+    Write a class with these two methods to use a format of your own, such as MessagePack,
+    or to encrypt payloads. Every program that reads the Flows needs the same codec.
+
+    Example:
+        Keep payloads unreadable for the server:
+
+        >>> from ferricstore import FlowClient
+        >>> class EncryptedText:
+        ...     def encode(self, value):
+        ...         return box.encrypt(value.encode())
+        ...     def decode(self, value):
+        ...         return None if value is None else box.decrypt(value).decode()
+        >>> secrets = FlowClient.from_url("ferric://127.0.0.1:6388", codec=EncryptedText())
+    """
+
     def encode(self, value: Any) -> bytes:
-        """Encode user payload/result into bytes."""
+        """Turn a payload, result or value into bytes.
+
+        Args:
+            value: What the caller gave, ``None`` included.
+        """
 
     def decode(self, value: bytes | None) -> Any:
-        """Decode user payload/result bytes."""
+        """Turn bytes from the server back into an object.
+
+        Args:
+            value: The bytes, or ``None`` when there is nothing.
+        """
 
 
 class RawCodec:
-    """Raw bytes codec. Fast default; no JSON unless user asks."""
+    """Sends bytes and text as they are. The client uses it unless you say otherwise.
+
+    It takes ``bytes``, ``bytearray``, ``str`` and ``None``, and always gives ``bytes``
+    back: text comes back as ``b"..."``. For dicts and lists use :class:`JsonCodec`.
+
+    Example:
+        >>> from ferricstore import RawCodec
+        >>> codec = RawCodec()
+        >>> codec.decode(codec.encode("3 books"))
+        b'3 books'
+    """
 
     def encode(self, value: Any) -> bytes:
+        """Return the value as bytes. Text is encoded as UTF-8, ``None`` becomes ``b""``.
+
+        Args:
+            value: The bytes or text.
+
+        Raises:
+            TypeError: The value is something else, such as a dict.
+        """
         if value is None:
             return b""
         if isinstance(value, bytes):
@@ -28,16 +73,50 @@ class RawCodec:
         raise TypeError("RawCodec accepts bytes, bytearray, str, or None")
 
     def decode(self, value: bytes | None) -> bytes | None:
+        """Return the bytes as they came.
+
+        Args:
+            value: The bytes.
+        """
         return value
 
 
 class JsonCodec:
-    """JSON codec for users who want language-neutral structured payloads."""
+    """Sends dicts, lists, numbers and text as JSON, which every language can read.
+
+    Give it to every client that reads or writes the same Flows. JSON has no tuples, sets,
+    dates or bytes: a tuple comes back as a list, the others raise ``TypeError``.
+
+    Example:
+        >>> from ferricstore import FlowClient, JsonCodec
+        >>> shop = FlowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+        >>> shop.create("order-1", type="order", payload={"items": 3})
+        b'OK'
+        >>> [job] = shop.claim_due("order", worker="w1")
+        >>> job.payload["items"]
+        3
+    """
 
     def encode(self, value: Any) -> bytes:
+        """Turn the value into JSON text with sorted keys, as bytes.
+
+        Args:
+            value: Anything ``json.dumps`` takes.
+
+        Raises:
+            TypeError: JSON has no form for the value.
+        """
         return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
     def decode(self, value: bytes | None) -> Any:
+        """Turn JSON back into an object.
+
+        Args:
+            value: The JSON, or ``None``, which stays ``None``.
+
+        Raises:
+            json.JSONDecodeError: The bytes are not JSON: another codec wrote them.
+        """
         if value is None:
             return None
         return json.loads(value.decode())
