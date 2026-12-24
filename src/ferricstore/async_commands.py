@@ -2257,8 +2257,10 @@ class AsyncDataCommandsMixin:
                 client's codec.
 
         Returns:
-            How many members are new. Changed scores do not count. For conditions such as
-            "only when higher" send ``client.command("ZADD", key, "GT", score, member)``.
+            How many members are new. Changed scores do not count.
+
+        This method has no conditions such as "only when higher". Send those as
+        ``client.command("COMMAND_EXEC", "ZADD", key, "GT", score, member)``.
 
         Example:
             >>> await client.zadd("leaderboard", {"ada": 120, "bob": 95})

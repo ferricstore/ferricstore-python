@@ -1,3 +1,5 @@
+"""Typed results of the schedule commands."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,7 +10,54 @@ from ferricstore.model_core import _MappingResult, _raw_map
 
 @dataclass(frozen=True, slots=True)
 class ScheduleRecord(_MappingResult):
-    """Canonical durable schedule state returned by the server."""
+    """A schedule as the server keeps it. Returned by ``schedule_create`` and
+    ``schedule_get``.
+
+    It reads like an object (``schedule.state``) and like the dict the server sent
+    (``schedule["state"]``).
+
+    Attributes:
+        id: The schedule's name.
+        flow_id: The Flow in which the server keeps the schedule. Leave it alone.
+        kind: ``"cron"``, ``"interval"``, ``"delay"`` or ``"one_shot"``.
+        state: ``"active"``, ``"paused"``, ``"running"`` (making a Flow just now),
+            ``"completed"``, ``"failed"`` or ``"cancelled"``.
+        target: The Flow it makes, as it was given.
+        created_at_ms: When it was created, in milliseconds since 1970.
+        every_ms: Milliseconds between two runs, for an interval.
+        timezone: The zone of ``cron``.
+        cron: The five fields that say when it runs.
+        catchup_policy: What it does after the server was down.
+        coalesced_count: How many missed times were made up for by one Flow.
+        last_catchup_at_ms: When it last made up for missed times.
+        last_coalesced_count: How many times that one Flow stood for.
+        overlap_policy: What it does when the last Flow has not ended yet.
+        overlap_retry_ms: How long it waits before looking at the last Flow again.
+        next_run_at_ms: When it is next due. ``None`` once it ended.
+        last_fire_at_ms: When it last made a Flow.
+        fire_count: How many Flows it made.
+        max_fires: The number of Flows after which it ends.
+        end_at_ms: The time at which it ends.
+        attempts: How many times making the current Flow was tried again.
+        last_target_id: The last Flow it made.
+        last_overlap_at_ms: The last time the Flow before was in the way.
+        last_overlap_target_id: The Flow that was in the way then.
+        last_overlap_reason: What it did about it.
+        last_skipped_at_ms: When it last left a time out.
+        skipped_count: How many times it left out because of ``overlap_policy``.
+        overlap_queued_due_at_ms: The due time that waits for the last Flow to end.
+        end_reason: Why it ended: ``"one_shot_fired"``, ``"max_fires"``,
+            ``"end_at_ms"`` or ``"timestamp_limit"``.
+        last_planning_error: Why the next time could not be found.
+        raw: The server's whole answer.
+
+    Example:
+        Show an operator what is wrong with a schedule::
+
+            schedule = client.schedule_get("daily-report")
+            if schedule and schedule.state == "failed":
+                print(schedule.last_overlap_reason or schedule.last_planning_error)
+    """
 
     id: str = ""
     flow_id: str = ""
@@ -44,6 +93,7 @@ class ScheduleRecord(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleRecord:
+        """Build a record from the server's answer. The client calls it for you."""
         from ferricstore.schedule_response_record import parse_schedule_record
 
         return cast(ScheduleRecord, parse_schedule_record(cls, _raw_map(value)))
@@ -51,7 +101,22 @@ class ScheduleRecord(_MappingResult):
 
 @dataclass(frozen=True, slots=True)
 class ScheduleFireResult(_MappingResult):
-    """Outcome of one explicit schedule fire."""
+    """What one ``schedule_fire`` did.
+
+    Attributes:
+        fired: 1 when it made a Flow, else 0.
+        skipped: 1 when ``overlap_policy`` left it out, else 0.
+        target_id: The Flow it made.
+        reason: Why it was left out.
+        schedule: The schedule afterwards.
+        raw: The server's whole answer.
+
+    Example:
+        Answer a "run now" button::
+
+            result = client.schedule_fire("daily-report")
+            message = f"started {result.target_id}" if result.fired else result.reason
+    """
 
     fired: int = 0
     skipped: int = 0
@@ -62,6 +127,7 @@ class ScheduleFireResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleFireResult:
+        """Build a result from the server's answer. The client calls it for you."""
         from ferricstore.schedule_response_outcomes import parse_schedule_fire
 
         return cast(
@@ -72,7 +138,26 @@ class ScheduleFireResult(_MappingResult):
 
 @dataclass(frozen=True, slots=True)
 class ScheduleFireDueResult(_MappingResult):
-    """Aggregate outcome of one bounded due-schedule batch."""
+    """What one ``schedule_fire_due`` did, over all schedules it looked at.
+
+    Attributes:
+        claimed: How many schedules were due.
+        fired: How many Flows were made.
+        skipped: How many times were left out because of ``overlap_policy``.
+        coalesced: How many missed times were made up for by one Flow.
+        errors: ``(schedule id, reason)`` for each schedule that could not make its
+            Flow.
+        claim_error: Why the server could not look for due schedules at all.
+        last_target_id: The last Flow it made.
+        last_skip_reason: Why it last left a time out.
+        raw: The server's whole answer.
+
+    Example:
+        Fail a test when a schedule could not run::
+
+            result = client.schedule_fire_due(now_ms=noon)
+            assert not result.errors, result.errors
+    """
 
     claimed: int = 0
     fired: int = 0
@@ -86,6 +171,7 @@ class ScheduleFireDueResult(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: dict[Any, Any]) -> ScheduleFireDueResult:
+        """Build a result from the server's answer. The client calls it for you."""
         from ferricstore.schedule_response_outcomes import parse_schedule_fire_due
 
         return cast(ScheduleFireDueResult, parse_schedule_fire_due(cls, _raw_map(value)))

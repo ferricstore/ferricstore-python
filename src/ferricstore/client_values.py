@@ -16,6 +16,8 @@ from ferricstore.model_core import _normalize_ref_meta
 
 
 class _ClientValuesMixin(_ClientMixinBase):
+    """Methods of :class:`FlowClient` that store values for Flows and tell them of events."""
+
     def value_put(
         self,
         value: Any,
@@ -27,6 +29,48 @@ class _ClientValuesMixin(_ClientMixinBase):
         ttl_ms: int | None = None,
         now_ms: int | None = None,
     ) -> Any:
+        """Store a value for Flows and return its reference.
+
+        Without an owner it is a *shared value*: store a large input once and point a
+        thousand Flows at it with ``value_refs``. With ``owner_flow_id`` and ``name`` it
+        is a named value of that one Flow, such as a step's draft.
+
+        Args:
+            value: The value, run through the client's codec.
+            partition_key: The partition of the Flows that will use it. A shared value
+                and the Flows that point at it must name the same partition, or the
+                server refuses the reference.
+            owner_flow_id: The Flow it belongs to. Goes with ``name``.
+            name: Its name in that Flow, up to 256 bytes.
+            override: ``True`` replaces a value that is there under that name.
+            ttl_ms: Remove a shared value after this many milliseconds. It is kept when
+                left out. Not for a named value, which goes when its Flow goes.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            A dict with ``bytes`` keys. ``b"ref"`` is the reference for ``value_refs`` and
+            ``value_mget``. A named value also has ``b"version"`` and ``b"created"``.
+
+        Raises:
+            FlowAlreadyExistsError: The name has another value and ``override`` is not
+                set.
+
+        Example:
+            One price list for every shop of a tenant:
+
+            >>> prices = client.value_put("books 10, pens 2", partition_key="acme")
+            >>> client.create(
+            ...     "reprice-1",
+            ...     type="reprice",
+            ...     partition_key="acme",
+            ...     value_refs={"prices": prices[b"ref"]},
+            ... )
+            b'OK'
+            >>> flow = client.get("reprice-1", partition_key="acme", values=["prices"])
+            >>> flow.values
+            {'prices': b'books 10, pens 2'}
+        """
         args: builtins.list[Any] = [
             "FLOW.VALUE.PUT",
             self.codec.encode(value),
@@ -43,6 +87,31 @@ class _ClientValuesMixin(_ClientMixinBase):
     def value_mget(
         self, refs: builtins.list[str], *, max_bytes: int | None = None
     ) -> builtins.list[Any]:
+        """Read stored values by their references.
+
+        This is how to read a finished Flow's result, and any value too large to come
+        with the Flow itself.
+
+        Args:
+            refs: References from ``value_put``, or a Flow's ``payload_ref``,
+                ``result_ref``, ``error_ref`` and ``value_refs``.
+            max_bytes: Leave out a value larger than this many bytes and say its size
+                instead. The server uses 65,536.
+
+        Returns:
+            A list in the order of ``refs``: the value run through the client's codec,
+            ``None`` for one that is not there, or a dict with ``value_size`` and
+            ``value_omitted`` for one that is too large. Ask again with a ``max_bytes``
+            of that size.
+
+        Example:
+            >>> stored = client.value_put("a long report")
+            >>> client.value_mget([stored[b"ref"]])
+            [b'a long report']
+            >>> [skipped] = client.value_mget([stored[b"ref"]], max_bytes=4)
+            >>> skipped["value_size"]
+            13
+        """
         if not refs:
             return []
         args: builtins.list[Any] = ["FLOW.VALUE.MGET", *refs]
@@ -75,6 +144,58 @@ class _ClientValuesMixin(_ClientMixinBase):
         drop_values: builtins.list[str] | None = None,
         override_values: builtins.list[str] | None = None,
     ) -> Any:
+        """Tell a Flow that something happened outside, and move it on if you like.
+
+        The customer paid, a person approved, a webhook came. The signal goes into the
+        Flow's history, can leave named values, and can move a waiting Flow to its next
+        state. It needs no lease.
+
+        Args:
+            id: The Flow's id.
+            signal: What happened, in a name of your own.
+            partition_key: The partition it was created with. Leave it out for a Flow
+                created without one.
+            idempotency_key: The event's own id. A second signal with it changes nothing
+                and answers like the first, so a webhook that comes twice is safe.
+            if_state: Only when the Flow is in this state, or in one of several.
+            transition_to: Move it to this state. Needs ``if_state``.
+            run_at_ms: With a move: not to be claimed before this time, in milliseconds
+                since 1970.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            priority: With a move: the new priority, 0, 1 or 2.
+            values: Named values to leave with the Flow, run through the client's codec.
+            value_refs: Named values to leave, given by reference.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is there.
+
+        Returns:
+            ``b"OK"``.
+
+        Raises:
+            FlowNotFoundError: There is no such Flow in that partition.
+            FerricStoreError: The Flow is not in ``if_state``, or the key was used by a
+                signal with other content.
+
+        Example:
+            An order waits in a state that no worker claims, until the payment provider
+            calls back:
+
+            >>> client.create("order-7", type="shop", state="awaiting_payment")
+            b'OK'
+            >>> client.signal(
+            ...     "order-7",
+            ...     signal="paid",
+            ...     if_state="awaiting_payment",
+            ...     transition_to="paid",
+            ...     idempotency_key="evt_81",
+            ...     values={"receipt": "R-556"},
+            ... )
+            b'OK'
+            >>> [job] = client.claim_flows("shop", state="paid", worker="packer-1")
+            >>> job.id
+            'order-7'
+        """
         args: builtins.list[Any] = ["FLOW.SIGNAL", id, "SIGNAL", signal]
         _append(args, "PARTITION", partition_key)
         _append(args, "IDEMPOTENCY", idempotency_key)
@@ -98,4 +219,19 @@ class _ClientValuesMixin(_ClientMixinBase):
         return self.executor.execute_command(*args)
 
     def flow_signal(self, id: str, **kwargs: Any) -> Any:
+        """Do what ``signal`` does, under its older name. New code should call ``signal``.
+
+        Args:
+            id: The Flow's id.
+            **kwargs: The options of ``signal``.
+
+        Returns:
+            ``b"OK"``.
+
+        Example:
+            >>> client.create("ticket-1", type="ticket")
+            b'OK'
+            >>> client.flow_signal("ticket-1", signal="customer_wrote")
+            b'OK'
+        """
         return self.signal(id, **kwargs)

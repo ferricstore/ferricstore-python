@@ -585,6 +585,74 @@ class _ClientQueriesMixin(_ClientMixinBase):
         max_active_ms: int | float | str | None = None,
         now_ms: int | None = None,
     ) -> Any:
+        """Start child Flows and let the parent wait for them.
+
+        An order starts one Flow for each parcel and moves on by itself when all are
+        done. The parent waits in a state of its own; no worker holds it meanwhile. Read
+        the children's results with ``child_results``.
+
+        Args:
+            parent_flow_id: The parent.
+            children: The children to start.
+            partition_key: The parent's partition. The server requires one: create the
+                parent with a ``partition_key``.
+            lease_token: The parent's token, when you hold it.
+            fencing_token: The parent's fencing token. Required; 0 for a Flow that was
+                never claimed.
+            group_id: The group's name in the parent. A parent can have several groups,
+                one after another.
+            wait: ``"all"`` moves the parent on when every child is done, ``"any"`` at the
+                first one that works, ``"none"`` leaves it alone.
+            wait_state: The state the parent waits in. Required, except with ``"none"``.
+            success: The state the parent goes to when the group worked. Required.
+            failure: The state the parent goes to when it did not. Required.
+            from_state: The state the parent must be in now: ``"running"`` when you hold
+                it.
+            on_child_failed: ``"fail_parent"`` sends the parent to ``failure`` at the
+                first failed child and is the default. ``"ignore"`` waits for the others.
+            on_parent_closed: What happens to children that still run when the parent
+                ends. ``"cancel_children"`` is the default.
+            values: Named values for every child, run through the client's codec.
+            value_refs: Named values for every child, given by reference.
+            max_active_ms: Give up on a child this many milliseconds after it was
+                created.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            ``b"OK"``. The same group with the same children again answers the same, so a
+            retry is safe.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowAlreadyExistsError: A child's id is taken.
+            ValueError: Some children have a ``partition_key`` and some do not.
+
+        Example:
+            >>> from ferricstore import ChildSpec
+            >>> client.create("order-1", type="order", partition_key="shop")
+            b'OK'
+            >>> [job] = client.claim_flows("order", worker="w1", partition_key="shop")
+            >>> client.spawn_children(
+            ...     job.id,
+            ...     [
+            ...         ChildSpec("parcel-1", "parcel", "3 books"),
+            ...         ChildSpec("parcel-2", "parcel", "lamp"),
+            ...     ],
+            ...     partition_key="shop",
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     group_id="parcels",
+            ...     from_state="running",
+            ...     wait_state="packing",
+            ...     success="packed",
+            ...     failure="needs_help",
+            ... )
+            b'OK'
+            >>> (client.get("order-1", partition_key="shop")).state
+            'packing'
+        """
         args: builtins.list[Any] = [
             "FLOW.SPAWN_CHILDREN",
             parent_flow_id,
