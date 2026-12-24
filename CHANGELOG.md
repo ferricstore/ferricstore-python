@@ -6,6 +6,12 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Formatted `FlowQueryError.__str__` to include `[code]`, optional source
+  `position`, `detail`, and `Hint:` in tracebacks and logs while keeping
+  `FlowQueryError.message` as the raw server message.
+- Expanded FQL1, `FLOW.HISTORY`, `FlowQueryError`, and `ferricstore2`
+  child-process documentation in `README.md`, `docs/client.md`, and the sync /
+  async query method docstrings.
 - Deprecated the legacy Elixir-only `FERRICSTORE.TELEMETRY` flow wrappers
   (`flow_query`, `telemetry_flow_query`, and `flow_history`) on `FlowClient`
   and `AsyncFlowClient` (unsupported on `ferricstore2` / embedded nodes). Use

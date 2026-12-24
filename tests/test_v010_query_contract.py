@@ -342,9 +342,16 @@ def test_query_preserves_actionable_diagnostic_and_cause() -> None:
 
     error = raised.value
     assert error.code == "unsupported_field"
+    assert error.message == "unsupported query field"
     assert error.position is not None and error.position.column == 19
     assert error.context == {"supported_fields": ["partition_key", "run_id", "type"]}
     assert error.__cause__ is cause
+    assert str(error) == (
+        "unsupported query field [unsupported_field] "
+        "(at line 1, column 19, byte 18) "
+        "— Use a supported field. "
+        "— Hint: See context.supported_fields."
+    )
 
 
 def test_malformed_diagnostic_fails_closed_as_original_error() -> None:

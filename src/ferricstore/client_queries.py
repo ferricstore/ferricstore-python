@@ -112,6 +112,19 @@ class _ClientQueriesMixin(_ClientMixinBase):
         *,
         deadline_ms: int | None = None,
     ) -> FlowQueryResult:
+        """Execute a parameterized FQL1 query via ``FLOW.QUERY``.
+
+        Accepts raw FQL1 text with ``params`` or a bound :class:`FlowQuery`
+        (do not pass ``EXPLAIN``; use ``explain()`` or ``explain_analyze()``).
+        Collection reads (``RETURN RECORDS``) and counts (``RETURN COUNT``) on
+        ``FROM runs`` require one ``partition_key = @p`` equality predicate;
+        point reads (``RETURN RECORD``) and ``FROM events`` require
+        ``run_id = @id`` (with optional ``partition_key = @p``). ``LIMIT`` must
+        be an integer literal ``1..100`` and ``CURSOR @cursor`` must be a
+        parameter. ``deadline_ms`` is an optional absolute Unix timestamp in
+        milliseconds. Raises :class:`FlowQueryError` on structured server
+        diagnostics.
+        """
         query_text, resolved_params, routing_key = resolve_flow_query_input(query, params)
         validate_flow_query_text(query_text)
         if has_explain_prefix(query_text):
@@ -132,6 +145,15 @@ class _ClientQueriesMixin(_ClientMixinBase):
         *,
         deadline_ms: int | None = None,
     ) -> FlowExplainResult:
+        """Plan a parameterized FQL1 query without executing it (``EXPLAIN``).
+
+        Accepts raw FQL1 text (without an ``EXPLAIN`` prefix) or a
+        :class:`FlowQuery` without a cursor, plus an optional absolute Unix
+        ``deadline_ms``. Returns a typed :class:`FlowExplainResult` with plan,
+        estimates, bounds, and either extended planner metadata or specialized
+        plan ``capabilities``. Raises :class:`FlowQueryError` on structured
+        server diagnostics.
+        """
         return self._explain_query("EXPLAIN ", query, params, deadline_ms=deadline_ms)
 
     def explain_analyze(
@@ -141,9 +163,24 @@ class _ClientQueriesMixin(_ClientMixinBase):
         *,
         deadline_ms: int | None = None,
     ) -> FlowExplainResult:
+        """Plan and execute a parameterized FQL1 query (``EXPLAIN ANALYZE``).
+
+        Accepts raw FQL1 text (without an ``EXPLAIN`` prefix) or a
+        :class:`FlowQuery` without a cursor, plus an optional absolute Unix
+        ``deadline_ms``. Returns a :class:`FlowExplainResult` populated with
+        ``actual`` execution usage metrics when executed. Raises
+        :class:`FlowQueryError` on structured server diagnostics.
+        """
         return self._explain_query("EXPLAIN ANALYZE ", query, params, deadline_ms=deadline_ms)
 
     def query_indexes(self, index_id: str | None = None) -> FlowQueryIndexStatus:
+        """Inspect Flow query index catalog and lifecycle status via ``FLOW.QUERY.INDEXES``.
+
+        Pass ``index_id`` to fetch status for a single index, or omit it to
+        list all indexes along with registry epoch, service health, build,
+        validation, retirement, covering fields, and statistics metadata.
+        Raises :class:`FlowQueryError` on structured server diagnostics.
+        """
         args: list[Any] = ["FLOW.QUERY.INDEXES"]
         if index_id is not None:
             validate_flow_query_index_id(index_id)
@@ -502,6 +539,14 @@ class _ClientQueriesMixin(_ClientMixinBase):
         values: bool | None = None,
         payload_max_bytes: int | None = None,
     ) -> builtins.list[Any]:
+        """Read durable event history for one Flow run via ``FLOW.HISTORY``.
+
+        Supported on both FerricStore and ``ferricstore2`` / embedded nodes
+        (unlike the deprecated ``flow_history()`` legacy telemetry wrapper).
+        Filter by event id, timestamp, version, event type, or worker, and pass
+        ``rev=True`` for reverse chronological order. For cursor-paginated
+        FQL1 event reads, use ``query()`` with ``FROM events``.
+        """
         args: builtins.list[Any] = ["FLOW.HISTORY", id, "COUNT", count]
         _append(args, "PARTITION", partition_key)
         _append(args, "FROM_EVENT", from_event)

@@ -111,10 +111,32 @@ restricted user's forbidden `SET`, and supplies `FERRICSTORE_USERNAME`,
 `FERRICSTORE_PASSWORD`, and `FERRICSTORE_CA_FILE` to the SDK tests. Native-only
 sessions continue to run in `scripts/run_native_integration.sh`.
 
+#### `ferricstore2` / child-process mode
+
+`ferricstore2` (and embedded nodes) serve the **Flow API only** — queues,
+workflows, `FLOW.QUERY`, `FLOW.HISTORY`, named values, schedules, and
+governance. They do **not** serve KV, Streams, Pub/Sub, transactions, or legacy
+`FERRICSTORE.TELEMETRY` commands.
+
+To run `ferricstore2` locally as a child process on an ephemeral port, start it
+with stdin-bound shutdown:
+
+```bash
+ferricstore2 --host 127.0.0.1 --port 0 --data-dir <dir> --stop-with-stdin true
+```
+
+Read `READY port=<port>` from stdout and connect with
+`FlowClient.from_url(f"ferric://127.0.0.1:{port}")`; closing stdin stops the
+process cleanly. The TypeScript and Elixir SDKs provide managed embedded
+wrappers for this lifecycle, while Python applications connect to a running or
+child-spawned `ferricstore2` process via `from_url(...)`.
+
 ### 3. Query durable runs
 
-Use parameterized FQL for bounded, partition-scoped reads. Cursors are opaque
-and must be reused with the same query and parameters.
+Use parameterized FQL1 (`client.query(...)` / `FLOW.QUERY`) for bounded,
+partition-scoped reads. Cursors are opaque `@param` values (5-minute TTL, bound
+to the query digest, and invalidated on server restart) and must be reused with
+the same query and parameters.
 
 ```python
 from ferricstore import FlowClient
@@ -123,7 +145,7 @@ client = FlowClient.from_url("ferric://127.0.0.1:6388")
 query = """
 FROM runs
 WHERE partition_key = @partition AND type = @type AND state = @state
-ORDER BY updated_at_ms ASC
+ORDER BY updated_at_ms DESC
 LIMIT 25
 RETURN RECORDS
 """
@@ -133,6 +155,109 @@ result = client.query(query, params)
 plan = client.explain(query, params)
 indexes = client.query_indexes()
 ```
+
+`FROM runs` collections accept 1–2 distinct built-in integer `ORDER BY` fields,
+each with explicit `ASC` or `DESC`: `updated_at_ms`, `created_at_ms`,
+`next_run_at_ms` (not `run_at_ms`), `lease_deadline_ms`, `version`, `priority`,
+`attempts`, and `max_active_ms`.
+
+Other common FQL1 query shapes:
+
+```python
+# Point lookup (partition_key is optional; run_id maps to "id" in returned record maps)
+point = client.query(
+    "FROM runs WHERE run_id = @id AND partition_key = @partition RETURN RECORD",
+    {"id": "inv-1", "partition": "partition-a"},
+)
+
+# Exact count (requires exactly one partition_key = @p equality predicate)
+total = client.query(
+    "FROM runs WHERE partition_key = @partition AND type = @type AND state = @state RETURN COUNT",
+    {"partition": "partition-a", "type": "invoice", "state": "queued"},
+)
+
+# Cursor pagination (LIMIT is an integer literal 1..100; CURSOR must be a @param)
+if result.page is not None and result.page.cursor is not None:
+    next_page = client.query(
+        """
+        FROM runs
+        WHERE partition_key = @partition AND type = @type AND state = @state
+        ORDER BY updated_at_ms DESC
+        LIMIT 25
+        CURSOR @cursor
+        RETURN RECORDS
+        """,
+        {**params, "cursor": result.page.cursor},
+    )
+
+# Attribute predicate (use attribute['name'] or attribute.name — never attr.*)
+# State metadata uses state_meta.<state>.<name> or state_meta['<state>']['<name>'].
+by_customer = client.query(
+    """
+    FROM runs
+    WHERE partition_key = @partition AND attribute['customer'] = @customer
+    ORDER BY updated_at_ms DESC
+    LIMIT 25
+    RETURN RECORDS
+    """,
+    {"partition": "partition-a", "customer": "acme"},
+)
+
+# Event history via FQL1 (requires run_id = @id and ORDER BY event_id ASC|DESC)
+events = client.query(
+    """
+    FROM events
+    WHERE run_id = @id AND partition_key = @partition
+    ORDER BY event_id ASC
+    LIMIT 50
+    RETURN RECORDS
+    """,
+    {"id": "inv-1", "partition": "partition-a"},
+)
+```
+
+> **Common FQL1 Pitfalls (`unsupported_query_shape`)**
+>
+> - **Missing partition scope:** `FROM runs ... RETURN RECORDS` and
+>   `RETURN COUNT` require exactly one `partition_key = @p` equality predicate.
+>   Point reads (`RETURN RECORD`) require `run_id = @id` (with optional
+>   `partition_key = @p`); `FROM events` requires `run_id = @id` (with optional
+>   `partition_key = @p`) and `ORDER BY event_id ASC|DESC LIMIT n RETURN RECORDS`.
+> - **Wrong metadata syntax:** use `attribute.<name>` / `attribute['<name>']`
+>   (not `attr.*`) and `state_meta.<state>.<name>` /
+>   `state_meta['<state>']['<name>']`.
+> - **Invalid `ORDER BY` field or missing direction:** use 1–2 distinct built-in
+>   integer fields (`updated_at_ms`, `created_at_ms`, `next_run_at_ms` — not
+>   `run_at_ms` — `lease_deadline_ms`, `version`, `priority`, `attempts`,
+>   `max_active_ms`) with explicit `ASC` or `DESC`.
+> - **`LIMIT` / `CURSOR` parameter rules:** `LIMIT` must be an integer literal
+>   `1..=100` (not `@limit`), while `CURSOR @cursor` must be a `@param`.
+> - **Range operators:** `FROM ... TO ...` is half-open `[a, b)` on the four
+>   timestamp fields only (`created_at_ms`, `updated_at_ms`, `next_run_at_ms`,
+>   `lease_deadline_ms`); `BETWEEN ... AND ...` is closed `[a, b]`.
+> - **Returned record key name:** `run_id` in `WHERE`/`RETURN` maps to `"id"` in
+>   returned record maps.
+
+Catch `FlowQueryError` to inspect structured server diagnostics (its string form
+includes `[code]`, source position, `detail`, and `Hint:` while `exc.message`
+preserves the raw server message):
+
+```python
+from ferricstore import FlowQueryError
+
+try:
+    client.query(
+        "FROM runs WHERE type = @type ORDER BY updated_at_ms DESC LIMIT 25 RETURN RECORDS",
+        {"type": "invoice"},
+    )
+except FlowQueryError as exc:
+    print(exc)
+    print(exc.code, exc.detail, exc.hint, exc.position)
+```
+
+> Do not use the deprecated `telemetry_flow_query()` / `flow_query()` wrappers
+> for Flow reads: they send legacy Elixir-only `FERRICSTORE.TELEMETRY` commands
+> and are unsupported on `ferricstore2` / embedded nodes.
 
 `query_indexes()` exposes each generation's bounded `covering_fields` and
 opaque `format` codec identities alongside build, validation, retirement, and
@@ -405,6 +530,13 @@ for event in history:
     print(event)
 ```
 
+`client.history(...)` (and `emails.history(...)`) sends `FLOW.HISTORY`, which
+is supported on both FerricStore and `ferricstore2` / embedded nodes. For
+cursor-paginated event queries, use `client.query(...)` with `FROM events`.
+Avoid the deprecated `flow_history()` and `telemetry_flow_query()` /
+`flow_query()` methods — they send legacy Elixir-only `FERRICSTORE.TELEMETRY`
+commands and are unsupported on `ferricstore2`.
+
 History is for debugging and audit. Handlers should use claimed job data and
 requested values, not history replay.
 
@@ -431,6 +563,7 @@ client.fork_cancel("bench-retry-fix")
 | `FlowNotFoundError` | The flow does not exist or was retained/expired. | Check id, partition inputs, and retention policy. |
 | `FlowWrongStateError` | The command expected a different current state. | Check worker state filters and handler transitions. |
 | `StaleLeaseError` | A worker tried to complete with an old lease. | Keep handlers under `lease_ms` or renew/retry safely. |
+| `FlowQueryError` | Server rejected an FQL1 query with a structured diagnostic. | Inspect `str(exc)` (`code`, `position`, `detail`, `hint`) and check partition scope, field names, and `ORDER BY`/`LIMIT` rules. |
 | `OverloadedError` | Server backpressure rejected a safe operation. | Let the SDK retry/back off; reduce request rate under sustained pressure. |
 
 ### 9. Persist LangGraph and LangChain threads
