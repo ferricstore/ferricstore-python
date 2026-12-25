@@ -27,6 +27,9 @@ class WorkflowHost(Protocol):
     value_config: Any
     _states: dict[str, StateConfig]
 
+    def lease_ms(self, state_name: str) -> int:
+        pass
+
 
 class AsyncWorkflowHost(Protocol):
     """Minimal asynchronous runtime surface consumed by a workflow context."""
@@ -36,6 +39,7 @@ class AsyncWorkflowHost(Protocol):
     initial_state: str
     value_config: Any
     value_max_bytes: int | None
+    lease_ms: int
 
 
 class WorkflowBudgetContext(Protocol):

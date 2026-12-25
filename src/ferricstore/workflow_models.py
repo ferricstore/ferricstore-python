@@ -644,7 +644,8 @@ class WorkflowFlowCommands:
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
                 a Flow created without one.
             **kwargs: Anything else ``FlowClient.extend_lease`` takes. ``lease_ms`` is how
-                long you hold it from now, in milliseconds.
+                long you hold it from now, in milliseconds: as long as the worker holds
+                it when left out.
 
         Returns:
             The Flow, a :class:`FlowRecord`. The tokens stay the same.
@@ -661,6 +662,8 @@ class WorkflowFlowCommands:
             >>> held.state
             'running'
         """
+        if id is None:
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
         return self.client.extend_lease(
             self._ctx.id if id is None else id,
             self._ctx.lease_token if lease_token is None else lease_token,
@@ -748,7 +751,8 @@ class WorkflowFlowCommands:
             fencing_token: Another fencing token. The one of this claim when left out.
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
                 a Flow created without one.
-            **kwargs: Anything else ``FlowClient.step_continue`` takes.
+            **kwargs: Anything else ``FlowClient.step_continue`` takes. The new lease is as
+                long as the worker's, unless you give a ``lease_ms``.
 
         Returns:
             The Flow with its new lease.
@@ -763,6 +767,8 @@ class WorkflowFlowCommands:
             >>> job.fencing_token > ctx.fencing_token
             True
         """
+        if id is None:
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
         return self.client.step_continue(
             self._ctx.id if id is None else id,
             lease_token=self._ctx.lease_token if lease_token is None else lease_token,
@@ -1770,6 +1776,8 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         self.workflow = workflow
         self.job = job
         self.state_name = state_name
+        # The worker renews with this state's lease, also after a step to another.
+        self._held_in = state_name
         self.flow = WorkflowFlowCommands(self)
         self._applied_step: AppliedWorkflowStep | None = None
         self._governance_attributes: dict[str, Any] = {}
@@ -1899,6 +1907,11 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         refs = list(found.values())
         fetched = self.client.value_mget(refs, max_bytes=self._value_max_bytes())
         return dict(zip(found, fetched, strict=True))
+
+    def _lease_ms(self) -> int:
+        if self._held_in in self.workflow._states:
+            return self.workflow.lease_ms(self._held_in)
+        return 30_000
 
     def _value_max_bytes(self) -> int | None:
         config = self.workflow._states.get(self.state_name)

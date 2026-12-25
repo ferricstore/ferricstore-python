@@ -92,7 +92,9 @@ def test_spending_can_keep_the_credits_longer() -> None:
 
 
 def _host(client: Any) -> Any:
-    return SimpleNamespace(client=client, type="order", initial_state="paid")
+    return SimpleNamespace(
+        client=client, type="order", initial_state="paid", _states={}, lease_ms=30_000
+    )
 
 
 def _job() -> ClaimedFlow:
@@ -126,6 +128,7 @@ def test_a_step_from_a_handler_starts_in_the_state_the_flow_was_claimed_from() -
 
     asyncio.run(step())
     assert [options["from_state"] for options in sent] == ["paid", "paid"]
+    assert [options["lease_ms"] for options in sent] == [30_000, 30_000]
 
 
 def test_a_batch_of_histories_reads_what_one_history_reads() -> None:
