@@ -1127,11 +1127,15 @@ class _ClientQueriesMixin(_ClientMixinBase):
         done. The parent waits in a state of its own; no worker holds it meanwhile. Read
         the children's results with ``child_results``.
 
+        The children live in the parent's partition. Their workers claim that partition,
+        or ``"ANY"``.
+
         Args:
             parent_flow_id: The parent.
             children: The children to start.
-            partition_key: The parent's partition. The server requires one: create the
-                parent with a ``partition_key``.
+            partition_key: The parent's partition, which the children get too. The server
+                requires it. For a parent created without one, give the
+                ``partition_key`` of the claimed job.
             lease_token: The parent's token, when you hold it.
             fencing_token: The parent's fencing token. Required; 0 for a Flow that was
                 never claimed.

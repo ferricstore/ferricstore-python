@@ -948,8 +948,8 @@ class ChildSpec:
             child.
         type: The child's type: the workers of this type will do it.
         payload: The child's input, run through the client's codec.
-        partition_key: The child's partition. The parent's when left out. Give it for
-            all children or for none.
+        partition_key: Leave it out. A child lives in its parent's partition, and the
+            server refuses nearly every other name with ``CROSSSLOT``.
         values: Named values to store beside the payload, run through the client's
             codec. They win over the values given for the whole batch.
         value_refs: Named values given by reference (name to ``ref``).

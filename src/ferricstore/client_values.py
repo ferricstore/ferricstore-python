@@ -40,8 +40,8 @@ class _ClientValuesMixin(_ClientMixinBase):
         Args:
             value: The value, run through the client's codec.
             partition_key: The partition of the Flows that will use it. A shared value
-                and the Flows that point at it must name the same partition, or the
-                server refuses the reference.
+                needs one: only Flows created in the same partition can use its reference,
+                and the server refuses it for all others (``CROSSSLOT``).
             owner_flow_id: The Flow it belongs to. Goes with ``name``.
             name: Its name in that Flow, up to 256 bytes.
             override: ``True`` replaces a value that is there under that name.
@@ -159,7 +159,9 @@ class _ClientValuesMixin(_ClientMixinBase):
                 created without one.
             idempotency_key: The event's own id. A second signal with it changes nothing
                 and answers like the first, so a webhook that comes twice is safe.
-            if_state: Only when the Flow is in this state, or in one of several.
+            if_state: Move it only when it is in this state, or in one of several. Checked
+                only together with ``transition_to``: without a move the signal is kept
+                whatever the state.
             transition_to: Move it to this state. Needs ``if_state``.
             run_at_ms: With a move: not to be claimed before this time, in milliseconds
                 since 1970.
@@ -176,8 +178,8 @@ class _ClientValuesMixin(_ClientMixinBase):
 
         Raises:
             FlowNotFoundError: There is no such Flow in that partition.
-            FerricStoreError: The Flow is not in ``if_state``, or the key was used by a
-                signal with other content.
+            FerricStoreError: The Flow to move is not in ``if_state``, or the key was used
+                by a signal with other content.
 
         Example:
             An order waits in a state that no worker claims, until the payment provider

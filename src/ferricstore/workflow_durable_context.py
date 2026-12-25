@@ -213,8 +213,8 @@ class SyncDurableWorkflowContextMixin:
     ) -> None:
         """Start child Flows and let this Flow wait for them, without a worker.
 
-        One write does both. This Flow needs a ``partition_key``. Return nothing from the
-        handler afterwards. When the children
+        One write does both. The children live in this Flow's partition, so their workers claim
+        that partition, or ``"ANY"``. Return nothing from the handler afterwards. When the children
         are done the server moves this Flow to ``success`` or ``failure``, and the handler of
         that state reads the results with ``ctx.flow.child_results(group_id)``.
 
@@ -498,8 +498,8 @@ class AsyncDurableWorkflowContextMixin:
     ) -> None:
         """Start child Flows and let this Flow wait for them, without a worker.
 
-        One write does both. This Flow needs a ``partition_key``. Return nothing from the
-        handler afterwards. When the children
+        One write does both. The children live in this Flow's partition, so their workers claim
+        that partition, or ``"ANY"``. Return nothing from the handler afterwards. When the children
         are done the server moves this Flow to ``success`` or ``failure``, and the handler of
         that state reads the results with ``ctx.flow.child_results(group_id)``.
 

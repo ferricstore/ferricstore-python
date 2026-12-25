@@ -1139,8 +1139,8 @@ class Workflow(_WorkflowProducerMixin):
         Args:
             id: The child's id.
             payload: Its input, run through the client's codec.
-            partition_key: Its partition. The parent's when left out; give it to all children
-                of a group or to none.
+            partition_key: Leave it out. A child lives in its parent's partition, and the
+                server refuses nearly every other name with ``CROSSSLOT``.
             values: Named values to store with it.
             value_refs: Named values given by reference (name to ``ref``).
 
