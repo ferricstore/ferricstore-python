@@ -6,10 +6,10 @@ servers it was tested with. The FerricStore Python SDK is public alpha.
 Current version:
 
 ```text
-0.20.0
+0.21.0
 ```
 
-Python SDK `0.20.0` requires FerricStore `0.11.4` or newer and validates the
+Python SDK `0.21.0` requires FerricStore `0.11.4` or newer and validates the
 native TCP and request/response HTTP transports against FerricStore 0.12.19.
 Native wire protocol v1 is unchanged.
 
