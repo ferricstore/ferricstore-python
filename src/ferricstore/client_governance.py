@@ -80,8 +80,8 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             states: Policies for single states: a :class:`FlowStatePolicy`, or a
                 :class:`RetryPolicy`. ``FlowStatePolicy.fifo()`` works one Flow at a time
                 in each partition, oldest first.
-            indexed_state_meta: The name of one fact in ``state_meta`` that ``query`` and
-                ``search`` can filter by without reading every Flow.
+            indexed_state_meta: The name of one fact in ``state_meta``, kept and shown
+                with the policy. ``search`` and ``query`` filter by any fact without it.
             max_active_ms: Give up on a Flow this many milliseconds after it was
                 created, or ``"infinity"``.
             max_releases: How many times a Flow may be handed back with ``release`` before
@@ -390,7 +390,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Example:
             >>> asked = client.approval_request("refund-10", flow_id="order-1", scope="refunds")
-            >>> (client.approval_get("refund-10")).status
+            >>> client.approval_get("refund-10").status
             'pending'
         """
         validate_nonempty_string(id, name="id")
@@ -533,7 +533,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             The circuit, with ``status`` ``"open"``.
 
         Example:
-            >>> (client.circuit_open("stripe", open_ms=60_000)).status
+            >>> client.circuit_open("stripe", open_ms=60_000).status
             'open'
         """
         validated_error_classes = validate_circuit_open(
@@ -581,7 +581,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Example:
             >>> opened = client.circuit_open("smtp")
-            >>> (client.circuit_close("smtp")).status
+            >>> client.circuit_close("smtp").status
             'closed'
         """
         validate_circuit_operation(scope, now_ms=now_ms)
@@ -606,7 +606,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             >>> client.circuit_get("smtp") is None
             True
             >>> opened = client.circuit_open("smtp", open_ms=60_000)
-            >>> (client.circuit_get("smtp")).status
+            >>> client.circuit_get("smtp").status
             'open'
         """
         validate_circuit_operation(scope)
@@ -747,7 +747,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Example:
             >>> held = client.budget_reserve("sms", 5, limit=100, window_ms=86_400_000)
-            >>> (client.budget_release("sms", held.reservation_id)).remaining
+            >>> client.budget_release("sms", held.reservation_id).remaining
             100
         """
         validate_budget_settlement(scope, reservation_id, now_ms=now_ms)
@@ -963,7 +963,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Example:
             >>> held = client.limit_lease("old-db", shard_id=0, amount=1, ttl_ms=60_000, limit=3)
-            >>> (client.limit_get("old-db"))["free"]
+            >>> client.limit_get("old-db")["free"]
             2
         """
         validate_limit_get(scope, now_ms=now_ms)
@@ -1044,9 +1044,9 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             >>> client.create("scratch-1", type="scratch", max_active_ms=20)
             b'OK'
             >>> time.sleep(0.1)
-            >>> (client.retention_cleanup())[b"active_timeouts"]
+            >>> client.retention_cleanup()[b"active_timeouts"]
             1
-            >>> (client.get("scratch-1")).state
+            >>> client.get("scratch-1").state
             'failed'
         """
         validate_retention_cleanup(limit=limit, now_ms=now_ms)

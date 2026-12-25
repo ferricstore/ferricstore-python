@@ -147,8 +147,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             payload_max_bytes: Leave out a payload larger than this many bytes. Up to
                 64 KiB comes with the claim; the client fetches a larger one with a second
                 request.
-            values: Names of the named values to return with each Flow. ferricstore2 leaves
-                out those the Flow only points at (``value_refs``): read these with ``get``.
+            values: Names of the named values to return with each Flow. ferricstore2 up to
+                0.2.13 leaves out those the Flow only points at (``value_refs``): read these
+                with ``get``.
             value_max_bytes: Sent to the server, but no server release acts on it yet:
                 named values come whole.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -287,8 +288,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             payload_max_bytes: Leave out a payload larger than this many bytes. Up to
                 64 KiB comes with the claim; the client fetches a larger one with a second
                 request.
-            values: Names of the named values to return with each Flow. ferricstore2 leaves
-                out those the Flow only points at (``value_refs``): read these with ``get``.
+            values: Names of the named values to return with each Flow. ferricstore2 up to
+                0.2.13 leaves out those the Flow only points at (``value_refs``): read these
+                with ``get``.
             value_max_bytes: Sent to the server, but no server release acts on it yet:
                 named values come whole.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -698,8 +700,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             payload_max_bytes: Leave out a payload larger than this many bytes. Up to
                 64 KiB comes with the claim; the client fetches a larger one with a second
                 request.
-            values: Names of the named values to return with each Flow. ferricstore2 leaves
-                out those the Flow only points at (``value_refs``): read these with ``get``.
+            values: Names of the named values to return with each Flow. ferricstore2 up to
+                0.2.13 leaves out those the Flow only points at (``value_refs``): read these
+                with ``get``.
             value_max_bytes: Sent to the server, but no server release acts on it yet:
                 named values come whole.
             include_attributes: ``False`` leaves the attributes out, to save bytes.

@@ -82,7 +82,7 @@ class _ClientEffectsMixin(_ClientMixinBase):
             ... )
             >>> effect.decision  # charge the card now, with the key "order-1-charge"
             'reserved'
-            >>> (client.effect_confirm(job.id, "charge", external_id="ch_9", **lease)).status
+            >>> client.effect_confirm(job.id, "charge", external_id="ch_9", **lease).status
             'confirmed'
         """
         validate_effect_reserve(
@@ -232,7 +232,7 @@ class _ClientEffectsMixin(_ClientMixinBase):
             ...     idempotency_key="order-1-receipt",
             ...     **lease,
             ... )
-            >>> (client.effect_fail(job.id, "receipt", error="address bounced", **lease)).status
+            >>> client.effect_fail(job.id, "receipt", error="address bounced", **lease).status
             'failed'
         """
         return self._effect_status(

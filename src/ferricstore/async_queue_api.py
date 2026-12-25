@@ -870,7 +870,7 @@ class AsyncQueue:
             retry_policy: How to retry failed work of this type.
             retry: The same thing under a shorter name. Give only one of the two.
                 The queue's own when both are left out.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
@@ -1150,7 +1150,7 @@ class AsyncQueueClient:
                 This client's when both are left out.
             states: Policies for single states: a :class:`RetryPolicy` or
                 :class:`FlowStatePolicy` for each name.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs

@@ -44,7 +44,7 @@ class Queue:
         >>> def send(job):
         ...     print("sending to", job.payload.decode())
         >>> worker = emails.worker()
-        >>> (worker.run_once(send)).completed
+        >>> worker.run_once(send).completed
         sending to ann@example.com
         1
         >>> worker.close()
@@ -233,7 +233,7 @@ class Queue:
             retry_policy: How to retry failed work of this type.
             retry: The same thing under a shorter name. Give only one of the two.
                 The queue's own when both are left out.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
@@ -287,7 +287,7 @@ class QueueClient:
         >>> videos = queues.queue(type="video")
         >>> videos.enqueue("cat-1080p", payload="cat.mov")
         b'OK'
-        >>> (queues.get("cat-1080p")).state
+        >>> queues.get("cat-1080p").state
         'queued'
         >>> queues.close()
     """
@@ -524,7 +524,7 @@ class QueueClient:
                 This client's when both are left out.
             states: Policies for single states: a :class:`RetryPolicy` or
                 :class:`FlowStatePolicy` for each name.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs

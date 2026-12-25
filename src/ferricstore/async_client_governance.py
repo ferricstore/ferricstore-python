@@ -248,8 +248,8 @@ class _AsyncClientGovernanceMixin(_AsyncClientMixinBase):
             states: Policies for single states: a :class:`FlowStatePolicy`, or a
                 :class:`RetryPolicy`. ``FlowStatePolicy.fifo()`` works one Flow at a time
                 in each partition, oldest first.
-            indexed_state_meta: The name of one fact in ``state_meta`` that ``query`` and
-                ``search`` can filter by without reading every Flow.
+            indexed_state_meta: The name of one fact in ``state_meta``, kept and shown
+                with the policy. ``search`` and ``query`` filter by any fact without it.
             max_active_ms: Give up on a Flow this many milliseconds after it was
                 created, or ``"infinity"``.
             max_releases: How many times a Flow may be handed back with ``release`` before

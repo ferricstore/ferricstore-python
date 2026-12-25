@@ -44,9 +44,9 @@ class WorkflowBudget:
         ...     return text
         >>> answers.start("answer-1", payload="6 times 7?")
         b'OK'
-        >>> (answers.worker().run_once()).applied
+        >>> answers.worker().run_once().applied
         1
-        >>> (client.budget_get("tokens")).used
+        >>> client.budget_get("tokens").used
         700
     """
 
@@ -191,11 +191,11 @@ class WorkflowBudget:
             >>> @answers.state("ask")
             ... def ask(ctx):
             ...     with ctx.budget("tokens", 1_000, limit=50_000, window_ms=86_400_000) as budget:
-            ...         left = (budget.commit(700, usage={"prompt": 500, "answer": 200})).remaining
+            ...         left = budget.commit(700, usage={"prompt": 500, "answer": 200}).remaining
             ...     print("tokens left today:", left)
             >>> answers.start("answer-1")
             b'OK'
-            >>> (answers.worker().run_once()).applied
+            >>> answers.worker().run_once().applied
             tokens left today: 49300
             1
         """
@@ -236,9 +236,9 @@ class WorkflowBudget:
             ...     return "42, as before"
             >>> answers.start("answer-1")
             b'OK'
-            >>> (answers.worker().run_once()).applied
+            >>> answers.worker().run_once().applied
             1
-            >>> (client.budget_get("tokens")).used
+            >>> client.budget_get("tokens").used
             0
         """
         if self._closed:

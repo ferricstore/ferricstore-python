@@ -811,7 +811,7 @@ class _ClientMutationsMixin(_ClientMixinBase):
             b'OK'
             >>> client.cancel("order-4", fencing_token=0, reason="customer changed their mind")
             b'OK'
-            >>> (client.get("order-4")).state
+            >>> client.get("order-4").state
             'cancelled'
         """
         _validate_fencing_token(fencing_token)
@@ -1062,7 +1062,7 @@ class _ClientMutationsMixin(_ClientMixinBase):
             >>> copies = client.fork(
             ...     "chat-2", to_event=created.decode(), group="model", arm="small", count=3
             ... )
-            >>> (client.fork_get("model"))["arms"]["small"]["counts"]
+            >>> client.fork_get("model")["arms"]["small"]["counts"]
             {'answer': 3}
         """
         return cast(
@@ -1088,7 +1088,7 @@ class _ClientMutationsMixin(_ClientMixinBase):
             b'OK'
             >>> [(created, _)] = client.history("chat-3")
             >>> copies = client.fork("chat-3", to_event=created.decode(), group="tone", arm="long")
-            >>> (client.fork_cancel("tone", reason="short wins"))["cancelled"]
+            >>> client.fork_cancel("tone", reason="short wins")["cancelled"]
             ['chat-3~tone~long~0']
         """
         response = self.executor.execute_command(*_fork_cancel_args(group, reason))

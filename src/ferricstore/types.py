@@ -1441,8 +1441,8 @@ class FlowRecord:
         correlation_id: Your id for everything that belongs to one request.
         attributes: Facts to filter by.
         state_meta: Facts about its states, by state.
-        indexed_state_meta: The one state fact that ``search`` can filter by, from the
-            type's policy.
+        indexed_state_meta: The state fact that the type's policy named when the Flow was
+            made.
         value_refs: Its named values by reference: ``value_refs["address"]["ref"]``.
         values: The named values you asked for.
         value_sizes: The sizes of values the server left out. The current servers send

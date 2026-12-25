@@ -49,7 +49,7 @@ class WorkflowClient:
         >>> worker = orders.worker()
         >>> [worker.run_once().applied, worker.run_once().applied]
         [1, 1]
-        >>> (flows.get("order-1")).state
+        >>> flows.get("order-1").state
         'completed'
         >>> flows.close()
     """
@@ -305,7 +305,7 @@ class WorkflowClient:
             retry_policy: How to retry failed work of this type. The client's when left out.
             retry: The same thing under a shorter name. Give only one of the two.
             states: Settings for single states: a :class:`FlowStatePolicy` for each name.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created.
                 ``"infinity"`` never gives up.
             max_releases: How often in a row a Flow may be released before a release counts

@@ -860,7 +860,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             >>> worker = QueueFlowWorker(client, type="email")
             >>> def send(job):
             ...     raise ConnectionError("mail server is down")
-            >>> (worker.run_once(send)).retried
+            >>> worker.run_once(send).retried
             1
             >>> worker.close()
         """

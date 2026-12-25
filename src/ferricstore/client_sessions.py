@@ -219,7 +219,7 @@ class PubSubSession:
             >>> confirmed = session.subscribe("orders", "refunds")
             >>> client.publish("refunds", "order-7")
             1
-            >>> (session.get_message(timeout=2)).channel
+            >>> session.get_message(timeout=2).channel
             'refunds'
             >>> session.close()
         """

@@ -37,7 +37,7 @@ class PolicySnapshot(_MappingResult):
         retry: The retry rules: ``max_retries``, ``backoff`` and ``exhausted_to``.
         retention: How long ended Flows and their history are kept.
         indexed_attributes: The attributes that ``attributes`` and ``stats`` can count.
-        indexed_state_meta: The one state fact that ``search`` may filter by.
+        indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
         governance: The rules for effects, when there are any.
         states: The rules of single states, by state.
         raw: The server's whole answer.

@@ -101,7 +101,7 @@ class SyncDurableWorkflowContextMixin:
             ...     return "imported"
             >>> imports.start("import-1")
             b'OK'
-            >>> (imports.worker().run_once()).applied
+            >>> imports.worker().run_once().applied
             importing customers
             importing orders
             1
@@ -176,7 +176,7 @@ class SyncDurableWorkflowContextMixin:
             ...     return "on its way"
             >>> orders.start("order-1")
             b'OK'
-            >>> (orders.worker().run_once()).applied
+            >>> orders.worker().run_once().applied
             paid with rec-77
             1
         """
