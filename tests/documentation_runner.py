@@ -20,6 +20,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import ferricstore
 from ferricstore import AsyncFlowClient, AsyncWorkflowClient, FlowClient, WorkflowClient
@@ -28,6 +29,7 @@ from tests.documentation_examples import CONTEXT_MODULES, Example
 
 DOCUMENTED_URL = "ferric://127.0.0.1:6388"
 DOCUMENTED_HTTP_URL = "https://flows.example.com"
+_DOCUMENTED_HOST = "127.0.0.1"
 
 # How a server says that it does not have what an example shows.
 _NOT_ON_THIS_SERVER = re.compile(
@@ -72,16 +74,17 @@ async def _run_session(example: Example, addresses: dict[str, str], pause: float
             names["ctx"] = await _context(client)
         for line in example.results:
             source = _with_addresses(line.source, addresses)
+            want = line.want.replace(_DOCUMENTED_HOST, urlsplit(url).hostname or "")
             may_lag = _MAY_LAG.search(source) is not None
             if may_lag:
                 await asyncio.sleep(pause)
-            problem = await _run_line(line, source, names)
+            problem = await _run_line(line, source, want, names)
             deadline = time.monotonic() + _LAG_SECONDS
             while problem and may_lag and not _CHANGES.search(source):
                 if time.monotonic() > deadline:
                     break
                 await asyncio.sleep(0.05)
-                problem = await _run_line(line, source, names)
+                problem = await _run_line(line, source, want, names)
             if problem:
                 return f"{example.where}\n    >>> {line.source.strip()}\n{problem}"
         return None
@@ -89,7 +92,9 @@ async def _run_session(example: Example, addresses: dict[str, str], pause: float
         await _settled(client.close())
 
 
-async def _run_line(line: doctest.Example, source: str, names: dict[str, Any]) -> str | None:
+async def _run_line(
+    line: doctest.Example, source: str, want: str, names: dict[str, Any]
+) -> str | None:
     flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
     code = compile(source, "<example>", "single", flags=flags, dont_inherit=True)
     error = None
@@ -98,14 +103,14 @@ async def _run_line(line: doctest.Example, source: str, names: dict[str, Any]) -
             await _settled(eval(code, names))
         except Exception as raised:
             error = raised
-    return _compare(line, output.getvalue(), error)
+    return _compare(line, want, output.getvalue(), error)
 
 
-def _compare(line: doctest.Example, output: str, error: Exception | None) -> str | None:
+def _compare(line: doctest.Example, want: str, output: str, error: Exception | None) -> str | None:
     if error is None:
-        if doctest.OutputChecker().check_output(line.want, output, _FLAGS):
+        if doctest.OutputChecker().check_output(want, output, _FLAGS):
             return None
-        return f"  shown:\n    {line.want.strip()}\n  got:\n    {output.strip()}"
+        return f"  shown:\n    {want.strip()}\n  got:\n    {output.strip()}"
     if line.exc_msg and line.exc_msg.split(":")[0].split(".")[-1] == type(error).__name__:
         return None
     if _NOT_ON_THIS_SERVER.search(str(error)):
