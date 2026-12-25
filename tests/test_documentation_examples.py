@@ -55,11 +55,6 @@ follow_imports = silent
 
 [mypy-langgraph.*,langchain_core.*]
 follow_imports = skip
-
-# The SDK itself has a stricter check of its own. mypy leaves out its mistakes here anyway when
-# the package is installed from this very directory, and shows them when it is not.
-[mypy-ferricstore.*]
-ignore_errors = true
 """
 
 
