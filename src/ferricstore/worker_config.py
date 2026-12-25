@@ -36,6 +36,8 @@ class ExceptionPolicy(str, Enum):
     Example:
         Never charge a card twice, whatever went wrong::
 
+            from ferricstore import ExceptionPolicy
+
             worker = charges.worker(exception_policy=ExceptionPolicy.FAIL)
     """
 
@@ -78,6 +80,8 @@ class ValueConfig:
 
     Example:
         A handler that looks at the same template several times::
+
+            from ferricstore import ValueConfig, WorkflowClient
 
             client = WorkflowClient.from_url(url, value_config=ValueConfig(local_cache=True))
     """
@@ -188,6 +192,8 @@ class WorkerConfig:
 
     Example:
         Twenty e-mails at a time, each held for a minute::
+
+            from ferricstore import QueueClient, WorkerConfig
 
             client = QueueClient.from_url(
                 url, worker_config=WorkerConfig(concurrency=20, batch_size=20, lease_ms=60_000)

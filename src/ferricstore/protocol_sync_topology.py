@@ -112,8 +112,8 @@ class TopologyProtocolAdapterPool(
         >>> adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
         >>> adapter.execute_command("FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued")
         b'OK'
-        >>> adapter.topology.shard_count
-        16
+        >>> len(adapter.topology.slots)
+        1024
         >>> adapter.close()
     """
 
@@ -545,8 +545,8 @@ class TopologyProtocolAdapterPool(
             >>> from ferricstore import TopologyProtocolAdapterPool
             >>> adapter = TopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
             >>> layout = adapter.refresh_topology()
-            >>> layout.shard_count
-            16
+            >>> len(layout.slots)
+            1024
             >>> adapter.close()
         """
         singleflight = getattr(self, "_refresh_singleflight", None)
@@ -615,8 +615,10 @@ class TopologyProtocolAdapterPool(
         """Send one command and learn where its time went.
 
         Use it when a command is slower than you expect: the trace tells waiting for the
-        connection, sending and waiting for the server apart. A FerricStore server refuses it
-        unless its trace option is on.
+        connection, sending and waiting for the server apart.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         Args:
             *args: The command's name, then its arguments.

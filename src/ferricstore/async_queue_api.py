@@ -1007,6 +1007,8 @@ class AsyncQueueClient:
         Example:
             ::
 
+                from ferricstore import AsyncQueueClient, JsonCodec, WorkerConfig
+
                 queues = AsyncQueueClient.from_url(
                     "ferrics://mailer:secret@db.example.com",
                     codec=JsonCodec(),
@@ -1101,6 +1103,8 @@ class AsyncQueueClient:
 
         Example:
             ::
+
+                from ferricstore import WorkerConfig
 
                 emails = queues.queue(type="email", worker_config=WorkerConfig(concurrency=50))
                 videos = queues.queue(type="video", worker_config=WorkerConfig(concurrency=2))

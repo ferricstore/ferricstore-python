@@ -47,6 +47,8 @@ class BackpressurePolicy:
     Example:
         A web server that must answer fast gives up after half a second::
 
+            from ferricstore import BackpressurePolicy, FlowClient
+
             client = FlowClient.from_url(url, backpressure=BackpressurePolicy(max_elapsed_ms=500))
     """
 

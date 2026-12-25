@@ -130,6 +130,8 @@ class StaleLeaseError(FerricStoreError):
     Example:
         Leave quietly when another worker took over::
 
+            from ferricstore import StaleLeaseError
+
             try:
                 client.complete(job.id, lease_token=job.lease_token,
                 fencing_token=job.fencing_token)
@@ -211,6 +213,8 @@ class EffectAlreadyReservedError(FerricStoreError):
     Example:
         Look up the charge an earlier run made::
 
+            from ferricstore import EffectAlreadyReservedError
+
             try:
                 ctx.effect("charge", "payment", idempotency_key=key).call(charge_card)
             except EffectAlreadyReservedError as error:
@@ -237,6 +241,8 @@ class LockHeldError(FerricStoreError):
     Example:
         Let one machine build the nightly report::
 
+            from ferricstore import LockHeldError
+
             try:
                 client.lock("report:nightly", owner="web-1", ttl_ms=60_000)
             except LockHeldError:
@@ -254,6 +260,8 @@ class LockNotOwnedError(FerricStoreError):
 
     Example:
         Stop when the lock was lost on the way::
+
+            from ferricstore import LockNotOwnedError
 
             try:
                 client.extend_lock("report:nightly", owner="web-1", ttl_ms=60_000)
@@ -295,6 +303,8 @@ class RequestOutcomeUnknownError(FerricStoreError):
     Example:
         Queue an order exactly once over a bad network::
 
+            from ferricstore import RequestOutcomeUnknownError
+
             try:
                 client.create("order-7", type="order", payload=order)
             except RequestOutcomeUnknownError:
@@ -332,6 +342,8 @@ class OverloadedError(FerricStoreError):
 
     Example:
         Tell a web client when to come back::
+
+            from ferricstore import OverloadedError
 
             try:
                 client.create("order-7", type="order")
@@ -381,6 +393,8 @@ class HttpError(FerricStoreError):
 
     Example:
         Tell a wrong password from a server that is down::
+
+            from ferricstore import HttpError
 
             try:
                 client.get("order-1")

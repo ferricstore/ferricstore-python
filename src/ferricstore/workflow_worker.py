@@ -409,6 +409,8 @@ class WorkflowWorker:
         Example:
             Stop when the container ends::
 
+                import signal
+
                 signal.signal(signal.SIGTERM, lambda *_: worker.stop())
                 worker.run()
         """

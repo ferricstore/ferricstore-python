@@ -170,7 +170,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
     several states, or on partitions you choose.
 
     Without a partition setting it sees only Flows that were made without a partition.
-    ``partition_key="ANY"`` takes all of them.
+    ``partition_key="ANY"`` takes all of them. ``prefer_partitions`` needs ferricstore2 0.2.12
+    or newer.
 
     Example:
         A GPU worker that takes any customer's job, and first those for the model it

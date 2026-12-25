@@ -14,15 +14,22 @@ class Codec(Protocol):
     or to encrypt payloads. Every program that reads the Flows needs the same codec.
 
     Example:
-        Keep payloads unreadable for the server:
+        Store long texts compressed:
 
-        >>> from ferricstore import FlowClient
-        >>> class EncryptedText:
+        >>> import zlib
+        >>> class CompressedText:
         ...     def encode(self, value):
-        ...         return box.encrypt(value.encode())
+        ...         return zlib.compress(value.encode())
+        ...
         ...     def decode(self, value):
-        ...         return None if value is None else box.decrypt(value).decode()
-        >>> secrets = FlowClient.from_url("ferric://127.0.0.1:6388", codec=EncryptedText())
+        ...         return None if value is None else zlib.decompress(value).decode()
+        >>> stored = CompressedText().encode("chapter one " * 1000)
+        >>> len(stored) < 100
+        True
+        >>> CompressedText().decode(stored)[:11]
+        'chapter one'
+
+        Give it to the client: ``FlowClient.from_url(url, codec=CompressedText())``.
     """
 
     def encode(self, value: Any) -> bytes:
@@ -36,6 +43,8 @@ class Codec(Protocol):
 
         Example:
             What the client calls when you create a Flow::
+
+                import msgpack
 
                 def encode(self, value):
                     return msgpack.packb(value)
@@ -52,6 +61,8 @@ class Codec(Protocol):
 
         Example:
             What the client calls when a worker claims a Flow::
+
+                import msgpack
 
                 def decode(self, value):
                     return None if value is None else msgpack.unpackb(value)

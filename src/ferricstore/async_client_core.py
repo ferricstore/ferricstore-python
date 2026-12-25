@@ -201,6 +201,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         Example:
             ::
 
+                from ferricstore import AsyncFlowClient
+
                 client = AsyncFlowClient.from_urls(
                     ["ferrics://db-1.example.com", "ferrics://db-2.example.com"],
                     trusted_hosts=["db-3.example.com"],
@@ -342,6 +344,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         Example:
             ::
 
+                from ferricstore import AsyncFlowClient
+
                 client = AsyncFlowClient.from_urls(["ferric://db-1:6388", "ferric://db-2:6388"])
                 await client.refresh_topology()
         """
@@ -370,6 +374,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Example:
             ::
+
+                from ferricstore import AsyncFlowClient
 
                 client = AsyncFlowClient.from_urls(["ferric://db-1:6388", "ferric://db-2:6388"])
                 print((await client.route("tenant-acme"))["leader_node"])
@@ -1097,6 +1103,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Example:
             ::
+
+                from ferricstore import AsyncFlowClient
 
                 leaving = AsyncFlowClient.from_url("ferric://db-3:6388")
                 try:

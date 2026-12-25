@@ -451,11 +451,9 @@ class FlowQueryIndexFormat:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
-
         >>> index = client.query_indexes().indexes[0]
-        >>> index.format.key
-        'ferric.flow.query.composite.key/v1'
+        >>> index.format.key.split("/")[-1]
+        'v1'
     """
 
     query_row: str

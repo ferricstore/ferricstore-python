@@ -399,6 +399,8 @@ def sync_open_push_subscription(
 class SyncFlowPushSubscription:
     """An open push subscription. ``open_push_subscription`` returns it.
 
+    Needs ferricstore2.
+
     ``recv`` gives you the Flows the server has sent, and ``grant_credits`` lets it send
     more. Use it in ``with``, or call ``close`` yourself. One connection carries up to 64
     of them. When the connection is lost the subscription ends: open a new one.

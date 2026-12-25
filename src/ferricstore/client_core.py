@@ -192,6 +192,8 @@ class _ClientCoreMixin(_ClientMixinBase):
         Example:
             ::
 
+                from ferricstore import FlowClient
+
                 client = FlowClient.from_urls(
                     ["ferrics://db-1.example.com", "ferrics://db-2.example.com"],
                     trusted_hosts=["db-3.example.com"],
@@ -334,6 +336,8 @@ class _ClientCoreMixin(_ClientMixinBase):
         Example:
             ::
 
+                from ferricstore import FlowClient
+
                 client = FlowClient.from_urls(["ferric://db-1:6388", "ferric://db-2:6388"])
                 client.refresh_topology()
         """
@@ -359,6 +363,8 @@ class _ClientCoreMixin(_ClientMixinBase):
 
         Example:
             ::
+
+                from ferricstore import FlowClient
 
                 client = FlowClient.from_urls(["ferric://db-1:6388", "ferric://db-2:6388"])
                 print((client.route("tenant-acme"))["leader_node"])

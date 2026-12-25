@@ -159,6 +159,9 @@ class SyncPreparedCommandMixin(ABC):
     ) -> dict[str, Any]:
         """Send a command the SDK has already read, and learn where its time went.
 
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
         The SDK reads a command once and then uses it several times, for example to route it
         and to send it. In a program ``execute_command`` is enough.
 
@@ -200,6 +203,9 @@ class SyncPreparedCommandMixin(ABC):
         lane_id: int,
     ) -> dict[str, Any]:
         """Send a command the SDK has already read on a lane, and learn where its time went.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         The SDK reads a command once and then uses it several times, for example to route it
         and to send it. In a program ``execute_command`` is enough.

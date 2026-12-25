@@ -788,9 +788,9 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
             async def draft(ctx):
                 return await agent(ctx)
 
-            @reply.state("approved", claim_values=["decision"])
+            @reply.state("approved")
             async def approved(ctx):
-                return await agent.resume(ctx, ctx.value("decision"))
+                return await agent.resume(ctx, await ctx.value("decision"))
     """
 
     graph: _AsyncGraph

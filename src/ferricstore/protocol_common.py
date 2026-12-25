@@ -428,8 +428,8 @@ class RoutingTopology:
     Example:
         >>> from ferricstore import RoutingTopology
         >>> layout = RoutingTopology.build(client.command("SHARDS"))
-        >>> layout.shard_count, len(layout.slots)
-        (16, 1024)
+        >>> len(layout.slots), layout.shard_count > 0
+        (1024, True)
     """
 
     route_epoch: int

@@ -525,6 +525,8 @@ class _ClientManagementMixin(_ClientMixinBase):
         Example:
             ::
 
+                from ferricstore import FlowClient
+
                 leaving = FlowClient.from_url("ferric://db-3:6388")
                 try:
                     leaving.cluster_leave()

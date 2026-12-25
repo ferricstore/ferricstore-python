@@ -755,6 +755,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         Example:
             A program that does nothing else::
 
+                from ferricstore import AsyncWorkflowClient
+
                 async def main():
                     flows = AsyncWorkflowClient.from_url(url)
                     orders = flows.workflow(type="order", initial_state="charge", block_ms=5_000)
@@ -879,6 +881,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
 
         Example:
             Stop when the container ends::
+
+                import asyncio
+                import signal
 
                 loop = asyncio.get_running_loop()
                 loop.add_signal_handler(signal.SIGTERM, orders.stop)

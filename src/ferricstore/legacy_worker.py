@@ -137,6 +137,8 @@ class Worker:
         Example:
             A program that does nothing else::
 
+                from ferricstore import Worker
+
                 Worker(notify, worker="mail-1").run_forever()
         """
         self._stop_event.clear()
@@ -159,6 +161,8 @@ class Worker:
 
         Example:
             Stop on Ctrl-C or when the container ends::
+
+                import signal
 
                 signal.signal(signal.SIGTERM, lambda *_: worker.stop())
         """

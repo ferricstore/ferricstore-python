@@ -1853,6 +1853,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
     async def fork_get(self, group: str) -> dict[str, Any]:
         """Read an experiment made with ``fork``: every arm, its copies and their states.
 
+        Needs FerricStore 0.12.25 or newer, or ferricstore2.
+
         Args:
             group: The experiment's name.
 
@@ -1879,6 +1881,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
     async def fork_cancel(self, group: str, *, reason: str | None = None) -> dict[str, Any]:
         """Cancel every copy of an experiment that has not ended.
+
+        Needs FerricStore 0.12.25 or newer, or ferricstore2.
 
         Args:
             group: The experiment's name.

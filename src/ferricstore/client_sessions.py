@@ -81,18 +81,19 @@ class CommandPipeline:
     Nothing is sent until ``execute``, or the end of a ``with`` block. If the block
     raises, nothing is sent at all.
 
-    Example:
-        Read two Flows with one round trip:
+    ferricstore2 0.2.11 refuses a pipeline that holds nothing but ``FLOW.GET`` commands. Read
+    several Flows there with ``query``, or one by one.
 
-        >>> from ferricstore import CreateItem
-        >>> made = client.create_many(
-        ...     None, [CreateItem("mail-1"), CreateItem("mail-2")], type="email"
-        ... )
+    Example:
+        Queue two e-mails with one round trip:
+
         >>> pipe = client.pipeline()
-        >>> pipe.command("FLOW.GET", "mail-1").command("FLOW.GET", "mail-2")
+        >>> pipe.command("FLOW.CREATE", "mail-1", "TYPE", "email")
         <...>
-        >>> [flow[b"state"] for flow in pipe.execute()]
-        [b'queued', b'queued']
+        >>> pipe.command("FLOW.CREATE", "mail-2", "TYPE", "email")
+        <...>
+        >>> pipe.execute()
+        [b'OK', b'OK']
     """
 
     def __init__(self, client: FlowClient) -> None:

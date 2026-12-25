@@ -381,11 +381,14 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
             FerricStoreError: No server answered.
 
         Example:
-            >>> from ferricstore import AsyncProtocolAdapter
-            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
-            >>> await adapter.supports_flow_push_delivery()
-            True
-            >>> await adapter.close()
+            Get Flows by push where the server can do it, and ask for them where it cannot::
+
+                if await adapter.supports_flow_push_delivery():
+                    jobs = await client.open_push_subscription(
+                        "resize", worker="w1", initial_credits=8
+                    )
+                else:
+                    claimed = await client.claim_flows("resize", worker="w1", limit=8)
         """
         await cast(Any, self)._ensure_connected()
         return adapter_supports_flow_push(self)

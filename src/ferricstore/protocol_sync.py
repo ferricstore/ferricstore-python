@@ -283,8 +283,10 @@ class ProtocolAdapter(
         """Send one command and learn where its time went.
 
         Use it when a command is slower than you expect: the trace tells waiting for the
-        connection, sending and waiting for the server apart. A FerricStore server refuses it
-        unless its trace option is on.
+        connection, sending and waiting for the server apart.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         Args:
             *args: The command's name, then its arguments.
@@ -315,6 +317,9 @@ class ProtocolAdapter(
         lane_id: int,
     ) -> dict[str, Any]:
         """Send one command on a lane you choose, and learn where its time went.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         A lane is one of the queues that share a connection: the server works through one lane
         in order, and through different lanes at the same time.

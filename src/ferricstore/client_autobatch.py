@@ -673,7 +673,7 @@ class AutobatchFlowClient:
             >>> batching = client.autobatch()
             >>> made = batching.create("order-1", type="order", state="paid")
             >>> [job] = batching.claim_due("order", state="paid", worker="w1")
-            >>> batching.transition(
+            >>> moved = batching.transition(
             ...     job.id,
             ...     from_state="running",
             ...     to_state="packed",
@@ -681,7 +681,8 @@ class AutobatchFlowClient:
             ...     fencing_token=job.fencing_token,
             ...     partition_key=job.partition_key,
             ... )
-            b'OK'
+            >>> client.get(job.id).state
+            'packed'
             >>> batching.close()
         """
         if return_record or partition_key is None or state_meta is not None:
