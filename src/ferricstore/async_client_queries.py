@@ -548,7 +548,9 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             A list of ``{"name": ..., "count": ...}``, the most used first.
 
         Example:
-            >>> policy = await client.install_policy("ticket", indexed_attributes=["region", "plan"])
+            >>> policy = await client.install_policy(
+            ...     "ticket", indexed_attributes=["region", "plan"]
+            ... )
             >>> await client.create("ticket-1", type="ticket", attributes={"region": "eu"})
             b'OK'
             >>> await client.attributes("ticket") == [{"name": "region", "count": 1}]
