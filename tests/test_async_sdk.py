@@ -31,6 +31,7 @@ from ferricstore import (
     transition,
 )
 from ferricstore.async_wake import AsyncFlowWakeCoordinator
+from ferricstore.command_grammar import WHOLE_VALUE_BYTES
 from ferricstore.types import ClaimedFlow
 from ferricstore.worker_drain import HandledOutcomes, WorkerDrain
 
@@ -3900,7 +3901,12 @@ def test_async_workflow_can_claim_and_fetch_value_refs():
         assert seen == {"cached": b"one", "remote": b"two"}
         assert "VALUE" in executor.calls[0]
         assert "cached" in executor.calls[0]
-        assert executor.calls[1] == ("FLOW.VALUE.MGET", "ref-remote")
+        assert executor.calls[1] == (
+            "FLOW.VALUE.MGET",
+            "ref-remote",
+            "MAX_BYTES",
+            WHOLE_VALUE_BYTES,
+        )
         assert executor.calls[2][0] == "FLOW.COMPLETE_MANY"
 
     asyncio.run(run())

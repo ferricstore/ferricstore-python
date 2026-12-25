@@ -9,6 +9,9 @@ from typing import Any
 from ferricstore.errors import InvalidCommandError
 from ferricstore.flow_options import FlowOptionPlan
 
+WHOLE_VALUE_BYTES = 1 << 30
+"""The limit of a read without a limit. No server stores a value of 1 GiB."""
+
 
 def command_token(value: Any) -> str:
     """Normalize a command grammar token without constraining opaque values."""
@@ -46,6 +49,16 @@ def consume_counted_arguments(
     if end > len(args):
         raise InvalidCommandError(f"{label} count exceeds the remaining arguments")
     return CountedArguments(tuple(args[start:end]), end, count)
+
+
+def flow_value_mget_args(refs: Sequence[str], max_bytes: int | None = None) -> list[Any]:
+    """Build the command that reads stored values, whole when there is no limit.
+
+    ferricstore2 answers only the size of a value over 64 KiB when the command does not
+    say how large a value may be, so the command always says it.
+    """
+    limit = WHOLE_VALUE_BYTES if max_bytes is None else max_bytes
+    return ["FLOW.VALUE.MGET", *refs, "MAX_BYTES", limit]
 
 
 def split_flow_value_mget(
@@ -149,12 +162,14 @@ def parse_stream_read(
 
 
 __all__ = [
+    "WHOLE_VALUE_BYTES",
     "CountedArguments",
     "StreamReadGrammar",
     "command_token",
     "consume_counted_arguments",
     "find_flow_many_item_marker",
     "flow_create_many_item_count",
+    "flow_value_mget_args",
     "parse_stream_read",
     "require_nonnegative_count",
     "split_flow_value_mget",

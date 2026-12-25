@@ -40,7 +40,7 @@ from ferricstore.workflow_types import (
     FLOW_MANY_BATCH_LIMIT as FLOW_MANY_BATCH_LIMIT,
 )
 from ferricstore.workflow_types import WorkflowHost
-from ferricstore.workflow_values import left_out, references
+from ferricstore.workflow_values import references
 
 if TYPE_CHECKING:
     from ferricstore.client_core import FlowClient
@@ -1897,14 +1897,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         if not found:
             return {}
         refs = list(found.values())
-        max_bytes = self._value_max_bytes()
-        fetched = self.client.value_mget(refs, max_bytes=max_bytes)
-        if max_bytes is None:
-            large, size = left_out(fetched)
-            if large:
-                whole = self.client.value_mget([refs[i] for i in large], max_bytes=size)
-                for index, value in zip(large, whole, strict=True):
-                    fetched[index] = value
+        fetched = self.client.value_mget(refs, max_bytes=self._value_max_bytes())
         return dict(zip(found, fetched, strict=True))
 
     def _value_max_bytes(self) -> int | None:

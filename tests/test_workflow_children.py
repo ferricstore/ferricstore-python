@@ -16,6 +16,7 @@ from ferricstore import (
     complete,
     transition,
 )
+from ferricstore.command_grammar import WHOLE_VALUE_BYTES
 from ferricstore.errors import FerricStoreError
 
 
@@ -109,7 +110,7 @@ def mget_values(args):
         "ref-small": json.dumps({"url": "s3://small"}).encode(),
         "ref-large": json.dumps({"message": "too large"}).encode(),
     }
-    return [values.get(ref) for ref in args[1:] if ref != "MAX_BYTES"]
+    return [values.get(ref) for ref in args[1 : args.index("MAX_BYTES")]]
 
 
 def spawn_args(call):
@@ -253,7 +254,7 @@ def test_child_results_decodes_statuses_results_and_errors_in_one_value_read():
     )
     assert executor.calls == [
         ("FLOW.GET", "image-1", "PARTITION", "tenant-a"),
-        ("FLOW.VALUE.MGET", "ref-large", "ref-small"),
+        ("FLOW.VALUE.MGET", "ref-large", "ref-small", "MAX_BYTES", WHOLE_VALUE_BYTES),
     ]
 
 

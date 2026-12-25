@@ -48,7 +48,11 @@ The project is currently public alpha. APIs may change before `1.0`.
 - `WorkerConfig(lease_ms=...)` reaches async queues and all workflow workers, and
   `AsyncQueue.worker()` takes `priority`.
 - `ctx.value(...)` loads a value that did not come with the claim, whatever the
-  worker's settings, and a value over 64 KiB comes whole.
+  worker's settings.
+- Fixed `step`, `value_mget` and `child_results` for values over 64 KiB on
+  ferricstore2. A step that was done before answered `{"value_size": ...}` or an error
+  where its result belongs, and so did the others. Values now come whole unless you
+  give a `max_bytes`.
 - `client.get(id, payload=True)` returns the payload, the result and the error of a
   Flow. `FlowRecord` has `attempts`, `created_at_ms`, `updated_at_ms`,
   `next_run_at_ms`, `result_ref`, `error_ref` and the sizes as properties.

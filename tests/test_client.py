@@ -23,6 +23,7 @@ from ferricstore import (
     StaleLeaseError,
 )
 from ferricstore.backpressure import BackpressureController
+from ferricstore.command_grammar import WHOLE_VALUE_BYTES
 from ferricstore.errors import (
     FerricStoreError,
     InvalidCommandError,
@@ -77,7 +78,7 @@ class FakeExecutor:
             record[b"values"] = {b"order": b"order-bytes"}
             record[b"value_refs"] = {b"order": {b"ref": b"ref-order"}}
         if command == "FLOW.VALUE.MGET":
-            return list(args[1:])
+            return list(args[1 : args.index("MAX_BYTES")])
         if command in {"FLOW.POLICY.SET", "FLOW.POLICY.GET"}:
             return {b"type": str(args[1]).encode(), b"generation": 1}
         if command == "FLOW.ATTRIBUTES":
@@ -2299,7 +2300,13 @@ def test_value_put_named_options_and_value_mget_decode_values():
         "OVERRIDE",
         "true",
     )
-    assert executor.calls[1] == ("FLOW.VALUE.MGET", "ref-a", "ref-b")
+    assert executor.calls[1] == (
+        "FLOW.VALUE.MGET",
+        "ref-a",
+        "ref-b",
+        "MAX_BYTES",
+        WHOLE_VALUE_BYTES,
+    )
 
 
 def test_value_mget_normalizes_omission_metadata_recursively():

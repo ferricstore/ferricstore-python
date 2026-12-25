@@ -42,7 +42,7 @@ from ferricstore.workflow_effect_core import (
     resolve_operation_digest,
 )
 from ferricstore.workflow_types import AsyncWorkflowHost
-from ferricstore.workflow_values import left_out, references
+from ferricstore.workflow_values import references
 
 
 class AsyncWorkflowFlowCommands:
@@ -1932,14 +1932,7 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
         if not found:
             return {}
         refs = list(found.values())
-        max_bytes = self.workflow.value_max_bytes
-        fetched = await self.client.value_mget(refs, max_bytes=max_bytes)
-        if max_bytes is None:
-            large, size = left_out(fetched)
-            if large:
-                whole = await self.client.value_mget([refs[i] for i in large], max_bytes=size)
-                for index, value in zip(large, whole, strict=True):
-                    fetched[index] = value
+        fetched = await self.client.value_mget(refs, max_bytes=self.workflow.value_max_bytes)
         return dict(zip(found, fetched, strict=True))
 
     def budget(
