@@ -59,8 +59,8 @@ def test_publish_requires_tag_validation_and_live_integration() -> None:
 
 
 def test_rewind_reason_requires_oss_0119_without_changing_compatibility_smoke() -> None:
-    readme = (REPOSITORY / "README.md").read_text()
-    assert "Rewind reason persistence requires FerricStore OSS 0.11.19 or newer" in readme
+    history = (REPOSITORY / "docs" / "history.md").read_text()
+    assert "Rewind reason persistence requires FerricStore OSS 0.11.19 or newer" in history
 
     workflow = (REPOSITORY / ".github" / "workflows" / "extended-validation.yml").read_text()
     compatibility_job = workflow.split("  compatibility:", 1)[1].split("\n  tls-auth:", 1)[0]
@@ -132,9 +132,9 @@ def test_tls_http_integration_is_required_by_ci_and_publish() -> None:
         )
         assert 'python -m pip install -e ".[dev]"' in integration_job
 
-    readme = (REPOSITORY / "README.md").read_text()
-    assert "run_http_integration.sh" in readme
-    assert "FERRICSTORE_CA_FILE" in readme
+    development = (REPOSITORY / "docs" / "local-development.md").read_text()
+    assert "run_http_integration.sh" in development
+    assert "FERRICSTORE_CA_FILE" in development
 
 
 def test_http_redirect_responsibility_is_documented_without_disabling_redirects() -> None:

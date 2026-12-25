@@ -10,7 +10,14 @@ from ferricstore import FlowClient, FlowFields, FlowQuery, flow_param
 from ferricstore.protocol_commands import build_protocol_command
 
 _ROOT = Path(__file__).resolve().parents[1]
-_DOCUMENTATION = ("README.md", "docs/client.md", "docs/sdk.md")
+_DOCUMENTATION = (
+    "README.md",
+    *(
+        f"docs/{path.name}"
+        for path in (_ROOT / "docs").glob("*.md")
+        if path.name != "langgraph.md"  # The LangGraph store has a search() of its own.
+    ),
+)
 _QUERY_HELPERS = {
     "list",
     "search",
