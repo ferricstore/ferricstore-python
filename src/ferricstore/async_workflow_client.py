@@ -1,3 +1,5 @@
+"""Make workflows: Flows that go through several states, with a handler for each."""
+
 from __future__ import annotations
 
 import sys
@@ -32,7 +34,33 @@ def _default_value_config() -> ValueConfig:
 
 
 class AsyncWorkflowClient:
-    """High-level async durable workflow client."""
+    """A client that makes workflows.
+
+    Use a workflow when work has steps, such as charge, pack and ship: each step gets
+    its own handler, attempts and lease, and a crash goes on from the last step that was
+    stored. For work with one step a :class:`AsyncQueueClient` is enough.
+
+    Everything the :class:`AsyncFlowClient` can do is here too: ``flows.get(...)`` is
+    passed on.
+
+    Example:
+        >>> from ferricstore import AsyncWorkflowClient, complete, transition
+        >>> flows = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
+        >>> orders = flows.workflow(type="order", initial_state="charge", states=["charge", "ship"])
+        >>> @orders.state("charge")
+        ... async def charge(ctx):
+        ...     return transition("ship")
+        >>> @orders.state("ship")
+        ... async def ship(ctx):
+        ...     return complete(result="on its way")
+        >>> await orders.start_flow("order-1", payload="3 books")
+        b'OK'
+        >>> result = await orders.run_once()  # charge
+        >>> result = await orders.run_once()  # ship
+        >>> (await flows.get("order-1")).state
+        'completed'
+        >>> await flows.close()
+    """
 
     def __init__(
         self,
@@ -44,6 +72,16 @@ class AsyncWorkflowClient:
         value_config: ValueConfig | None = None,
         _owns_clients: bool = False,
     ) -> None:
+        """Make a workflow client from a client you have. Use ``from_url`` for an address.
+
+        Args:
+            client: A :class:`AsyncFlowClient`, or an address.
+            claim_client: Another one for the workers' claims, so that a claim that waits
+                for work does not hold up the rest.
+            retry_policy: How to retry, for every workflow made here.
+            worker_config: Settings for all workers made here. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+        """
         resolved_value_config = (
             value_config if value_config is not None else _default_value_config()
         )
@@ -94,6 +132,36 @@ class AsyncWorkflowClient:
         value_config: ValueConfig | None = None,
         **kwargs: Any,
     ) -> AsyncWorkflowClient:
+        """Connect to a server and make a workflow client.
+
+        Close it when you are done: it owns its connections.
+
+        Args:
+            url: Where the server is, such as ``"ferric://127.0.0.1:6388"``.
+            retry_policy: How to retry, for every workflow made here.
+            worker_config: Settings for all workers made here. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+            **kwargs: How to connect. For ``ferric://`` the usual ones are ``timeout``
+                (seconds to wait for an answer, 30), ``max_connections`` (1), ``username``
+                and ``password``, and ``ssl_context``; all are listed at
+                :class:`AsyncProtocolAdapter`. For ``http://`` see
+                :class:`AsyncHttpAdapter`.
+
+        Returns:
+            The client.
+
+        Example:
+            Dicts as payloads, and a minute of patience for the server:
+
+            >>> from ferricstore import AsyncWorkflowClient, JsonCodec
+            >>> flows = AsyncWorkflowClient.from_url(
+            ...     "ferric://127.0.0.1:6388", codec=JsonCodec(), timeout=60
+            ... )
+            >>> orders = flows.workflow(type="order", states=["queued"])
+            >>> await orders.start_flow("order-1", payload={"books": 3})
+            b'OK'
+            >>> await flows.close()
+        """
         resolved_value_config = (
             value_config if value_config is not None else _default_value_config()
         )
@@ -169,6 +237,47 @@ class AsyncWorkflowClient:
         value_config: ValueConfig | None = None,
         **kwargs: Any,
     ) -> AsyncWorkflow:
+        """Make a workflow: one type of Flow, and the handlers for its states.
+
+        Nothing is sent to the server. Add a handler for each state with ``@workflow.state``.
+
+        Args:
+            type: The type of Flow that belongs to this workflow.
+            states: The states that get a handler. ``[initial_state]`` when left out.
+            initial_state: The state a new Flow starts in; ``"queued"`` when left out. It
+                must be one of ``states``.
+            partition_by: Names of facts that decide the partition, such as
+                ``("customer",)``. Pass ``customer="ann"`` when you start a Flow: all Flows of
+                that customer then share a partition, so they can be found together and can
+                share values.
+            retry_policy: How to retry. The client's when left out.
+            worker_config: Settings for all its workers. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+            **kwargs: Settings for the workers, such as ``workers=4`` or ``block_ms=5_000``.
+                See :class:`AsyncWorkflow`.
+
+        Returns:
+            An :class:`AsyncWorkflow`, which is the worker as well.
+
+        Raises:
+            ValueError: ``initial_state`` is not one of ``states``, or a setting is out of
+                range.
+
+        Example:
+            Four claim loops that wait at the server for work:
+
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> flows = AsyncWorkflowClient(client)
+            >>> orders = flows.workflow(
+            ...     type="order",
+            ...     states=["charge", "ship"],
+            ...     initial_state="charge",
+            ...     workers=4,
+            ...     block_ms=5_000,
+            ... )
+            >>> await orders.start_flow("order-1", payload="3 books")
+            b'OK'
+        """
         from ferricstore.async_queue_runtime import ASYNC_WORKFLOW_CONFIG_KEYS
         from ferricstore.async_workflow_runtime import AsyncWorkflow
 
@@ -206,6 +315,38 @@ class AsyncWorkflowClient:
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of a type: attempts, waits, limits.
+
+        A workflow has its own ``install_policy``, which also sends what you gave to
+        ``@workflow.state``. Call one of them once when your program starts.
+
+        Args:
+            type: The type of Flow.
+            retry_policy: How to retry failed work of this type. The client's when left out.
+            retry: The same thing under a shorter name. Give only one of the two.
+            states: Settings for single states: a :class:`FlowStatePolicy` for each name.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created.
+                ``"infinity"`` never gives up.
+            max_releases: How often in a row a Flow may be released before a release counts
+                as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            expected_generation: Write only when the policy still has this ``generation``,
+                from ``policy_get``. Use it when several programs change the policy.
+            replace: ``True`` (the default here) takes away settings of an earlier policy
+                that you do not name now. ``False`` keeps them.
+
+        Returns:
+            The policy as stored, a :class:`PolicySnapshot`.
+
+        Example:
+            >>> from ferricstore import RetryPolicy, AsyncWorkflowClient
+            >>> flows = AsyncWorkflowClient(client)
+            >>> policy = await flows.install_policy(
+            ...     "order", retry_policy=RetryPolicy(max_retries=5)
+            ... )
+            >>> policy.retry["max_retries"]
+            5
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -221,6 +362,15 @@ class AsyncWorkflowClient:
         return await self.flow.install_policy(type, **kwargs)
 
     async def close(self) -> None:
+        """Close the connections this client opened.
+
+        A client you passed in stays open: close it yourself. Stop the workers first.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> flows = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
+            >>> await flows.close()
+        """
         await self._close_coordinator.run(self._close_owned_clients)
 
     async def _close_owned_clients(self) -> None:
@@ -257,6 +407,7 @@ class AsyncWorkflowClient:
         await close_resources_async(resources)
 
     def __getattr__(self, name: str) -> Any:
+        """Pass every other name on to the :class:`AsyncFlowClient` it sends with."""
         return getattr(self.flow, name)
 
 

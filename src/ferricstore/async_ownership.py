@@ -1,3 +1,5 @@
+"""Which ``async`` clients a queue or workflow made itself and must close."""
+
 from __future__ import annotations
 
 import asyncio

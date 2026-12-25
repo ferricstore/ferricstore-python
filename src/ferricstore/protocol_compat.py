@@ -1,3 +1,5 @@
+"""Where older private names of ``ferricstore.protocol`` live now."""
+
 from __future__ import annotations
 
 # ruff: noqa: SIM905

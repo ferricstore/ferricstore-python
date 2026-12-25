@@ -1,3 +1,5 @@
+"""How a workflow finds the partition of a new Flow."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence

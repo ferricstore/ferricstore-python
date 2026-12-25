@@ -1,3 +1,5 @@
+"""A client that gathers calls from many threads into batches by itself."""
+
 from __future__ import annotations
 
 import atexit
@@ -61,7 +63,27 @@ class _BatchOp:
 
 
 class AutobatchFlowClient:
-    """Thread-safe auto-batching wrapper for hot Flow write commands."""
+    """Sends writes from many threads together. Made by ``client.autobatch()``.
+
+    Its methods look like the client's. Each call waits for its own answer, while a
+    background thread puts calls that arrive at nearly the same time into one request.
+    Everything it does not have itself, such as ``claim_due``, goes to the client
+    unchanged. Calls whose batch goes wrong get their own error; the others are not
+    affected.
+
+    Example:
+        Fifty threads make Flows with far fewer than fifty requests:
+
+        >>> from concurrent.futures import ThreadPoolExecutor
+        >>> batching = client.autobatch(max_batch=100, max_delay_ms=2)
+        >>> with ThreadPoolExecutor(50) as pool:
+        ...     made = list(
+        ...         pool.map(lambda n: batching.create(f"mail-{n}", type="email"), range(50))
+        ...     )
+        >>> made.count(b"OK")
+        50
+        >>> batching.close()
+    """
 
     def __init__(
         self,
@@ -71,6 +93,14 @@ class AutobatchFlowClient:
         max_delay_ms: float = 1.0,
         max_pending: int = 10_000,
     ) -> None:
+        """Start the background thread. Use ``client.autobatch()`` instead.
+
+        Args:
+            client: The client to send with.
+            max_batch: Send as soon as this many are waiting, up to 1,000.
+            max_delay_ms: Send after this many milliseconds even when fewer wait.
+            max_pending: How many may wait in total. A call beyond that blocks.
+        """
         max_batch = validate_positive_int(max_batch, name="max_batch")
         max_pending = validate_positive_int(max_pending, name="max_pending")
         delay_ms = validate_thread_wait_milliseconds(max_delay_ms, name="max_delay_ms")
@@ -91,9 +121,22 @@ class AutobatchFlowClient:
         atexit.register(self._close_at_exit)
 
     def __getattr__(self, name: str) -> Any:
+        """Give everything else, such as ``claim_due``, from the client unchanged."""
         return getattr(self.client, name)
 
     def close(self, timeout: float | None = 5.0) -> None:
+        """Send what is waiting and stop the background thread. The client stays open.
+
+        Args:
+            timeout: How long to wait for that, in seconds. ``None`` waits without end.
+
+        Raises:
+            TimeoutError: It is still sending. Call it again to wait longer.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> batching.close()
+        """
         if timeout is not None:
             timeout = validate_thread_wait_seconds(timeout, name="close timeout")
         with self._condition:
@@ -115,6 +158,19 @@ class AutobatchFlowClient:
             self.close(timeout=1.0)
 
     def flush(self) -> None:
+        """Send what is waiting now, and return when it is stored.
+
+        For a program that used ``create_async`` or ``complete_async`` and wants to be sure
+        before it goes on. Errors stay in the futures.
+
+        Example:
+            >>> batching = client.autobatch(max_delay_ms=1_000)
+            >>> upcoming = batching.create_async("mail-1", type="email")
+            >>> batching.flush()
+            >>> upcoming.done()
+            True
+            >>> batching.close()
+        """
         marker: Future[Any] = DeferredCallbackFuture()
         self._enqueue(_BatchOp("flush", ("flush", id(marker)), {}, marker))
         marker.result()
@@ -140,6 +196,42 @@ class AutobatchFlowClient:
         value_refs: dict[str, str] | None = None,
         return_record: bool = False,
     ) -> Future[FlowRecord | bytes]:
+        """Put a new Flow in the next batch and go on without waiting.
+
+        Args:
+            id: The Flow's id.
+            type: The type of work.
+            state: The state it starts in.
+            payload: The input, run through the client's codec.
+            partition_key: Its partition. Without one the server chooses.
+            parent_flow_id: The Flow this one belongs to.
+            root_flow_id: The first Flow of the family.
+            correlation_id: A text shared by everything of one request.
+            run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
+                Now when left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            priority: 0 (the default) to 2; a higher one is claimed first.
+            idempotent: ``True`` accepts a Flow that is there already with the same
+                content, for a call you repeat.
+            max_active_ms: Give up on the Flow this many milliseconds after it was
+                created, or ``"infinity"``.
+            state_meta: Facts about the state it starts in, up to 16.
+            values: Named values to store beside the payload, run through the codec.
+            value_refs: Named values given by reference (name to ``ref``).
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            A future. Its ``result()`` is ``b"OK"``, or raises what ``create`` would.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> upcoming = batching.create_async("mail-1", type="email")
+            >>> upcoming.result(timeout=5)
+            b'OK'
+            >>> batching.close()
+        """
         max_active_ms = normalize_optional_max_active_ms(max_active_ms)
         future: Future[FlowRecord | bytes] = DeferredCallbackFuture()
         if (
@@ -248,6 +340,47 @@ class AutobatchFlowClient:
         value_refs: dict[str, str] | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """Make a Flow, together with others that are made at the same time.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            type: The type of work.
+            state: The state it starts in.
+            payload: The input, run through the client's codec.
+            partition_key: Its partition. Without one the server chooses.
+            parent_flow_id: The Flow this one belongs to.
+            root_flow_id: The first Flow of the family.
+            correlation_id: A text shared by everything of one request.
+            run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
+                Now when left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            priority: 0 (the default) to 2; a higher one is claimed first.
+            idempotent: ``True`` accepts a Flow that is there already with the same
+                content, for a call you repeat.
+            max_active_ms: Give up on the Flow this many milliseconds after it was
+                created, or ``"infinity"``.
+            state_meta: Facts about the state it starts in, up to 16.
+            values: Named values to store beside the payload, run through the codec.
+            value_refs: Named values given by reference (name to ``ref``).
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowAlreadyExistsError: There is a Flow with this id.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> batching.create("mail-1", type="email", payload="to ann@example.com")
+            b'OK'
+            >>> batching.close()
+        """
         return self.create_async(
             id,
             type=type,
@@ -286,6 +419,49 @@ class AutobatchFlowClient:
         now_ms: int | None = None,
         return_record: bool = False,
     ) -> Future[FlowRecord | bytes]:
+        """Put a finished Flow in the next batch and go on without waiting.
+
+        Args:
+            id: The Flow's id.
+            lease_token: The token the claim gave you.
+            fencing_token: The fencing token the claim gave you.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim. When
+                left out, the call goes out at once, by itself.
+            result: What the work produced, run through the client's codec.
+            payload: A new payload.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the state it ends in, up to 16.
+            ttl_ms: How long to keep the finished Flow, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            A future. Its ``result()`` is ``b"OK"``, or raises what ``complete`` would.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("mail-1", type="email")
+            >>> [job] = batching.claim_due("email", worker="mailer-1")
+            >>> done = batching.complete_async(
+            ...     job.id,
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     partition_key=job.partition_key,
+            ... )
+            >>> done.result(timeout=5)
+            b'OK'
+            >>> batching.close()
+        """
         future: Future[FlowRecord | bytes] = DeferredCallbackFuture()
         if return_record or partition_key is None or state_meta is not None:
             self._enqueue(
@@ -368,6 +544,55 @@ class AutobatchFlowClient:
         now_ms: int | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """Finish a Flow, together with others that finish at the same time.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            lease_token: The token the claim gave you.
+            fencing_token: The fencing token the claim gave you.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim. When
+                left out, the call goes out at once, by itself.
+            result: What the work produced, run through the client's codec.
+            payload: A new payload.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the state it ends in, up to 16.
+            ttl_ms: How long to keep the finished Flow, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("mail-1", type="email")
+            >>> [job] = batching.claim_due("email", worker="mailer-1")
+            >>> batching.complete(
+            ...     job.id,
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     partition_key=job.partition_key,
+            ... )
+            b'OK'
+            >>> batching.close()
+        """
         return self.complete_async(
             id,
             lease_token=lease_token,
@@ -405,6 +630,61 @@ class AutobatchFlowClient:
         priority: int | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """Move a Flow you hold to its next state, together with others at the same time.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            from_state: Its state now: ``"running"`` for a Flow you claimed.
+            to_state: The next state.
+            lease_token: The token the claim gave you.
+            fencing_token: The fencing token the claim gave you.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim. When
+                left out, the call goes out at once, by itself.
+            payload: A new payload.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the new state, up to 16.
+            run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
+                Now when left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            priority: 0 to 2; a higher one is claimed first.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("order-1", type="order", state="paid")
+            >>> [job] = batching.claim_due("order", state="paid", worker="w1")
+            >>> moved = batching.transition(
+            ...     job.id,
+            ...     from_state="running",
+            ...     to_state="packed",
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     partition_key=job.partition_key,
+            ... )
+            >>> client.get(job.id).state
+            'packed'
+            >>> batching.close()
+        """
         if return_record or partition_key is None or state_meta is not None:
             return self.client.transition(
                 id,
@@ -483,6 +763,57 @@ class AutobatchFlowClient:
         now_ms: int | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """Give back a Flow whose work failed, to be tried again later.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            lease_token: The token the claim gave you.
+            fencing_token: The fencing token the claim gave you.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim. When
+                left out, the call goes out at once, by itself.
+            error: What went wrong, run through the client's codec.
+            payload: A new payload.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the state, up to 16.
+            run_at_ms: When to try again, in milliseconds since 1970. The type's retry
+                policy decides when left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("mail-1", type="email")
+            >>> [job] = batching.claim_due("email", worker="mailer-1")
+            >>> batching.retry(
+            ...     job.id,
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     partition_key=job.partition_key,
+            ...     error="mail server is down",
+            ... )
+            b'OK'
+            >>> batching.close()
+        """
         if return_record or partition_key is None or state_meta is not None:
             return self.client.retry(
                 id,
@@ -555,6 +886,56 @@ class AutobatchFlowClient:
         now_ms: int | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """End a Flow as ``failed``, without another try.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            lease_token: The token the claim gave you.
+            fencing_token: The fencing token the claim gave you.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim. When
+                left out, the call goes out at once, by itself.
+            error: What went wrong, run through the client's codec.
+            payload: A new payload.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the state it ends in, up to 16.
+            ttl_ms: How long to keep the failed Flow, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("mail-1", type="email")
+            >>> [job] = batching.claim_due("email", worker="mailer-1")
+            >>> batching.fail(
+            ...     job.id,
+            ...     lease_token=job.lease_token,
+            ...     fencing_token=job.fencing_token,
+            ...     partition_key=job.partition_key,
+            ...     error="no such address",
+            ... )
+            b'OK'
+            >>> batching.close()
+        """
         if return_record or partition_key is None or state_meta is not None:
             return self.client.fail(
                 id,
@@ -626,6 +1007,50 @@ class AutobatchFlowClient:
         now_ms: int | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
+        """End a Flow that is not needed any more, together with others at the same time.
+
+        Waits until the batch it went out in is stored, so call it from several threads:
+        one thread alone gains nothing and waits ``max_delay_ms`` each time.
+
+        Args:
+            id: The Flow's id.
+            fencing_token: The Flow's current fencing token: ``get(...).fencing_token``.
+            lease_token: The token of the claim, when you hold the Flow.
+            partition_key: The Flow's partition. When left out, the call goes out at once,
+                by itself.
+            reason: Why, run through the client's codec.
+            values: Named values to store with the Flow in the same write, run through the
+                client's codec.
+            value_refs: Named values to add by reference (name to ``ref``), for values you
+                stored with ``value_put``.
+            drop_values: Names of values to take away.
+            override_values: Names in ``values`` that may replace a value that is already
+                there. Without it a name keeps its value and the call is refused.
+            attributes_merge: Attributes to set. The others stay as they are.
+            attributes_delete: Names of attributes to take away.
+            state_meta: Facts about the state it ends in, up to 16.
+            ttl_ms: How long to keep the cancelled Flow, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+            return_record: ``True`` returns the Flow as it now is. The call then goes out at
+                once, by itself.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> batching = client.autobatch()
+            >>> made = batching.create("mail-1", type="email", partition_key="acme")
+            >>> batching.cancel(
+            ...     "mail-1", partition_key="acme", fencing_token=0, reason="not needed"
+            ... )
+            b'OK'
+            >>> batching.close()
+        """
         if return_record or partition_key is None or state_meta is not None:
             return self.client.cancel(
                 id,

@@ -1,3 +1,5 @@
+"""How a queue worker claims Flows, also ahead of the running handler."""
+
 from __future__ import annotations
 
 import threading
@@ -16,7 +18,9 @@ from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
 from ferricstore.worker_drain import HeldJobs, WorkerDrain
 from ferricstore.worker_models import QueueFlowWorkerResult
 
+#: A function that handles one claimed Flow.
 FlowHandler = Callable[[FlowJob], Any]
+#: A function that handles many claimed Flows at once.
 FlowBatchHandler = Callable[[list[FlowJob]], Any]
 
 

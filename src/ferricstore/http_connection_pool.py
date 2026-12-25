@@ -1,3 +1,5 @@
+"""Keeps HTTP connections open for the next request."""
+
 from __future__ import annotations
 
 import select

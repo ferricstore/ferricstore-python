@@ -1,3 +1,5 @@
+"""Reads the server's metrics text."""
+
 from __future__ import annotations
 
 from typing import Any

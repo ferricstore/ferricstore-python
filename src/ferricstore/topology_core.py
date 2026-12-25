@@ -1,3 +1,5 @@
+"""Which server gets a command, and how a batch is split between servers."""
+
 from __future__ import annotations
 
 import threading
@@ -14,17 +16,21 @@ class ControlEndpointSelector:
     """Keep one ordered, last-known-good control endpoint view for sync and async pools."""
 
     def __init__(self, seed_urls: Sequence[str]) -> None:
+        """Start with the addresses the user gave."""
         self._seed_urls = tuple(dict.fromkeys(seed_urls))
         self._last_good_url: str | None = None
 
     def mark_success(self, url: str) -> None:
+        """Remember the address that answered, to ask it first the next time."""
         self._last_good_url = url
 
     @property
     def preferred_url(self) -> str | None:
+        """The address that answered last. ``None`` when none has yet."""
         return self._last_good_url
 
     def candidates(self, discovered_urls: Iterable[str] = ()) -> list[str]:
+        """List the addresses to try, the best first, each once."""
         urls: list[str] = []
         if self._last_good_url is not None:
             urls.append(self._last_good_url)
@@ -43,11 +49,14 @@ class RouteKind(Enum):
 
 @dataclass(frozen=True, slots=True)
 class RouteDecision:
+    """Where one command goes: any server, one shard, or nowhere because its keys are apart."""
+
     kind: RouteKind
     key: str | bytes | None = None
     slots: tuple[int, ...] = ()
 
     def require_routable_key(self) -> str | bytes | None:
+        """Get the key that decides the server, and raise when the keys are on several shards."""
         if self.kind is RouteKind.CROSS_SHARD:
             raise InvalidCommandError(
                 "multi-key commands require all keys to hash to the same slot"
@@ -60,6 +69,7 @@ def route_for_keys(
     *,
     slot_for_key: Callable[[str | bytes], int],
 ) -> RouteDecision:
+    """Decide where a command goes from its keys."""
     first_key: str | bytes | None = None
     first_slot = 0
     for key in keys:
@@ -133,18 +143,61 @@ def route_for_command(
 
 @dataclass(frozen=True, slots=True)
 class FlowWakeSubscription:
+    """The arguments of a wake-up request, kept to repeat it on another connection.
+
+    Attributes:
+        args: The positional arguments of ``subscribe_flow_wake``.
+        kwargs: Its keyword arguments.
+
+    Example:
+        >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+        >>> asked = FlowWakeSubscriptionRegistry()
+        >>> asked.remember(("order",), {"state": "queued"})
+        True
+        >>> asked.snapshot()[0].kwargs
+        {'state': 'queued'}
+    """
+
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
 
 class FlowWakeSubscriptionRegistry:
-    """Own the server's single active flow-wake filter across connections."""
+    """Remembers what wake-ups a pool asked for, to ask again on new connections.
+
+    For adapters you write yourself. There is one request at a time: a new one replaces the
+    old one.
+
+    Example:
+        >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+        >>> asked = FlowWakeSubscriptionRegistry()
+        >>> asked.remember(("order",), {"state": "queued"})
+        True
+        >>> len(asked.snapshot())
+        1
+    """
 
     def __init__(self) -> None:
+        """Start with nothing asked for."""
         self._lock = threading.Lock()
         self._item: FlowWakeSubscription | None = None
 
     def remember(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> bool:
+        """Note what ``subscribe_flow_wake`` was called with.
+
+        Args:
+            args: Its arguments without a name.
+            kwargs: Its named arguments. Lists are copied.
+
+        Returns:
+            ``True`` when this is something new.
+
+        Example:
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> asked = FlowWakeSubscriptionRegistry()
+            >>> asked.remember(("order",), {}), asked.remember(("order",), {})
+            (True, False)
+        """
         # Subscription filters contain caller-owned ``states`` and
         # ``partition_keys`` lists.  Snapshot collection values so reconnects
         # keep the filter that was actually installed on live connections.
@@ -158,11 +211,36 @@ class FlowWakeSubscriptionRegistry:
             return changed
 
     def snapshot(self) -> tuple[FlowWakeSubscription, ...]:
+        """Get what was asked for.
+
+        Returns:
+            A tuple with one entry, which has ``args`` and ``kwargs``, or ``()``.
+
+        Example:
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> FlowWakeSubscriptionRegistry().snapshot()
+            ()
+        """
         with self._lock:
             return () if self._item is None else (self._item,)
 
     def activate_sync(self, adapter: Any) -> list[Any]:
-        """Activate subscriptions on an eagerly connected synchronous adapter."""
+        """Ask for the same wake-ups on another connection.
+
+        Args:
+            adapter: The connection, a :class:`ProtocolAdapter` or something like it.
+
+        Returns:
+            What the server answered. ``[]`` when nothing was asked for.
+
+        Example:
+            >>> from ferricstore import ProtocolAdapter
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> FlowWakeSubscriptionRegistry().activate_sync(adapter)
+            []
+            >>> adapter.close()
+        """
         replies: list[Any] = []
         subscribe = getattr(adapter, "subscribe_flow_wake", None)
         register = getattr(adapter, "register_flow_wake_subscription", None)
@@ -174,7 +252,19 @@ class FlowWakeSubscriptionRegistry:
         return replies
 
     def register_for_reconnect(self, adapter: Any) -> None:
-        """Record subscriptions on a lazy adapter for its next connection."""
+        """Have a connection ask for the same wake-ups when it opens the next time.
+
+        Args:
+            adapter: The connection. One without ``register_flow_wake_subscription`` is left as it
+                is.
+
+        Example:
+            >>> from ferricstore import ProtocolAdapter
+            >>> from ferricstore.protocol import FlowWakeSubscriptionRegistry
+            >>> adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> FlowWakeSubscriptionRegistry().register_for_reconnect(adapter)
+            >>> adapter.close()
+        """
         register = getattr(adapter, "register_flow_wake_subscription", None)
         if not callable(register):
             return
@@ -188,6 +278,8 @@ CommandT = TypeVar("CommandT")
 
 @dataclass(slots=True)
 class RouteBatchGroup(Generic[TargetT, CommandT]):
+    """The commands of a batch that go to one server, with their places in the batch."""
+
     target: TargetT
     indexes: list[int]
     commands: list[CommandT]
@@ -203,6 +295,8 @@ class RoutedBatchTarget(Generic[TargetT]):
 
 @dataclass(frozen=True, slots=True)
 class RouteBatchPlan(Generic[TargetT, CommandT]):
+    """A batch split by server."""
+
     groups: tuple[RouteBatchGroup[TargetT, CommandT], ...]
     command_count: int
 
@@ -213,6 +307,7 @@ class RouteBatchPlan(Generic[TargetT, CommandT]):
         *,
         group_key: Callable[[TargetT], Hashable] | None = None,
     ) -> RouteBatchPlan[TargetT, CommandT]:
+        """Split a batch by server, and keep the order within each."""
         groups: dict[Hashable, RouteBatchGroup[TargetT, CommandT]] = {}
         count = 0
         for index, (target, command) in enumerate(routed_commands):
@@ -224,6 +319,7 @@ class RouteBatchPlan(Generic[TargetT, CommandT]):
         return cls(tuple(groups.values()), count)
 
     def merge(self, group_values: Sequence[Sequence[Any]]) -> list[Any]:
+        """Put the servers' answers back into the order of the batch."""
         if len(group_values) != len(self.groups):
             raise FerricStoreError("topology batch returned invalid group cardinality")
         results: list[Any] = [None] * self.command_count
@@ -243,6 +339,7 @@ def validate_single_slot(
     *,
     slot_for_key: Callable[[str | bytes], int],
 ) -> str | bytes | None:
+    """Get the key that decides the shard of all these keys, and raise when they are apart."""
     decision = route_for_keys(keys, slot_for_key=slot_for_key)
     return decision.require_routable_key()
 

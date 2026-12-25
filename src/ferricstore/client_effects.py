@@ -1,3 +1,5 @@
+"""Outside effects that must happen once."""
+
 from __future__ import annotations
 
 import builtins
@@ -14,6 +16,8 @@ from ferricstore.types import EffectResult
 
 
 class _ClientEffectsMixin(_ClientMixinBase):
+    """Methods of :class:`FlowClient` that record outside effects, so none runs twice."""
+
     def effect_reserve(
         self,
         id: str,
@@ -28,6 +32,59 @@ class _ClientEffectsMixin(_ClientMixinBase):
         governance_scope: str | None = None,
         now_ms: int | None = None,
     ) -> EffectResult:
+        """Write down that a Flow is about to do something outside, such as a payment.
+
+        A worker can crash between charging a card and saying so. Reserve the effect,
+        do it with the same idempotency key, then ``effect_confirm`` or ``effect_fail``
+        it. When ``decision`` is ``"already_reserved"``, an earlier try got this far:
+        ask the outside system whether it happened before you do it again.
+
+        Args:
+            id: The Flow's id. You must hold it.
+            effect_key: The effect's name in this Flow, such as ``"charge"``.
+            effect_type: What kind it is, such as ``"payment"``.
+            lease_token: The token the claim gave you. Required, as ``bytes``.
+            fencing_token: The fencing token the claim gave you. Required.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim.
+            operation_digest: A hash of what will be done: the amount, the address. The
+                same key with another digest is refused, so a retry cannot charge another
+                amount.
+            idempotency_key: The key you give the outside system. The server requires it.
+            governance_scope: The scope to record the effect under.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            The effect. Look at ``decision``: ``"reserved"`` means you are the first.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowAlreadyExistsError: The key was reserved with another digest.
+            ValueError: A token is missing.
+
+        Example:
+            >>> client.create("order-1", type="order")
+            b'OK'
+            >>> [job] = client.claim_flows("order", worker="w1")
+            >>> lease = {
+            ...     "lease_token": job.lease_token,
+            ...     "fencing_token": job.fencing_token,
+            ...     "partition_key": job.partition_key,
+            ... }
+            >>> effect = client.effect_reserve(
+            ...     job.id,
+            ...     "charge",
+            ...     "payment",
+            ...     operation_digest="sha256-of-40-EUR",
+            ...     idempotency_key="order-1-charge",
+            ...     **lease,
+            ... )
+            >>> effect.decision  # charge the card now, with the key "order-1-charge"
+            'reserved'
+            >>> (client.effect_confirm(job.id, "charge", external_id="ch_9", **lease)).status
+            'confirmed'
+        """
         validate_effect_reserve(
             id,
             effect_key,
@@ -63,6 +120,50 @@ class _ClientEffectsMixin(_ClientMixinBase):
         latency_ms: int | None = None,
         now_ms: int | None = None,
     ) -> EffectResult:
+        """Say that a reserved effect was done.
+
+        Args:
+            id: The Flow's id.
+            effect_key: The name it was reserved with.
+            lease_token: The token the claim gave you. Required, as ``bytes``.
+            fencing_token: The fencing token the claim gave you. Required.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim.
+            external_id: What the outside system calls it, such as the charge's id.
+            latency_ms: How long it took, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            The effect, with ``status`` ``"confirmed"``. Said twice, ``decision`` is
+            ``"already_applied"``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowNotFoundError: No such effect was reserved.
+            FerricStoreError: The effect has already failed or was undone.
+
+        Example:
+            >>> client.create("order-1", type="order")
+            b'OK'
+            >>> [job] = client.claim_flows("order", worker="w1")
+            >>> lease = {
+            ...     "lease_token": job.lease_token,
+            ...     "fencing_token": job.fencing_token,
+            ...     "partition_key": job.partition_key,
+            ... }
+            >>> reserved = client.effect_reserve(
+            ...     job.id,
+            ...     "ship",
+            ...     "parcel",
+            ...     operation_digest="sha256-of-address",
+            ...     idempotency_key="order-1-ship",
+            ...     **lease,
+            ... )
+            >>> effect = client.effect_confirm(job.id, "ship", external_id="track-9Z", **lease)
+            >>> effect.status, effect.external_id
+            ('confirmed', 'track-9Z')
+        """
         return self._effect_status(
             "FLOW.EFFECT.CONFIRM",
             id,
@@ -88,6 +189,52 @@ class _ClientEffectsMixin(_ClientMixinBase):
         latency_ms: int | None = None,
         now_ms: int | None = None,
     ) -> EffectResult:
+        """Say that a reserved effect was tried and did not happen.
+
+        A failed effect is final. To try again reserve it under a new ``effect_key``,
+        such as ``"receipt-2"``.
+
+        Args:
+            id: The Flow's id.
+            effect_key: The name it was reserved with.
+            lease_token: The token the claim gave you. Required, as ``bytes``.
+            fencing_token: The fencing token the claim gave you. Required.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim.
+            error: What went wrong.
+            reason: Why, in words of your own.
+            latency_ms: How long it took, in milliseconds.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            The effect, with ``status`` ``"failed"``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowNotFoundError: No such effect was reserved.
+            FerricStoreError: The effect was already confirmed or undone.
+
+        Example:
+            >>> client.create("order-1", type="order")
+            b'OK'
+            >>> [job] = client.claim_flows("order", worker="w1")
+            >>> lease = {
+            ...     "lease_token": job.lease_token,
+            ...     "fencing_token": job.fencing_token,
+            ...     "partition_key": job.partition_key,
+            ... }
+            >>> reserved = client.effect_reserve(
+            ...     job.id,
+            ...     "receipt",
+            ...     "mail",
+            ...     operation_digest="sha256-of-mail",
+            ...     idempotency_key="order-1-receipt",
+            ...     **lease,
+            ... )
+            >>> (client.effect_fail(job.id, "receipt", error="address bounced", **lease)).status
+            'failed'
+        """
         return self._effect_status(
             "FLOW.EFFECT.FAIL",
             id,
@@ -113,6 +260,54 @@ class _ClientEffectsMixin(_ClientMixinBase):
         reason: str | None = None,
         now_ms: int | None = None,
     ) -> EffectResult:
+        """Say that a reserved effect was undone, such as a room that was held and let go.
+
+        It is for an effect that is still ``reserved``. One that was confirmed is final:
+        reserve a new effect, such as ``"refund"``, for undoing it.
+
+        Args:
+            id: The Flow's id.
+            effect_key: The name it was reserved with.
+            lease_token: The token the claim gave you. Required, as ``bytes``.
+            fencing_token: The fencing token the claim gave you. Required.
+            partition_key: The Flow's partition: ``job.partition_key`` from the claim.
+            external_id: What the outside system calls it.
+            reason: Why it was undone.
+            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+                clock when left out; set it in tests only.
+
+        Returns:
+            The effect, with ``status`` ``"compensated"``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowNotFoundError: No such effect was reserved.
+            FerricStoreError: The effect was already confirmed or failed.
+
+        Example:
+            >>> client.create("order-1", type="order")
+            b'OK'
+            >>> [job] = client.claim_flows("order", worker="w1")
+            >>> lease = {
+            ...     "lease_token": job.lease_token,
+            ...     "fencing_token": job.fencing_token,
+            ...     "partition_key": job.partition_key,
+            ... }
+            >>> reserved = client.effect_reserve(
+            ...     job.id,
+            ...     "hold-room",
+            ...     "booking",
+            ...     operation_digest="sha256-of-room-12",
+            ...     idempotency_key="order-1-room",
+            ...     **lease,
+            ... )
+            >>> undone = client.effect_compensate(
+            ...     job.id, "hold-room", reason="customer cancelled", **lease
+            ... )
+            >>> undone.status
+            'compensated'
+        """
         return self._effect_status(
             "FLOW.EFFECT.COMPENSATE",
             id,
@@ -132,6 +327,25 @@ class _ClientEffectsMixin(_ClientMixinBase):
         *,
         partition_key: str | bytes | None = None,
     ) -> EffectResult | None:
+        """Read one effect of a Flow. It needs no lease.
+
+        Args:
+            id: The Flow's id.
+            effect_key: The name it was reserved with.
+            partition_key: The partition it was created with. Leave it out for a Flow
+                created without one.
+
+        Returns:
+            The effect, or ``None`` when it was never reserved.
+
+        Example:
+            Before charging by hand, look whether the worker already did:
+
+            >>> client.create("order-2", type="order")
+            b'OK'
+            >>> client.effect_get("order-2", "charge") is None
+            True
+        """
         validate_effect_get(id, effect_key)
         args: builtins.list[Any] = ["FLOW.EFFECT.GET", id]
         _append(args, "EFFECT_KEY", effect_key)

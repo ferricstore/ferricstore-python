@@ -1,3 +1,5 @@
+"""Reads the server's answers to queries and to ``explain``."""
+
 from __future__ import annotations
 
 from typing import Any

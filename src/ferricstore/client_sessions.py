@@ -1,3 +1,5 @@
+"""Pipelines, transactions and pub/sub sessions."""
+
 from __future__ import annotations
 
 import builtins
@@ -74,25 +76,77 @@ class _ErrorMappingExecutor:
 
 
 class CommandPipeline:
-    """Small mixed-command pipeline over the configured FerricStore executor."""
+    """Collects commands and sends them together. Made by ``client.pipeline()``.
+
+    Nothing is sent until ``execute``, or the end of a ``with`` block. If the block
+    raises, nothing is sent at all.
+
+    ferricstore2 0.2.11 refuses a pipeline that holds nothing but ``FLOW.GET`` commands. Read
+    several Flows there with ``query``, or one by one.
+
+    Example:
+        Queue two e-mails with one round trip:
+
+        >>> pipe = client.pipeline()
+        >>> pipe.command("FLOW.CREATE", "mail-1", "TYPE", "email")
+        <...>
+        >>> pipe.command("FLOW.CREATE", "mail-2", "TYPE", "email")
+        <...>
+        >>> pipe.execute()
+        [b'OK', b'OK']
+    """
 
     def __init__(self, client: FlowClient) -> None:
+        """Start an empty pipeline. Use ``client.pipeline()`` instead.
+
+        Args:
+            client: The client to send with.
+        """
         self.client = client
         self.commands: builtins.list[tuple[Any, ...]] = []
         self.results: builtins.list[Any] | None = None
 
     def __enter__(self) -> CommandPipeline:
+        """Start a block that sends the commands when it ends."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Send what was collected, unless the block raised or ``execute`` was called already."""
         if exc_type is None and self.results is None:
             self.execute()
 
     def command(self, *args: Any) -> CommandPipeline:
+        """Add a command. It is not sent yet.
+
+        Args:
+            *args: The command's name and its arguments, sent as they are.
+
+        Returns:
+            The pipeline, so that calls can be chained.
+
+        Example:
+            >>> pipe = client.pipeline().command("PING").command("CLUSTER.ROLE")
+            >>> len(pipe.commands)
+            2
+        """
         self.commands.append(args)
         return self
 
     def execute(self) -> builtins.list[Any]:
+        """Send the collected commands and wait for all the answers.
+
+        Returns:
+            The answers, in the order of the commands. They are also kept in ``results``.
+
+        Raises:
+            FerricStoreError: One of the commands was refused. The others may have been
+                done, and their answers are lost: send commands that can fail by
+                themselves.
+
+        Example:
+            >>> client.pipeline().command("PING").command("PING").execute()
+            [b'PONG', b'PONG']
+        """
         raw_executor = getattr(self.client.executor, "_executor", self.client.executor)
         execute_batch = getattr(raw_executor, "execute_batch", None)
         if callable(execute_batch):
@@ -114,14 +168,31 @@ class CommandPipeline:
 
 
 class PubSubSession:
-    """High-level native Pub/Sub session.
+    """Receives published messages. Made by ``client.pubsub_session()``.
 
-    This is the user-facing API for native pushed Pub/Sub messages. It keeps
-    ``command(...)`` available as an escape hatch, but normal code should use
-    ``client.pubsub_session()`` and ``get_message``/``listen``.
+    It takes a connection of its own at the first subscription, so the client stays
+    free for other work. Close it to give that back.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Example:
+        Show price changes until none came for a second:
+
+        >>> session = client.pubsub_session()
+        >>> subscribed = session.subscribe("prices")
+        >>> receivers = client.publish("prices", "tea 3.20")
+        >>> for change in session.listen(timeout=1):
+        ...     print(change.channel, change.message)
+        prices b'tea 3.20'
+        >>> session.close()
     """
 
     def __init__(self, client: FlowClient) -> None:
+        """Prepare a session. Use ``client.pubsub_session()`` instead.
+
+        Args:
+            client: The client whose connection settings and codec to use.
+        """
         self.client = client
         self._active_client: FlowClient | None = None
         self._owns_client = False
@@ -135,23 +206,122 @@ class PubSubSession:
         return self._active_client
 
     def subscribe(self, *channels: str) -> Any:
+        """Start to receive what is published on these channels.
+
+        Args:
+            *channels: The names. Messages sent before this call do not come.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.subscribe("orders", "refunds")
+            >>> client.publish("refunds", "order-7")
+            1
+            >>> (session.get_message(timeout=2)).channel
+            'refunds'
+            >>> session.close()
+        """
         return self._session_client().subscribe(*channels)
 
     def unsubscribe(self, *channels: str) -> Any:
+        """Stop receiving from these channels.
+
+        Args:
+            *channels: The names. All of them when you give none.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.subscribe("orders")
+            >>> confirmed = session.unsubscribe("orders")
+            >>> client.publish("orders", "order-7")
+            0
+            >>> session.close()
+        """
         return self._session_client().unsubscribe(*channels)
 
     def psubscribe(self, *patterns: str) -> Any:
+        """Start to receive from every channel whose name fits a pattern.
+
+        Args:
+            *patterns: ``*`` stands for any text and ``?`` for one character, as in
+                ``"orders:*"``.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.psubscribe("orders:*")
+            >>> client.publish("orders:eu", "order-7")
+            1
+            >>> message = session.get_message(timeout=2)
+            >>> message.pattern, message.channel
+            ('orders:*', 'orders:eu')
+            >>> session.close()
+        """
         return self._session_client().psubscribe(*patterns)
 
     def punsubscribe(self, *patterns: str) -> Any:
+        """Stop receiving through these patterns.
+
+        Args:
+            *patterns: The patterns you gave to ``psubscribe``. All when you give none.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.psubscribe("orders:*")
+            >>> confirmed = session.punsubscribe("orders:*")
+            >>> client.publish("orders:eu", "order-7")
+            0
+            >>> session.close()
+        """
         return self._session_client().punsubscribe(*patterns)
 
     def ssubscribe(self, *channels: str) -> Any:
+        """Start to receive from sharded channels, which ``spublish`` sends to.
+
+        In a cluster such a message stays on the shard of the channel's name instead of
+        going to every server, which helps when you publish very much. All names must share
+        a slot.
+
+        Args:
+            *channels: The names.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            ::
+
+                session.ssubscribe("{acme}:orders")
+                message = session.get_message(timeout=5)
+        """
         session_client = self._session_client()
         self._shard_subscribed = True
         return session_client.ssubscribe(*channels)
 
     def sunsubscribe(self, *channels: str) -> Any:
+        """Stop receiving from these sharded channels.
+
+        Args:
+            *channels: The names you gave to ``ssubscribe``. All when you give none.
+
+        Returns:
+            The server's confirmation.
+
+        Example:
+            ::
+
+                session.sunsubscribe("{acme}:orders")
+        """
         return self._session_client().sunsubscribe(*channels)
 
     def get_message(
@@ -160,6 +330,23 @@ class PubSubSession:
         timeout: float | None = None,
         decode: bool = True,
     ) -> PubSubMessage | None:
+        """Wait for the next message.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+            decode: ``False`` leaves the message as bytes instead of using the client's
+                codec.
+
+        Returns:
+            A :class:`PubSubMessage`, or ``None`` when none came in time.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.subscribe("orders")
+            >>> session.get_message(timeout=0.1) is None
+            True
+            >>> session.close()
+        """
         session_client = self._session_client()
         event = session_client.wait_event(timeout=timeout)
         if event is None:
@@ -173,6 +360,24 @@ class PubSubSession:
         timeout: float | None = None,
         decode: bool = True,
     ) -> Iterator[PubSubMessage]:
+        """Go through the messages as they come, in a loop.
+
+        Args:
+            timeout: End the loop when no message came for this many seconds. ``None``
+                never ends it.
+            decode: ``False`` leaves the messages as bytes instead of using the client's
+                codec.
+
+        Returns:
+            An iterator of :class:`PubSubMessage`.
+
+        Example:
+            ::
+
+                session.subscribe("orders")
+                for message in session.listen():
+                    print("changed:", message.message)
+        """
         while True:
             message = self.get_message(timeout=timeout, decode=decode)
             if message is None:
@@ -180,6 +385,13 @@ class PubSubSession:
             yield message
 
     def close(self) -> None:
+        """Stop all subscriptions and give the connection back. Calling it twice is fine.
+
+        Example:
+            >>> session = client.pubsub_session()
+            >>> confirmed = session.subscribe("orders")
+            >>> session.close()
+        """
         if self._active_client is None:
             return
         error: BaseException | None = None
@@ -210,7 +422,27 @@ class PubSubSession:
 
 
 class TransactionSession:
-    """Small transaction context around native MULTI/EXEC/DISCARD."""
+    """Several key-value commands that happen as one. Made by ``client.transaction()``.
+
+    Use it as a ``with`` block: the end of the block does everything that was queued in
+    it, and an exception in the block does nothing. For a program that must see the
+    answers, call ``execute`` yourself before the block ends.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Example:
+        Pay for an order only when no one changed it in the meantime:
+
+        >>> client.set("{order-7}:state", "open")
+        b'OK'
+        >>> session = client.transaction(watch=["{order-7}:state"])
+        >>> with session as tx:
+        ...     queued = tx.command("SET", "{order-7}:state", "paid")
+        ...     queued = tx.command("INCR", "{order-7}:payments")
+        ...     answers = session.execute()
+        >>> answers
+        [b'OK', 1]
+    """
 
     def __init__(
         self,
@@ -219,6 +451,13 @@ class TransactionSession:
         key: str | bytes | None = None,
         watch: Sequence[str] | None = None,
     ) -> None:
+        """Prepare a transaction. Use ``client.transaction()`` instead.
+
+        Args:
+            client: The client whose connection settings and codec to use.
+            key: One of the keys you will use.
+            watch: Keys that must not change before the commands are done.
+        """
         self.client = client
         self.key = key
         self.watch_keys = (
@@ -229,6 +468,7 @@ class TransactionSession:
         self.closed = False
 
     def __enter__(self) -> FlowClient:
+        """Watch the keys, start to queue commands, and return the client to queue them with."""
         if self.closed:
             raise RuntimeError("transaction session cannot be reused")
         if self._active_client is not None:
@@ -254,6 +494,7 @@ class TransactionSession:
         return session_client
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Do the queued commands, or drop them when the block raised."""
         if self.closed:
             return
         if exc_type is None:
@@ -265,6 +506,23 @@ class TransactionSession:
                 raise_primary_with_cleanup(exc, tb, cleanup)
 
     def execute(self) -> Any:
+        """Do everything that was queued, and end the transaction.
+
+        Returns:
+            The answers, in the order of the commands. ``None`` when a watched key had
+            changed: nothing was done, so read the keys again and retry.
+
+        Raises:
+            RuntimeError: The transaction is not open, or was ended already.
+
+        Example:
+            >>> session = client.transaction("counter")
+            >>> with session as tx:
+            ...     queued = tx.command("INCR", "counter")
+            ...     answers = session.execute()
+            >>> answers
+            [1]
+        """
         if self._active_client is None:
             raise RuntimeError("transaction session is not active")
         self.closed = True
@@ -287,6 +545,22 @@ class TransactionSession:
         return result
 
     def discard(self) -> Any:
+        """Drop everything that was queued, and end the transaction.
+
+        Returns:
+            ``b"OK"``.
+
+        Raises:
+            RuntimeError: The transaction is not open, or was ended already.
+
+        Example:
+            >>> session = client.transaction("counter")
+            >>> with session as tx:
+            ...     queued = tx.command("INCR", "counter")
+            ...     dropped = session.discard()
+            >>> client.kv_get("counter") is None
+            True
+        """
         if self._active_client is None:
             raise RuntimeError("transaction session is not active")
         self.closed = True

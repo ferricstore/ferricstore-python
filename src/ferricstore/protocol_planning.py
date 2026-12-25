@@ -1,3 +1,5 @@
+"""One command, ready to be sent: its request and how to read the answer."""
+
 from __future__ import annotations
 
 from collections.abc import Callable

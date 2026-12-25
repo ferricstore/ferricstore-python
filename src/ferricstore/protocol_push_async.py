@@ -1,3 +1,5 @@
+"""Push subscriptions of the asyncio client: the server sends Flows without being asked."""
+
 from __future__ import annotations
 
 import asyncio
@@ -25,6 +27,7 @@ from ferricstore.protocol_push import (
 
 
 def async_push_registry(adapter: Any) -> dict[int, asyncio.Queue[tuple[str, Any]]]:
+    """Get the inboxes of a connection's push subscriptions, made when missing."""
     subs = getattr(adapter, "_push_subscriptions", None)
     if subs is None:
         subs = {}
@@ -33,6 +36,7 @@ def async_push_registry(adapter: Any) -> dict[int, asyncio.Queue[tuple[str, Any]
 
 
 def async_dispatch_push_batch(adapter: Any, value: Any) -> None:
+    """Put Flows the server pushed into the inbox of their subscription."""
     if not isinstance(value, tuple) or len(value) != 3:
         return
     sub_id, kind, payload = value
@@ -43,6 +47,7 @@ def async_dispatch_push_batch(adapter: Any, value: Any) -> None:
 
 
 def async_fail_push_subscriptions(adapter: Any, exc: BaseException) -> None:
+    """End every push subscription of a connection that was lost."""
     subs = getattr(adapter, "_push_subscriptions", None)
     if not subs:
         return
@@ -71,6 +76,50 @@ async def async_open_push_subscription(
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> AsyncFlowPushSubscription:
+    """Open a push subscription on a connection.
+
+    ``AsyncFlowClient.open_push_subscription`` is what a program uses: it calls this and turns the
+    answers into Flows. It is also a method of :class:`AsyncProtocolAdapter`, with the name
+    ``open_flow_push_subscription``. Needs ferricstore2.
+
+    Args:
+        adapter: The connection, a :class:`AsyncProtocolAdapter`. As a method, leave it out.
+        flow_type: The type of Flow to work on.
+        worker: Your name, up to 256 bytes.
+        initial_credits: How many Flows the server may send before you ask for more.
+        max_batch: At most this many Flows in one ``recv``.
+        state: Only Flows in this state.
+        lease_ms: How long you hold them, in milliseconds.
+        partition_key: Only this partition.
+        partition_keys: Only these partitions. Give this or ``partition_key``.
+        return_mode: What each row holds. ``"JOBS_COMPACT"`` is the id, partition, lease token
+            and fencing token.
+        reclaim_expired: ``True`` takes Flows whose lease ran out as well.
+        reclaim_ratio: How much goes to those first, in percent.
+        priority: Only this priority.
+        prefer_partitions: Partitions to take from first, best first, up to 16.
+            Needs ferricstore2 0.2.12 or newer.
+        prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+            milliseconds.
+        decoder: Turns the server's rows into what ``recv`` returns. The rows themselves when
+            left out.
+
+    Returns:
+        A subscription, with ``recv``, ``grant_credits`` and ``close``.
+
+    Raises:
+        FerricStoreError: The server cannot send Flows by itself.
+        ValueError: An option is out of range.
+
+    Example:
+        >>> from ferricstore import AsyncProtocolAdapter
+        >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+        >>> jobs = await adapter.open_flow_push_subscription(
+        ...     flow_type="resize", worker="w1", initial_credits=1
+        ... )
+        >>> await jobs.close()
+        >>> await adapter.close()
+    """
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -114,7 +163,25 @@ async def async_open_push_subscription(
 
 
 class AsyncFlowPushSubscription:
-    """Credit-based push subscription backed by an `AsyncProtocolAdapter` (ADR-037)."""
+    """An open push subscription. ``open_push_subscription`` returns it.
+
+    Needs ferricstore2.
+
+    ``recv`` gives you the Flows the server has sent, and ``grant_credits`` lets it send
+    more. Use it in ``async with``, or call ``close`` yourself. One connection carries up to 64
+    of them. When the connection is lost the subscription ends: open a new one.
+
+    Attributes:
+        subscription_id: The number of the subscription on its connection.
+
+    Example:
+        >>> await client.create("resize-1", type="resize")
+        b'OK'
+        >>> jobs = await client.open_push_subscription("resize", worker="w1", initial_credits=1)
+        >>> [job.id for job in await jobs.recv(timeout=5)]
+        ['resize-1']
+        >>> await jobs.close()
+    """
 
     def __init__(
         self,
@@ -125,6 +192,16 @@ class AsyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
+        """Take over an accepted subscription. ``open_push_subscription`` does this.
+
+        Args:
+            adapter: The connection it was opened on.
+            subscription_id: Its number on that connection.
+            lane_id: The lane its requests use.
+            inbox: Where the connection puts what the server sends.
+            decoder: Turns the server's rows into what ``recv`` returns. The rows as they came when
+                left out.
+        """
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id
@@ -134,9 +211,28 @@ class AsyncFlowPushSubscription:
 
     @property
     def closed(self) -> bool:
+        """Whether the subscription has ended."""
         return self._closed
 
     async def recv(self, timeout: float | None = None) -> Any | None:
+        """Wait for the next Flows.
+
+        Args:
+            timeout: Wait at most this many seconds. For ever when left out.
+
+        Returns:
+            A list of claimed Flows, or ``None`` when nothing came in time.
+
+        Raises:
+            FerricStoreError: The subscription has ended: you closed it, the server did, or
+                the connection was lost.
+
+        Example:
+            >>> jobs = await client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> print(await jobs.recv(timeout=0.05))
+            None
+            >>> await jobs.close()
+        """
         if self._closed and self._inbox.empty():
             raise FerricStoreError("flow push subscription is closed")
         try:
@@ -154,6 +250,29 @@ class AsyncFlowPushSubscription:
         raise FerricStoreError(str(payload))
 
     async def grant_credits(self, credits: int, *, no_reply: bool = True) -> None:
+        """Let the server send this many Flows more.
+
+        Grant one credit for each Flow you finish, and you never hold more than
+        ``initial_credits`` at a time.
+
+        Args:
+            credits: How many. 0 or less does nothing.
+            no_reply: ``False`` waits until the server has taken it.
+
+        Raises:
+            FerricStoreError: The subscription has ended.
+
+        Example:
+            >>> for number in (1, 2):
+            ...     made = await client.create(f"resize-{number}", type="resize")
+            >>> jobs = await client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> first = await jobs.recv(timeout=5)
+            >>> await jobs.grant_credits(1)
+            >>> second = await jobs.recv(timeout=5)
+            >>> len(first), len(second)
+            (1, 1)
+            >>> await jobs.close()
+        """
         if self._closed:
             raise FerricStoreError("flow push subscription is closed")
         if credits <= 0:
@@ -176,6 +295,17 @@ class AsyncFlowPushSubscription:
         self._adapter._response_value(response)
 
     async def close(self) -> None:
+        """Tell the server to send no more. A second call does nothing.
+
+        Flows you received and did not finish stay yours until their lease runs out. Hand them
+        back with ``release`` when another worker should have them at once.
+
+        Example:
+            >>> jobs = await client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> await jobs.close()
+            >>> jobs.closed
+            True
+        """
         if self._closed:
             return
         self._closed = True
@@ -191,9 +321,11 @@ class AsyncFlowPushSubscription:
             self._adapter._response_value(response)
 
     async def __aenter__(self) -> AsyncFlowPushSubscription:
+        """Give the subscription, so that ``async with`` closes it at the end."""
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        """Close the subscription."""
         await self.close()
 
 

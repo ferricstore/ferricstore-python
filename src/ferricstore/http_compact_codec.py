@@ -1,3 +1,5 @@
+"""Reads and writes MessagePack for the HTTP endpoint."""
+
 from __future__ import annotations
 
 import importlib

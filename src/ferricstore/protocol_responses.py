@@ -1,3 +1,5 @@
+"""Reads the answers of the native protocol, the compact ones included."""
+
 from __future__ import annotations
 
 import struct

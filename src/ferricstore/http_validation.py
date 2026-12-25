@@ -1,3 +1,5 @@
+"""Checks the address, headers and times given to the HTTP adapter."""
+
 from __future__ import annotations
 
 import math

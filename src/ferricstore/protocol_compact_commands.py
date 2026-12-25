@@ -1,3 +1,5 @@
+"""Chooses the compact form of a request when the server knows it."""
+
 from __future__ import annotations
 
 import struct

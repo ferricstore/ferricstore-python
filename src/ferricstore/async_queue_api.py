@@ -1,3 +1,5 @@
+"""Queues: Flows with one state, and workers that run a handler for each."""
+
 from __future__ import annotations
 
 import asyncio
@@ -65,7 +67,24 @@ from ferricstore.worker_models import QueueFlowWorkerResult
 
 
 class AsyncQueueFlow(_AsyncQueueProducerMixin):
-    """Simple async queue facade that hides FerricFlow hot-path tuning."""
+    """Claim loops for one queue in one event loop. What ``AsyncQueue.worker()`` makes.
+
+    It takes Flows that were made without a partition, and divides them among its
+    ``workers``. For Flows of your own partitions, and for Flows with a priority of 1 or 2,
+    use :class:`AsyncQueueFlowWorker`. It holds each Flow for 30 seconds: longer work must
+    call ``extend_lease``.
+
+    Example:
+        >>> from ferricstore import AsyncQueueFlow
+        >>> emails = AsyncQueueFlow(client, type="email", concurrency=20, claim_payload=True)
+        >>> await emails.enqueue("welcome-ann", payload="ann@example.com")
+        b'OK'
+        >>> async def send(job):
+        ...     print("sending to", job.payload.decode())
+        >>> result = await emails.run_once(send)
+        sending to ann@example.com
+        >>> await emails.close()
+    """
 
     def __init__(
         self,
@@ -98,6 +117,49 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
+        """Prepare the claim loops. Nothing runs before ``run``, ``start`` or ``run_once``.
+
+        Args:
+            client: The client, or an address.
+            claim_client: Another client, or an address, for the claims, so that a claim that
+                waits does not hold up the rest.
+            type: The type of Flow to work on.
+            state: The state to claim from.
+            workers: How many claim loops to run.
+            concurrency: How many handlers each loop runs at the same time.
+            command_connections: How many connections to use for everything but claims. Only
+                when ``client`` is an address.
+            claim_connections: How many connections to use for claims. Only when ``client`` or
+                ``claim_client`` is an address.
+            batch_size: How many Flows to claim at once, up to 1,000.
+            claim_partition_batch_size: How many groups of partitions one claim asks.
+            complete_independent: ``True`` finishes each Flow of a batch on its own, so one
+                refusal does not stop the others.
+            server_shards: Into how many groups to divide the partitions, 1 to 1,024.
+            claim_values: Names of the named values to load with each Flow.
+            claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
+            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
+            max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
+                idle worker asks less often. The same as ``idle_sleep_s`` when left out.
+            protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
+                server only; with ferricstore2 use ``block_ms`` or a push subscription.
+            fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
+                request. Only without payloads and named values, and when no handler failed.
+            block_ms: When nothing is due, let the server hold the claim up to this many
+                milliseconds and answer as soon as there is work. Less delay and fewer
+                requests than ``idle_sleep_s`` alone.
+            producer_loop_thread: ``True`` sends new Flows from a thread of their own. Only
+                when it knows the address.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+        """
         workers = validate_positive_int(workers, name="workers")
         _validate_auto_partition_workers(workers)
         server_shards = _validate_server_shards(server_shards)
@@ -229,6 +291,30 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
     async def run_once(
         self, handler: AsyncFlowHandler, *, worker_index: int = 0
     ) -> QueueFlowWorkerResult:
+        """Claim one batch, run the handler for each Flow, and return. For tests and cron jobs.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function, async or not.
+            worker_index: Which of the ``workers`` to be.
+
+        Returns:
+            A :class:`QueueFlowWorkerResult` with the counts.
+
+        Example:
+            >>> from ferricstore import AsyncQueueFlow
+            >>> emails = AsyncQueueFlow(client, type="email")
+            >>> added = await emails.enqueue_many(["mail-1", "mail-2"])
+            >>> async def send(job):
+            ...     return "sent"
+            >>> (await emails.run_once(send)).completed
+            2
+            >>> await emails.close()
+        """
+
         async def run_worker_once() -> QueueFlowWorkerResult:
             worker = self._build_worker(worker_index)
             return await worker.run_once(handler)
@@ -239,10 +325,56 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         )
 
     async def run(self, handler: AsyncFlowHandler) -> None:
+        """Work until ``stop`` or ``drain`` is called.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function, async or not.
+
+        Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: make a new one to go
+                on.
+            OSError: The server cannot be reached.
+            RuntimeError: It is closed, or runs already.
+
+        Example:
+            ::
+
+                async def send(job):
+                    await deliver(job.payload)
+
+                await emails.run(send)
+        """
         self.start(handler)
         await self.join()
 
     def start(self, handler: AsyncFlowHandler) -> list[asyncio.Task[None]]:
+        """Work in the background, and go on at once.
+
+        The handler gets the Flow. What it returns becomes the Flow's result, and an
+        exception makes the Flow retry (see ``exception_policy``). To hand a Flow back
+        unworked, return :func:`release`.
+
+        Args:
+            handler: The function, async or not.
+
+        Returns:
+            One task per claim loop. Await ``join`` to see their errors.
+
+        Raises:
+            RuntimeError: It is closed, or runs already.
+
+        Example:
+            ::
+
+                emails.start(send)
+                await serve_web_pages()
+                await emails.drain()
+        """
         if self._close_started:
             raise RuntimeError("queue flow is closed")
         if self._tasks:
@@ -252,6 +384,17 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         return self._tasks
 
     async def join(self) -> list[QueueFlowWorkerResult]:
+        """Wait until the claim loops end, after ``stop`` or because one of them failed.
+
+        Returns:
+            One :class:`QueueFlowWorkerResult` per claim loop.
+
+        Example:
+            ::
+
+                emails.start(send)
+                results = await emails.join()
+        """
         tasks = [asyncio.create_task(worker.join()) for worker in self._workers]
         if not tasks:
             return []
@@ -267,13 +410,46 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             raise
 
     def stop(self) -> None:
+        """Ask the claim loops to end. Handlers that run may finish; await ``join`` for that.
+
+        Example:
+            ::
+
+                emails.stop()
+                await emails.join()
+        """
         for worker in self._workers:
             worker.stop()
 
     async def drain(
         self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
     ) -> list[QueueFlowWorkerResult]:
-        """Drain every worker together: see :meth:`AsyncQueueFlowWorker.drain`."""
+        """Stop, and hand back every Flow that is not finished in ``timeout``.
+
+        For the end of a program: other workers get the Flows at once instead of waiting
+        for the leases to run out. Handlers that are still running when the time is up are
+        cancelled.
+
+        Args:
+            timeout: How long running handlers may take, in seconds. ``None`` waits for
+                all of them.
+            reason: Stored with each Flow that is handed back.
+
+        Returns:
+            One :class:`QueueFlowWorkerResult` per claim loop; ``released`` counts what
+            was handed back.
+
+        Raises:
+            FerricStoreError: The server could not take the Flows back. FerricStore
+                0.12.26 cannot: there they come free when their lease runs out.
+
+        Example:
+            ::
+
+                emails.start(send)
+                await stop_signal.wait()
+                await emails.drain(timeout=20)
+        """
         workers = list(self._workers)
         results = await asyncio.gather(
             *(worker.drain(timeout, reason=reason) for worker in workers),
@@ -296,6 +472,19 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self._tasks = still_tasks
 
     async def close(self, timeout: float | None = 5.0) -> None:
+        """Stop, wait for the handlers, and close the connections this object opened.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+
+        Raises:
+            CloseTimeoutError: Handlers still run. Call it again to wait longer.
+
+        Example:
+            >>> from ferricstore import AsyncQueueFlow
+            >>> emails = AsyncQueueFlow(client, type="email")
+            >>> await emails.close()
+        """
         deadline = CloseDeadline.start(timeout)
         if self._closed:
             return
@@ -466,7 +655,27 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
 
 
 class AsyncQueue:
-    """High-level async queue handle bound to one Flow type/state."""
+    """One type of work: put it in here, and make workers for it here.
+
+    Made by ``AsyncQueueClient.queue(...)``.
+
+    Example:
+        Send e-mails in the background, so that a web page does not wait for them:
+
+        >>> from ferricstore import AsyncQueueClient
+        >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+        >>> emails = queues.queue(type="email")
+        >>> await emails.enqueue("welcome-ann", payload="ann@example.com")
+        b'OK'
+        >>> async def send(job):
+        ...     print("sending to", job.payload.decode())
+        >>> worker = emails.worker()
+        >>> (await worker.run_once(send)).completed
+        sending to ann@example.com
+        1
+        >>> await worker.close()
+        >>> await queues.close()
+    """
 
     def __init__(
         self,
@@ -481,6 +690,17 @@ class AsyncQueue:
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
+        """Make a queue over a client you already have. Usually ``client.queue(...)`` is easier.
+
+        Args:
+            client: The client, or an address, to send with.
+            claim_client: Another client for the workers' claims.
+            type: The type of Flow that belongs to this queue.
+            state: The state its Flows wait in.
+            retry_policy: How to retry, for ``install_policy``.
+            worker_config: Settings for the workers made here.
+            value_config: How handlers read named values.
+        """
         self.client = _client_from(client)
         self.claim_client = self.client if claim_client is None else _client_from(claim_client)
         self.type = type
@@ -499,6 +719,38 @@ class AsyncQueue:
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
     ) -> Any:
+        """Put one piece of work in the queue.
+
+        Args:
+            id: The Flow's id. Choose one that names the work, such as
+                ``"invoice-42"``: the same id again is refused, so a call you repeat does
+                not do the work twice.
+            payload: The input for the handler, run through the client's codec.
+            max_active_ms: Give up on it this many milliseconds from now, or
+                ``"infinity"``.
+            **attrs: Anything else ``create`` takes, such as ``partition_key``,
+                ``run_at_ms``, ``priority`` or ``idempotent``. Do not give a ``priority``
+                to Flows for ``worker()``: it takes only priority 0.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowAlreadyExistsError: There is a Flow with this id. With
+                ``idempotent=True`` one with the same content is accepted.
+
+        Example:
+            Remind a customer tomorrow:
+
+            >>> import time
+            >>> from ferricstore import AsyncQueueClient
+            >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> reminders = queues.queue(type="reminder")
+            >>> tomorrow = int(time.time() * 1000) + 24 * 60 * 60 * 1000
+            >>> await reminders.enqueue("cart-7", payload="ann@example.com", run_at_ms=tomorrow)
+            b'OK'
+            >>> await queues.close()
+        """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
         return await self.client.enqueue(
@@ -516,6 +768,28 @@ class AsyncQueue:
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
     ) -> Any:
+        """Put many pieces of work in the queue with one request.
+
+        Args:
+            items: One :class:`CreateItem`, ``(id, payload)`` or id for each.
+            max_active_ms: Give up on them this many milliseconds from now, or
+                ``"infinity"``.
+            **attrs: Anything else ``create_many`` takes, for all of them, such as
+                ``partition_key`` or ``priority``.
+
+        Returns:
+            One answer per item, in the same order: ``b"OK"``, or ``[b"error", reason]``
+            for one that was refused.
+
+        Example:
+            >>> from ferricstore import CreateItem, AsyncQueueClient
+            >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> letters = queues.queue(type="newsletter")
+            >>> readers = ["ann@example.com", "bob@example.com"]
+            >>> await letters.enqueue_many([CreateItem(f"may:{who}", who) for who in readers])
+            [b'OK', b'OK']
+            >>> await queues.close()
+        """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
         create_items = [
@@ -534,6 +808,28 @@ class AsyncQueue:
         )
 
     def worker(self, **kwargs: Any) -> AsyncQueueFlow:
+        """Make a worker for this queue.
+
+        It loads each Flow's payload; pass ``claim_payload=False`` when the handler does
+        not need it. The settings of ``worker_config`` apply, and the arguments here win.
+
+        Args:
+            **kwargs: Settings of :class:`AsyncQueueFlow`, such as
+                ``concurrency`` and ``batch_size``. It sees only Flows made without a
+                partition and with priority 0; for others use :class:`AsyncQueueFlowWorker`.
+
+        Returns:
+            A worker. Start it with ``run(handler)`` or ``start(handler)``.
+
+        Example:
+            ::
+
+                async def send(job):
+                    await deliver(job.payload)
+
+                worker = emails.worker(concurrency=20, batch_size=20)
+                await worker.run(send)
+        """
         worker_kwargs = (
             self.worker_config.to_kwargs(ASYNC_QUEUE_WORKER_CONFIG_KEYS)
             if self.worker_config is not None
@@ -565,6 +861,42 @@ class AsyncQueue:
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of this type, such as how often to retry.
+
+        Call it once when a program starts: the server keeps it, and it counts for every
+        worker. What you leave out stays as it is, unless you say ``replace=True``.
+
+        Args:
+            retry_policy: How to retry failed work of this type.
+            retry: The same thing under a shorter name. Give only one of the two.
+                The queue's own when both are left out.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created, or
+                ``"infinity"``.
+            max_releases: How often a Flow may be released before it fails. Needs
+                ferricstore2.
+            replace: ``True`` puts everything you leave out back to the default.
+            expected_generation: Change it only when the policy still has this
+                ``generation``.
+
+        Returns:
+            A :class:`PolicySnapshot` with the policy as it now is.
+
+        Example:
+            Try an e-mail up to five times, and wait longer each time:
+
+            >>> from ferricstore import AsyncQueueClient, RetryPolicy
+            >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> emails = queues.queue(type="email")
+            >>> policy = await emails.install_policy(
+            ...     retry_policy=RetryPolicy(
+            ...         max_retries=5, backoff="exponential", base_ms=1_000, max_ms=60_000
+            ...     )
+            ... )
+            >>> policy.retry["max_retries"]
+            5
+            >>> await queues.close()
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -579,7 +911,23 @@ class AsyncQueue:
 
 
 class AsyncQueueClient:
-    """High-level async durable queue client."""
+    """The place to start with queues: connects, and makes queues and their workers.
+
+    It holds two connections, so that a worker that waits for work does not hold up new
+    work. Everything a :class:`AsyncFlowClient` can do is here as well, for example
+    ``queues.get("invoice-42")``. For work with several steps use
+    :class:`AsyncWorkflowClient`.
+
+    Example:
+        >>> from ferricstore import AsyncQueueClient
+        >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+        >>> videos = queues.queue(type="video")
+        >>> await videos.enqueue("cat-1080p", payload="cat.mov")
+        b'OK'
+        >>> (await queues.get("cat-1080p")).state
+        'queued'
+        >>> await queues.close()
+    """
 
     def __init__(
         self,
@@ -591,6 +939,15 @@ class AsyncQueueClient:
         value_config: ValueConfig | None = None,
         _owns_clients: bool = False,
     ) -> None:
+        """Use a client you already have. ``from_url`` is the usual way.
+
+        Args:
+            client: The client, or an address.
+            claim_client: Another client or address for the workers' claims.
+            retry_policy: How to retry, for every queue made here.
+            worker_config: Settings for every worker made here.
+            value_config: How handlers read named values.
+        """
         resolved_value_config = value_config if value_config is not None else ValueConfig()
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
@@ -639,6 +996,31 @@ class AsyncQueueClient:
         value_config: ValueConfig | None = None,
         **kwargs: Any,
     ) -> AsyncQueueClient:
+        """Connect to a server, with settings for all queues made here.
+
+        Args:
+            url: The address, such as ``ferric://127.0.0.1:6388``.
+            retry_policy: How to retry. It takes effect when a queue's
+                ``install_policy`` is called.
+            worker_config: Settings for every worker.
+            value_config: How handlers read named values.
+            **kwargs: What ``AsyncFlowClient.from_url`` takes, such as ``codec`` and
+                ``timeout``.
+
+        Returns:
+            The client. Close it at the end.
+
+        Example:
+            ::
+
+                from ferricstore import AsyncQueueClient, JsonCodec, WorkerConfig
+
+                queues = AsyncQueueClient.from_url(
+                    "ferrics://mailer:secret@db.example.com",
+                    codec=JsonCodec(),
+                    worker_config=WorkerConfig(concurrency=20, batch_size=20),
+                )
+        """
         resolved_value_config = value_config if value_config is not None else ValueConfig()
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
@@ -709,6 +1091,30 @@ class AsyncQueueClient:
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> AsyncQueue:
+        """Get the queue for one type of work. It sends nothing: a queue needs no setup.
+
+        Args:
+            type: The type of Flow.
+            state: The state its Flows wait in.
+            retry_policy: How to retry. This client's when left out.
+            worker_config: Settings for its workers. This client's when left out; the two
+                are not mixed.
+            value_config: How handlers read named values. This client's when left out.
+
+        Returns:
+            A :class:`AsyncQueue`.
+
+        Raises:
+            RuntimeError: This client is closed.
+
+        Example:
+            ::
+
+                from ferricstore import WorkerConfig
+
+                emails = queues.queue(type="email", worker_config=WorkerConfig(concurrency=50))
+                videos = queues.queue(type="video", worker_config=WorkerConfig(concurrency=2))
+        """
         resolved_worker_config = worker_config if worker_config is not None else self.worker_config
         return AsyncQueue(
             self.flow,
@@ -735,6 +1141,37 @@ class AsyncQueueClient:
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat Flows of one type, also state by state.
+
+        Args:
+            type: The type of Flow.
+            retry_policy: How to retry failed work of this type.
+            retry: The same thing under a shorter name. Give only one of the two.
+                This client's when both are left out.
+            states: Policies for single states: a :class:`RetryPolicy` or
+                :class:`FlowStatePolicy` for each name.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created, or
+                ``"infinity"``.
+            max_releases: How often a Flow may be released before it fails. Needs
+                ferricstore2.
+            replace: ``True`` puts everything you leave out back to the default.
+            expected_generation: Change it only when the policy still has this
+                ``generation``.
+
+        Returns:
+            A :class:`PolicySnapshot` with the policy as it now is.
+
+        Example:
+            >>> from ferricstore import AsyncQueueClient, RetryPolicy
+            >>> queues = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+            >>> policy = await queues.install_policy(
+            ...     "email", retry_policy=RetryPolicy(max_retries=5)
+            ... )
+            >>> policy.type
+            'email'
+            >>> await queues.close()
+        """
         kwargs = build_install_policy_kwargs(
             retry_policy=retry_policy,
             retry=retry,
@@ -750,6 +1187,16 @@ class AsyncQueueClient:
         return await self.flow.install_policy(type, **kwargs)
 
     async def close(self) -> None:
+        """Close the connections this client opened. Stop its workers first.
+
+        A client that you passed in stays open. Calling it twice does no harm.
+
+        Example:
+            ::
+
+                await worker.drain()
+                await queues.close()
+        """
         await self._close_coordinator.run(self._close_owned_clients)
 
     async def _close_owned_clients(self) -> None:
@@ -786,6 +1233,7 @@ class AsyncQueueClient:
         await close_resources_async(resources)
 
     def __getattr__(self, name: str) -> Any:
+        """Give everything else, such as ``get`` and ``history``, from the client underneath."""
         return getattr(self.flow, name)
 
 

@@ -1,3 +1,8 @@
+"""Keep what an agent should remember across conversations in FerricStore.
+
+Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -738,7 +743,34 @@ class _FerricStoreStoreBase(BaseStore):
 
 
 class FerricStoreStore(_FerricStoreStoreBase):
-    """Synchronous LangGraph cross-thread store backed by FerricStore."""
+    """Keep an agent's long-term memory in FerricStore: small documents that every thread can read.
+
+    Give it to ``compile(store=...)`` or to LangChain's ``create_agent``. A checkpointer remembers
+    one conversation; this remembers a person across all of them. Put the person or the customer
+    in the namespace, so that one never reads another's memories.
+
+    LangGraph's own methods ``get``, ``put``, ``search``, ``delete`` and
+    ``list_namespaces`` all work. The ``async`` ones, such as ``aget``, run in a thread.
+    There is no search by meaning: ``query`` is ignored. Documents have no expiry: a
+    ``ttl`` raises ``NotImplementedError``.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        client: The client it sends commands with. Closing the client is your part.
+        supports_ttl: Always ``False``.
+
+    Example:
+        >>> from ferricstore.langgraph import FerricStoreStore
+        >>> memory = FerricStoreStore(client)
+        >>> memory.put(("customers", "ann"), "profile", {"name": "Ann", "age": 30})
+        >>> profile = memory.get(("customers", "ann"), "profile")
+        >>> profile.value["name"]
+        'Ann'
+        >>> adults = memory.search(("customers",), filter={"age": {"$gte": 18}})
+        >>> [item.key for item in adults]
+        ['profile']
+    """
 
     def __init__(
         self,
@@ -747,10 +779,50 @@ class FerricStoreStore(_FerricStoreStoreBase):
         key_prefix: str = "langgraph:store",
         scan_count: int = 256,
     ) -> None:
+        """Choose the client and where the documents are kept.
+
+        Args:
+            client: A ``FlowClient``. Its codec does not matter: documents are kept as JSON.
+            key_prefix: What every key starts with. Give each application its own when they share a
+                server.
+            scan_count: How many entries one read command asks for.
+        """
         super().__init__(key_prefix=key_prefix, scan_count=scan_count)
         self.client = client
 
     def batch(self, ops: Iterable[Op]) -> builtins.list[Result]:
+        """Do several reads and writes in one call. LangGraph's other methods all go through this.
+
+        The reads see the store as it was before the writes of the same call.
+
+        Args:
+            ops: LangGraph's operations: ``GetOp``, ``PutOp``, ``SearchOp`` and
+                ``ListNamespacesOp``. A ``PutOp`` with the value ``None`` deletes.
+
+        Returns:
+            One result for each operation, in the same order. ``None`` for a write and for a
+            document that was not found.
+
+        Raises:
+            TypeError: A value is not a dict with text keys.
+            NotImplementedError: A ``PutOp`` has a ``ttl``.
+            TimeoutError: Another writer held one of the documents for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.store.base import GetOp, PutOp
+            >>> from ferricstore.langgraph import FerricStoreStore
+            >>> memory = FerricStoreStore(client)
+            >>> ann, bob = ("customers", "ann"), ("customers", "bob")
+            >>> memory.batch(
+            ...     [PutOp(ann, "city", {"is": "Rome"}), PutOp(bob, "city", {"is": "Oslo"})]
+            ... )
+            [None, None]
+            >>> found = memory.batch([GetOp(ann, "city"), GetOp(bob, "city")])
+            >>> [item.value["is"] for item in found]
+            ['Rome', 'Oslo']
+        """
         operations = list(ops)
         return run_sync_with_locks(
             self.client,
@@ -759,12 +831,58 @@ class FerricStoreStore(_FerricStoreStoreBase):
         )
 
     async def abatch(self, ops: Iterable[Op]) -> builtins.list[Result]:
+        """Do what ``batch`` does, in a thread, for ``async`` code.
+
+        Args:
+            ops: LangGraph's operations.
+
+        Returns:
+            One result for each operation, in the same order.
+
+        Raises:
+            TypeError: A value is not a dict with text keys.
+            NotImplementedError: A ``PutOp`` has a ``ttl``.
+            TimeoutError: Another writer held one of the documents for more than 30 seconds.
+
+        Example:
+            ``await store.aget(...)`` and the other ``async`` methods call it. By hand::
+
+                from langgraph.store.base import GetOp
+
+                [profile] = await store.abatch([GetOp(("customers", "ann"), "profile")])
+        """
         operations = list(ops)
         return await asyncio.to_thread(self.batch, operations)
 
 
 class AsyncFerricStoreStore(_FerricStoreStoreBase):
-    """Native-async LangGraph cross-thread store backed by FerricStore."""
+    """Keep an agent's long-term memory in FerricStore: small documents that every thread can read.
+
+    Give it to ``compile(store=...)`` or to LangChain's ``create_agent``. A checkpointer remembers
+    one conversation; this remembers a person across all of them. Put the person or the customer
+    in the namespace, so that one never reads another's memories.
+
+    LangGraph's own methods ``aget``, ``aput``, ``asearch``, ``adelete`` and ``alist_namespaces``
+    all work. The plain ones, such as ``get``, do not. There is no search by meaning: ``query`` is
+    ignored. Documents have no expiry: a ``ttl`` raises ``NotImplementedError``.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        client: The client it sends commands with. Closing the client is your part.
+        supports_ttl: Always ``False``.
+
+    Example:
+        >>> from ferricstore.langgraph import AsyncFerricStoreStore
+        >>> memory = AsyncFerricStoreStore(client)
+        >>> await memory.aput(("customers", "ann"), "profile", {"name": "Ann", "age": 30})
+        >>> profile = await memory.aget(("customers", "ann"), "profile")
+        >>> profile.value["name"]
+        'Ann'
+        >>> adults = await memory.asearch(("customers",), filter={"age": {"$gte": 18}})
+        >>> [item.key for item in adults]
+        ['profile']
+    """
 
     def __init__(
         self,
@@ -773,14 +891,69 @@ class AsyncFerricStoreStore(_FerricStoreStoreBase):
         key_prefix: str = "langgraph:store",
         scan_count: int = 256,
     ) -> None:
+        """Choose the client and where the documents are kept.
+
+        Args:
+            client: An ``AsyncFlowClient``. Its codec does not matter: documents are kept as JSON.
+            key_prefix: What every key starts with. Give each application its own when they share a
+                server.
+            scan_count: How many entries one read command asks for.
+        """
         super().__init__(key_prefix=key_prefix, scan_count=scan_count)
         self.client = client
 
     def batch(self, ops: Iterable[Op]) -> builtins.list[Result]:
+        """Not available here: use ``abatch``, or ``FerricStoreStore`` for plain functions.
+
+        Args:
+            ops: Not used.
+
+        Raises:
+            NotImplementedError: Always.
+
+        Example:
+            ::
+
+                from langgraph.store.base import GetOp
+
+                [profile] = await store.abatch([GetOp(("customers", "ann"), "profile")])
+        """
         del ops
         raise NotImplementedError("use asynchronous methods with AsyncFerricStoreStore")
 
     async def abatch(self, ops: Iterable[Op]) -> builtins.list[Result]:
+        """Do several reads and writes in one call. LangGraph's other methods all go through this.
+
+        The reads see the store as it was before the writes of the same call.
+
+        Args:
+            ops: LangGraph's operations: ``GetOp``, ``PutOp``, ``SearchOp`` and
+                ``ListNamespacesOp``. A ``PutOp`` with the value ``None`` deletes.
+
+        Returns:
+            One result for each operation, in the same order. ``None`` for a write and for a
+            document that was not found.
+
+        Raises:
+            TypeError: A value is not a dict with text keys.
+            NotImplementedError: A ``PutOp`` has a ``ttl``.
+            TimeoutError: Another writer held one of the documents for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.store.base import GetOp, PutOp
+            >>> from ferricstore.langgraph import AsyncFerricStoreStore
+            >>> memory = AsyncFerricStoreStore(client)
+            >>> ann, bob = ("customers", "ann"), ("customers", "bob")
+            >>> await memory.abatch(
+            ...     [PutOp(ann, "city", {"is": "Rome"}), PutOp(bob, "city", {"is": "Oslo"})]
+            ... )
+            [None, None]
+            >>> found = await memory.abatch([GetOp(ann, "city"), GetOp(bob, "city")])
+            >>> [item.value["is"] for item in found]
+            ['Rome', 'Oslo']
+        """
         operations = list(ops)
 
         async def operation() -> builtins.list[Result]:

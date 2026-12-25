@@ -1,3 +1,5 @@
+"""Opens the socket of a native connection, signs in, and moves frames."""
+
 from __future__ import annotations
 
 import socket

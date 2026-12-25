@@ -1,3 +1,5 @@
+"""Reads the compact answers of the push and complete-and-claim requests."""
+
 from __future__ import annotations
 
 import struct

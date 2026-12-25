@@ -1,3 +1,5 @@
+"""Builds the arguments of key-value commands from Python options."""
+
 from __future__ import annotations
 
 import builtins

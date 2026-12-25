@@ -1,3 +1,5 @@
+"""Runs the handlers of an ``async`` workflow and applies their outcomes."""
+
 from __future__ import annotations
 
 import inspect

@@ -1,3 +1,5 @@
+"""Encoding, retries and batches shared by the parts of the client."""
+
 from __future__ import annotations
 
 import builtins

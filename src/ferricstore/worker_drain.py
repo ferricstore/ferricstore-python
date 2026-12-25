@@ -24,6 +24,7 @@ from ferricstore.worker_core import (
 )
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
 
+#: How long ``drain`` waits for running handlers by default, in seconds.
 DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 """Under the 30 seconds that Kubernetes and most spot notices give."""
 

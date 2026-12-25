@@ -1,3 +1,5 @@
+"""The first workflow worker, kept so that older programs run."""
+
 from __future__ import annotations
 
 import threading
@@ -16,7 +18,37 @@ from ferricstore.workflow_runtime import Workflow
 
 
 class Worker:
-    """Compatibility polling worker for one workflow definition."""
+    """The first workflow worker, kept so that older programs run.
+
+    For new code use ``workflow.worker()``, a :class:`WorkflowWorker`: it can also run in
+    the background, wait at the server for work, and hand work back when it stops.
+
+    Attributes:
+        workflow: The workflow it works for.
+        worker: Its name at the server.
+        states: The states it works on.
+        partition_key: The partition it works on.
+        limit: How many Flows it claims at once.
+        idle_sleep_s: How long it waits after a round that found nothing, in seconds.
+        max_idle_sleep_s: The longest it waits, in seconds.
+        partial_retry_delay_s: How long it waits before it asks again after a claim that
+            was not full, in seconds.
+        partial_retries: How often it asks again after such a claim.
+        priority: The one priority it takes. All, highest first, when left out.
+        reclaim_expired: Whether it takes Flows whose lease ran out.
+        reclaim_ratio: How much of a claim goes to those first, in percent.
+
+    Example:
+        >>> from ferricstore import Worker, WorkflowClient
+        >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+        >>> @notify.state("send")
+        ... def send(ctx):
+        ...     return "sent"
+        >>> notify.start("notify-1", payload="ann@example.com")
+        b'OK'
+        >>> Worker(notify, worker="mail-1").run_once()
+        1
+    """
 
     def __init__(
         self,
@@ -34,6 +66,27 @@ class Worker:
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
     ) -> None:
+        """Make a worker for a workflow. Nothing is claimed yet.
+
+        Args:
+            workflow: The workflow with the handlers.
+            worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
+            states: Only these states. All states of the workflow when left out.
+            partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
+                only Flows created without a partition.
+            limit: How many Flows to claim at once.
+            idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
+            max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
+                idle worker asks less often. The same as ``idle_sleep_s`` when left out.
+            partial_retry_delay_s: How long to wait before asking again after a claim that
+                was not full, in seconds.
+            partial_retries: How often to ask again after such a claim.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            reclaim_expired: Whether to take Flows whose lease ran out as well. The server
+                does unless you say ``False``.
+            reclaim_ratio: How much of a claim goes to those first, in percent.
+        """
         limit = validate_positive_int(limit, name="limit")
         resolved_states = (
             list(validate_string_sequence(states, name="states", allow_empty=False))
@@ -80,6 +133,15 @@ class Worker:
         self._stop_event = threading.Event()
 
     def run_forever(self) -> None:
+        """Work until ``stop`` is called from another thread.
+
+        Example:
+            A program that does nothing else::
+
+                from ferricstore import Worker
+
+                Worker(notify, worker="mail-1").run_forever()
+        """
         self._stop_event.clear()
         self._running = True
         idle_sleep_s = self.idle_sleep_s
@@ -96,10 +158,33 @@ class Worker:
                 idle_sleep_s = self.idle_sleep_s
 
     def stop(self) -> None:
+        """Let ``run_forever`` return after the batch it is working on.
+
+        Example:
+            Stop on Ctrl-C or when the container ends::
+
+                import signal
+
+                signal.signal(signal.SIGTERM, lambda *_: worker.stop())
+        """
         self._running = False
         self._stop_event.set()
 
     def run_once(self) -> int:
+        """Ask each state for work once, and handle what comes.
+
+        Returns:
+            How many Flows were handled.
+
+        Example:
+            >>> from ferricstore import Worker, WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> Worker(notify, worker="mail-1").run_once()
+            0
+        """
         processed = 0
         for state in self.states:
             retries_left = self.partial_retries

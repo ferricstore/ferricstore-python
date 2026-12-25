@@ -1,3 +1,5 @@
+"""Finds the keys of a command, which decide the server that gets it."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

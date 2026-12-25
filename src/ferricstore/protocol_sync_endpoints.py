@@ -1,3 +1,5 @@
+"""One connection for each server address, for the cluster pool."""
+
 from __future__ import annotations
 
 import threading

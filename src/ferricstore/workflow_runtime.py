@@ -1,3 +1,5 @@
+"""Workflows for programs that use threads: states, their handlers, and running them."""
+
 from __future__ import annotations
 
 import builtins
@@ -71,7 +73,45 @@ if TYPE_CHECKING:
 
 
 class Workflow(_WorkflowProducerMixin):
-    """Base class for explicit FerricFlow state workflows."""
+    """A workflow written as a class: one type of Flow, with a method for each state.
+
+    Set ``type`` and mark the methods with ``@state``. ``client.workflow(...)`` does the
+    same without a class. The class suits a workflow whose handlers share helpers, and one
+    that you test by itself.
+
+    Attributes:
+        type: The type of Flow that belongs to this workflow. Required.
+        initial_state: The state a new Flow starts in; ``"queued"`` when you do not set it.
+        partition_by: Names of facts that decide the partition, such as
+            ``("customer",)``.
+        retry_policy: How to retry, for ``install_policy``.
+        worker_config: Settings for the workers made here.
+        value_config: How handlers read named values.
+        client: The client it sends with.
+        claim_client: The client its workers claim with.
+
+    Example:
+        >>> from ferricstore import Workflow, complete, state, transition
+        >>> class Order(Workflow):
+        ...     type = "order"
+        ...     initial_state = "charge"
+        ...
+        ...     @state("charge")
+        ...     def charge(self, ctx):
+        ...         return transition("ship")
+        ...
+        ...     @state("ship")
+        ...     def ship(self, ctx):
+        ...         return complete(result="on its way")
+        >>> orders = Order(client)
+        >>> orders.enqueue("order-1", payload="3 books")
+        b'OK'
+        >>> worker = orders.worker()
+        >>> [worker.run_once().applied, worker.run_once().applied]
+        [1, 1]
+        >>> orders.get("order-1").state
+        'completed'
+    """
 
     type: str
     initial_state = "queued"
@@ -89,6 +129,19 @@ class Workflow(_WorkflowProducerMixin):
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> None:
+        """Make the workflow over a client.
+
+        Args:
+            client: The client to send with.
+            claim_client: Another client for the workers' claims, so that a claim that waits
+                for work does not hold up the rest.
+            retry_policy: Used instead of the class's own.
+            worker_config: Used instead of the class's own.
+            value_config: Used instead of the class's own.
+
+        Raises:
+            ValueError: Two methods are marked with the same state.
+        """
         self.client = client
         self.claim_client = claim_client if claim_client is not None else client
         self.retry_policy = retry_policy if retry_policy is not None else self.retry_policy
@@ -128,6 +181,38 @@ class Workflow(_WorkflowProducerMixin):
         result: Any = None,
         **attrs: Any,
     ) -> bytes:
+        """Create Flows and take them through a row of steps to the end, in one request.
+
+        For work this process does at once and wants a record of. No handler runs.
+
+        Args:
+            items: An id, a dict with an ``"id"``, or a :class:`CreateItem` for each Flow.
+            states: The states they pass through. Give this or ``steps``.
+            steps: How many steps, up to 1,000, named ``step_1``, ``step_2`` and so on.
+            worker: Your name. It shows in the history.
+            payload: The payload for all of them.
+            result: The result for all of them.
+            **attrs: The facts named in ``partition_by``, and anything else
+                ``FlowClient.run_steps_many`` takes.
+
+        Returns:
+            ``b"OK"``.
+
+        Raises:
+            FlowAlreadyExistsError: One of the ids is taken.
+
+        Example:
+            Note an import that is already done:
+
+            >>> from ferricstore import WorkflowClient
+            >>> imports = WorkflowClient(client).workflow(type="import")
+            >>> imports.run_steps_many(
+            ...     ["import-may", "import-june"], states=["read", "store"], worker="nightly"
+            ... )
+            b'OK'
+            >>> (client.get("import-may")).state
+            'completed'
+        """
         partition_key = self._resolve_partition_key(attrs)
         return self.client.run_steps_many(
             items,
@@ -152,6 +237,44 @@ class Workflow(_WorkflowProducerMixin):
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
+        """Tell the server how to treat this workflow's Flows: attempts, waits, limits.
+
+        It sends the ``mode`` and ``retry_policy`` you gave to the states as well. Call it once
+        when your program starts, before the first Flow.
+
+        Args:
+            retry_policy: How to retry failed work of this workflow. The workflow's own
+                ``retry_policy`` when left out.
+            retry: The same thing under a shorter name. Give only one of the two.
+            indexed_state_meta: The one state fact that ``search`` may filter by.
+            max_active_ms: Give up on a Flow this many milliseconds after it was created.
+                ``"infinity"`` never gives up.
+            max_releases: How often in a row a Flow may be released before a release counts
+                as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            expected_generation: Write only when the policy still has this ``generation``,
+                from ``policy_get``. Use it when several programs change the policy.
+            replace: ``True`` (the default here) takes away settings of an earlier policy
+                that you do not name now. ``False`` keeps them.
+
+        Returns:
+            The policy as stored, a :class:`PolicySnapshot`.
+
+        Raises:
+            StalePolicyGenerationError: Another program changed the policy, and you gave
+                ``expected_generation``.
+
+        Example:
+            Two attempts for a charge, five for everything else:
+
+            >>> from ferricstore import RetryPolicy, WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="charge")
+            >>> @orders.state("charge", retry_policy=RetryPolicy(max_retries=2))
+            ... def charge(ctx):
+            ...     return "paid"
+            >>> policy = orders.install_policy(retry_policy=RetryPolicy(max_retries=5))
+            >>> policy.retry["max_retries"]
+            5
+        """
         state_policies: dict[str, FlowStatePolicyLike] = {
             config.name: FlowStatePolicy(mode=config.mode, retry=config.retry)
             for config in self._states.values()
@@ -172,15 +295,87 @@ class Workflow(_WorkflowProducerMixin):
         return self.client.install_policy(self.type, **kwargs)
 
     def policy_get(self, *, state: str | None = None) -> PolicySnapshot:
+        """Read the policy the server has for this workflow.
+
+        Args:
+            state: The policy as it applies in this state. The whole type's when left out.
+
+        Returns:
+            A :class:`PolicySnapshot`. The server's own settings when none was installed.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order")
+            >>> orders.policy_get().retry["max_retries"]
+            3
+        """
         return self.client.policy_get(self.type, state=state)
 
     def signal(self, id: str, **kwargs: Any) -> Any:
+        """Tell a waiting Flow that something happened, such as "paid" or "approved".
+
+        Args:
+            id: The Flow's id.
+            **kwargs: What ``FlowClient.signal`` takes: ``signal``, ``if_state``,
+                ``transition_to``, ``partition_key``, ``idempotency_key`` and others.
+
+        Returns:
+            What ``FlowClient.signal`` returns.
+
+        Raises:
+            FlowNotFoundError: There is no such Flow in this partition.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="unpaid")
+            >>> orders.start("order-1")
+            b'OK'
+            >>> answer = orders.signal(
+            ...     "order-1", signal="paid", if_state="unpaid", transition_to="ship"
+            ... )
+            >>> client.get("order-1").state
+            'ship'
+        """
         return self.client.signal(id, **kwargs)
 
     def flow_signal(self, id: str, **kwargs: Any) -> Any:
+        """The same as ``signal``.
+
+        Args:
+            id: The Flow's id.
+            **kwargs: What ``FlowClient.signal`` takes.
+
+        Returns:
+            What ``signal`` returns.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="unpaid")
+            >>> orders.start("order-1")
+            b'OK'
+            >>> answer = orders.flow_signal(
+            ...     "order-1", signal="paid", if_state="unpaid", transition_to="ship"
+            ... )
+        """
         return self.signal(id, **kwargs)
 
     def worker(self, **kwargs: Any) -> WorkflowWorker:
+        """Make a worker: it claims this workflow's Flows and calls the handlers.
+
+        Args:
+            **kwargs: Settings of :class:`WorkflowWorker`, such as ``states``,
+                ``batch_size``, ``block_ms`` or ``partition_key``. They win over the
+                workflow's ``worker_config``.
+
+        Returns:
+            A :class:`WorkflowWorker`. Call ``run()``, or ``start()`` to run it in the
+            background.
+
+        Example:
+            Let one program do the shipping only::
+
+                orders.worker(states=["ship"], block_ms=5_000).run()
+        """
         from ferricstore.workflow_worker import WorkflowWorker
 
         worker_kwargs = (
@@ -206,6 +401,49 @@ class Workflow(_WorkflowProducerMixin):
         prefer_window_ms: int | None = None,
         block_ms: int | None = None,
     ) -> builtins.list[FlowRecord | ClaimedFlow]:
+        """Take Flows of one state, with what the state's handler needs, and handle them yourself.
+
+        ``worker()`` does this for you. Finish what you claim with ``handle``, ``apply`` or
+        the client.
+
+        Args:
+            state_name: The state. Its settings decide the lease and what is loaded.
+            worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
+            partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
+                only Flows created without a partition.
+            partition_keys: Only these partitions. Give this or ``partition_key``.
+            limit: At most this many Flows.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            reclaim_expired: Whether to take Flows whose lease ran out as well. The server
+                does unless you say ``False``.
+            reclaim_ratio: How much of ``limit`` goes to those first, in percent.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+            block_ms: When nothing is due, wait up to this many milliseconds for something.
+
+        Returns:
+            The Flows, highest priority first: a :class:`FlowRecord` for each, or a
+            :class:`ClaimedFlow` when the state has ``claim_record=False``. ``[]`` when
+            nothing is due.
+
+        Raises:
+            ValueError: The workflow has no such state.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> [job] = notify.claim_due("send", worker="mail-1")
+            >>> notify.handle(job)
+            b'OK'
+        """
         config = self._states[state_name]
         claim_client = getattr(self, "claim_client", self.client)
         preference = given_preference(prefer_partitions, prefer_window_ms)
@@ -258,6 +496,29 @@ class Workflow(_WorkflowProducerMixin):
         lease_ms: int = 30_000,
         limit: int = 1,
     ) -> builtins.list[FlowRecord]:
+        """Take over Flows whose worker died: their lease ran out and nobody finished them.
+
+        A worker does this by itself with each claim, so you need it only to look after them
+        apart.
+
+        Args:
+            worker: Your name, up to 256 bytes.
+            partition_key: Only this partition, or ``"ANY"`` for all of them.
+            lease_ms: How long you hold them, in milliseconds.
+            limit: At most this many Flows.
+
+        Returns:
+            The Flows, now yours. ``[]`` when there are none.
+
+        Example:
+            >>> import time
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> crashed = notify.start_and_claim("notify-1", worker="mail-1", lease_ms=20)
+            >>> time.sleep(0.1)
+            >>> [job.id for job in notify.reclaim(worker="mail-2")]
+            ['notify-1']
+        """
         return cast(
             builtins.list[FlowRecord],
             self.client.reclaim(
@@ -283,6 +544,46 @@ class Workflow(_WorkflowProducerMixin):
         prefer_partitions: Sequence[str | bytes] | None = None,
         prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
+        """Claim Flows of one state and handle them, one after the other.
+
+        For a test, or a program that a timer starts. The answer of each handler is stored
+        before the next one runs; ``run_batch_once`` stores them together.
+
+        Args:
+            state_name: The state to work on.
+            worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
+            partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
+                only Flows created without a partition.
+            partition_keys: Only these partitions. Give this or ``partition_key``.
+            limit: At most this many Flows.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            reclaim_expired: Whether to take Flows whose lease ran out as well. The server
+                does unless you say ``False``.
+            reclaim_ratio: How much of ``limit`` goes to those first, in percent.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+
+        Returns:
+            One answer for each Flow: ``b"OK"``, or the :class:`FlowRecord` when the state has
+            ``return_record=True``. ``[]`` when nothing is due.
+
+        Raises:
+            ValueError: The workflow has no such state.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> notify.run_once("send", worker="mail-1")
+            [b'OK']
+        """
         jobs = self.claim_due(
             state_name,
             worker=worker,
@@ -311,6 +612,46 @@ class Workflow(_WorkflowProducerMixin):
         prefer_partitions: Sequence[str | bytes] | None = None,
         prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
+        """Claim Flows of one state, handle them, and store all answers together.
+
+        Fewer requests than ``run_once``. In exchange a crash in the middle repeats the whole
+        batch.
+
+        Args:
+            state_name: The state to work on.
+            worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
+            partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
+                only Flows created without a partition.
+            partition_keys: Only these partitions. Give this or ``partition_key``.
+            limit: At most this many Flows.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            reclaim_expired: Whether to take Flows whose lease ran out as well. The server
+                does unless you say ``False``.
+            reclaim_ratio: How much of ``limit`` goes to those first, in percent.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+
+        Returns:
+            One answer for each Flow: ``b"OK"``, or the :class:`FlowRecord` when the state has
+            ``return_record=True``. ``[]`` when nothing is due.
+
+        Raises:
+            ValueError: The workflow has no such state.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> notify.run_batch_once("send", worker="mail-1", limit=100)
+            [b'OK']
+        """
         jobs = self.claim_due(
             state_name,
             worker=worker,
@@ -330,6 +671,28 @@ class Workflow(_WorkflowProducerMixin):
         state_name: str,
         jobs: Sequence[FlowRecord | ClaimedFlow],
     ) -> builtins.list[FlowRecord | bytes]:
+        """Handle Flows you claimed yourself, all of one state, and store the answers together.
+
+        Args:
+            state_name: The state they were claimed from.
+            jobs: The Flows, from ``claim_due``.
+
+        Returns:
+            One answer for each, in the same order: ``b"OK"``, or the :class:`FlowRecord` when
+            the state has ``return_record=True``.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> jobs = notify.claim_due("send", worker="mail-1", limit=100)
+            >>> notify.handle_claimed_batch("send", jobs)
+            [b'OK']
+        """
         return cast(
             builtins.list[FlowRecord | bytes],
             self._handle_known_state_batch(state_name, jobs),
@@ -340,21 +703,150 @@ class Workflow(_WorkflowProducerMixin):
         state_name: str,
         jobs: Sequence[FlowRecord | ClaimedFlow],
     ) -> int:
+        """The same as ``handle_claimed_batch``, for when only the number matters.
+
+        Args:
+            state_name: The state they were claimed from.
+            jobs: The Flows, from ``claim_due``.
+
+        Returns:
+            How many Flows were handled.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> jobs = notify.claim_due("send", worker="mail-1", limit=100)
+            >>> notify.handle_claimed_batch_count("send", jobs)
+            1
+        """
         return cast(int, self._handle_known_state_batch(state_name, jobs, materialize=False))
 
     def get(self, id: str, *, partition_key: str | bytes | None = None) -> FlowRecord | None:
+        """Read one Flow of this workflow.
+
+        Args:
+            id: The Flow's id.
+            partition_key: The partition it was created with. Leave it out for a Flow
+                created without one.
+
+        Returns:
+            The :class:`FlowRecord`, or ``None`` when there is no such Flow. The payload is not
+            in it: read ``value_mget([flow.raw["payload_ref"]])``.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> notify.get("notify-1").state
+            'send'
+        """
         return self.client.get(id, partition_key=partition_key)
 
     def history(self, id: str, **kwargs: Any) -> builtins.list[Any]:
+        """Read what happened to one Flow, oldest first.
+
+        Args:
+            id: The Flow's id.
+            **kwargs: What ``FlowClient.history`` takes, such as ``partition_key``, ``count``
+                or ``rev``.
+
+        Returns:
+            One entry for each event: its id and its fields.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> events = notify.history("notify-1")
+            >>> [fields[b"event"] for event_id, fields in events]
+            [b'created']
+        """
         return self.client.history(id, **kwargs)
 
     def list(self, **kwargs: Any) -> builtins.list[FlowRecord]:
+        """List this workflow's Flows in one state.
+
+        Args:
+            **kwargs: What ``FlowClient.list`` takes. ``partition_key`` is required;
+                ``state`` is ``"queued"`` when left out.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="unpaid")
+            >>> orders.start("order-1", partition_key="shop")
+            b'OK'
+            >>> [order.id for order in orders.list(state="unpaid", partition_key="shop")]
+            ['order-1']
+        """
         return self.client.list(self.type, **kwargs)
 
     def terminals(self, **kwargs: Any) -> builtins.list[FlowRecord]:
+        """List this workflow's Flows that have ended.
+
+        Args:
+            **kwargs: What ``FlowClient.terminals`` takes. ``partition_key`` is required;
+                ``state`` picks ``"completed"``, ``"failed"`` or ``"cancelled"``.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", partition_key="shop")
+            b'OK'
+            >>> notify.worker(partition_key="shop").run_once().applied
+            1
+            >>> [flow.id for flow in notify.terminals(partition_key="shop")]
+            ['notify-1']
+        """
         return self.client.terminals(self.type, **kwargs)
 
     def failures(self, **kwargs: Any) -> builtins.list[FlowRecord]:
+        """List this workflow's Flows that ended as ``failed``.
+
+        Args:
+            **kwargs: What ``FlowClient.failures`` takes. ``partition_key`` is required.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            Try them all again after the bug is fixed:
+
+            >>> from ferricstore import WorkflowClient, fail
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return fail(error="a bug")
+            >>> notify.start("notify-1", partition_key="shop")
+            b'OK'
+            >>> notify.worker(partition_key="shop").run_once().applied
+            1
+            >>> for flow in notify.failures(partition_key="shop"):
+            ...     [(created, _), *_] = client.history(flow.id, partition_key="shop")
+            ...     print(flow.id, notify.rewind(flow.id, partition_key="shop", to_event=created))
+            notify-1 b'OK'
+        """
         return self.client.failures(self.type, **kwargs)
 
     def by_parent(
@@ -372,6 +864,32 @@ class Workflow(_WorkflowProducerMixin):
         include_cold: bool | None = None,
         consistent_projection: bool | None = None,
     ) -> builtins.list[FlowRecord]:
+        """List the children of a Flow.
+
+        Args:
+            parent_flow_id: The parent.
+            partition_key: The partition to look in. Required: ``ValueError`` without it.
+            state: Only Flows in this state. Every state when left out, or with ``"any"``.
+            count: At most this many, 1 to 100. 100 when left out.
+            from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
+            to_ms: Only Flows changed at or before this time.
+            rev: ``True`` puts the newest change first. Oldest first when left out.
+            attributes: Not supported here: raises ``ValueError``.
+            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            include_cold: Not supported here: ``True`` raises ``ValueError``.
+            consistent_projection: Not supported here: ``True`` raises ``ValueError``.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> parcels = WorkflowClient(client).workflow(type="parcel")
+            >>> parcels.create("parcel-1", parent_flow_id="order-1", partition_key="shop")
+            b'OK'
+            >>> [flow.id for flow in parcels.by_parent("order-1", partition_key="shop")]
+            ['parcel-1']
+        """
         return self.client.by_parent(parent_flow_id, **_lineage_query_options(locals()))
 
     def by_root(
@@ -389,6 +907,32 @@ class Workflow(_WorkflowProducerMixin):
         include_cold: bool | None = None,
         consistent_projection: bool | None = None,
     ) -> builtins.list[FlowRecord]:
+        """List a Flow and everything that came from it: children, their children and so on.
+
+        Args:
+            root_flow_id: The Flow it all began with.
+            partition_key: The partition to look in. Required: ``ValueError`` without it.
+            state: Only Flows in this state. Every state when left out, or with ``"any"``.
+            count: At most this many, 1 to 100. 100 when left out.
+            from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
+            to_ms: Only Flows changed at or before this time.
+            rev: ``True`` puts the newest change first. Oldest first when left out.
+            attributes: Not supported here: raises ``ValueError``.
+            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            include_cold: Not supported here: ``True`` raises ``ValueError``.
+            consistent_projection: Not supported here: ``True`` raises ``ValueError``.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> parcels = WorkflowClient(client).workflow(type="parcel")
+            >>> parcels.create("parcel-1", root_flow_id="order-1", partition_key="shop")
+            b'OK'
+            >>> [flow.id for flow in parcels.by_root("order-1", partition_key="shop")]
+            ['parcel-1']
+        """
         return self.client.by_root(root_flow_id, **_lineage_query_options(locals()))
 
     def by_correlation(
@@ -406,18 +950,131 @@ class Workflow(_WorkflowProducerMixin):
         include_cold: bool | None = None,
         consistent_projection: bool | None = None,
     ) -> builtins.list[FlowRecord]:
+        """List the Flows that you gave the same ``correlation_id``.
+
+        Args:
+            correlation_id: Your own id for what belongs together, such as a request id.
+            partition_key: The partition to look in. Required: ``ValueError`` without it.
+            state: Only Flows in this state. Every state when left out, or with ``"any"``.
+            count: At most this many, 1 to 100. 100 when left out.
+            from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
+            to_ms: Only Flows changed at or before this time.
+            rev: ``True`` puts the newest change first. Oldest first when left out.
+            attributes: Not supported here: raises ``ValueError``.
+            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            include_cold: Not supported here: ``True`` raises ``ValueError``.
+            consistent_projection: Not supported here: ``True`` raises ``ValueError``.
+
+        Returns:
+            The Flows. ``[]`` when there are none.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> mails = WorkflowClient(client).workflow(type="mail")
+            >>> mails.create("mail-1", correlation_id="basket-7", partition_key="shop")
+            b'OK'
+            >>> [flow.id for flow in mails.by_correlation("basket-7", partition_key="shop")]
+            ['mail-1']
+        """
         return self.client.by_correlation(correlation_id, **_lineage_query_options(locals()))
 
     def info(self, **kwargs: Any) -> dict[Any, Any]:
+        """Count this workflow's Flows, by state.
+
+        Args:
+            **kwargs: What ``FlowClient.info`` takes, such as ``partition_key``.
+
+        Returns:
+            A dict with bytes as keys: ``b"queued"``, ``b"running"``, ``b"completed"``,
+            ``b"failed"``, ``b"cancelled"`` and ``b"inflight"``. ``b"queued"`` counts that one
+            state only, not every state that waits.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> mails = WorkflowClient(client).workflow(type="mail")
+            >>> mails.start("mail-1", partition_key="shop")
+            b'OK'
+            >>> mails.info(partition_key="shop")[b"queued"]
+            1
+        """
         return self.client.info(self.type, **kwargs)
 
     def stuck(self, **kwargs: Any) -> builtins.list[FlowRecord]:
+        """List claimed Flows whose lease ran out: their worker probably died.
+
+        Args:
+            **kwargs: What ``FlowClient.stuck`` takes. ``partition_key`` is required;
+                ``older_than_ms`` leaves out those that ran out more recently.
+
+        Returns:
+            The Flows. ``[]`` when there are none, which is what you want to see.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> mails = WorkflowClient(client).workflow(type="mail")
+            >>> mails.stuck(partition_key="shop")
+            []
+        """
         return self.client.stuck(self.type, **kwargs)
 
     def cancel(self, id: str, **kwargs: Any) -> FlowRecord:
+        """End a Flow that is not needed any more.
+
+        Args:
+            id: The Flow's id.
+            **kwargs: What ``FlowClient.cancel`` takes. ``fencing_token`` is required: 0 for a
+                Flow that was never claimed, else the one ``get`` shows.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowNotFoundError: There is no such Flow.
+            StaleLeaseError: The fencing token is not the Flow's.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> notify.cancel("notify-1", fencing_token=notify.get("notify-1").fencing_token)
+            b'OK'
+        """
         return cast(FlowRecord, self.client.cancel(id, **kwargs))
 
     def rewind(self, id: str, **kwargs: Any) -> FlowRecord:
+        """Set an ended Flow back to an earlier moment, so that it runs again from there.
+
+        Args:
+            id: The Flow's id.
+            **kwargs: What ``FlowClient.rewind`` takes: ``to_event`` (the id of the event to
+                go back to, from ``client.history``), ``partition_key`` and others.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowNotFoundError: There is no such Flow.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> notify.worker().run_once().applied
+            1
+            >>> [(created, _), *_] = client.history("notify-1")
+            >>> notify.rewind("notify-1", to_event=created)
+            b'OK'
+            >>> notify.get("notify-1").state
+            'send'
+        """
         return cast(FlowRecord, self.client.rewind(id, **kwargs))
 
     def spawn_children(
@@ -428,6 +1085,42 @@ class Workflow(_WorkflowProducerMixin):
         max_active_ms: int | float | str | None = None,
         **kwargs: Any,
     ) -> Any:
+        """Start child Flows and let their parent wait for them.
+
+        In a handler ``ctx.wait_for_children`` is easier.
+
+        Args:
+            parent: The parent as you claimed it. Its partition and lease are filled in.
+            children: One :class:`ChildSpec` for each. ``child(...)`` makes one of this
+                workflow.
+            max_active_ms: Give up on a child this many milliseconds after it was created.
+            **kwargs: Anything else ``FlowClient.spawn_children`` takes: ``group_id``,
+                ``from_state``, ``wait_state``, ``success``, ``failure`` and others.
+
+        Returns:
+            ``b"OK"``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            FlowAlreadyExistsError: A child's id is taken.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> flows = WorkflowClient(client)
+            >>> orders, parcels = flows.workflow(type="order"), flows.workflow(type="parcel")
+            >>> order = orders.start_and_claim("order-1", worker="w1", partition_key="shop")
+            >>> orders.spawn_children(
+            ...     order,
+            ...     [parcels.child("parcel-1", payload="3 books")],
+            ...     group_id="parcels",
+            ...     from_state="running",
+            ...     wait_state="packing",
+            ...     success="packed",
+            ...     failure="needs_help",
+            ... )
+            b'OK'
+        """
         if max_active_ms is not None:
             kwargs["max_active_ms"] = max_active_ms
         kwargs.setdefault("partition_key", parent.partition_key)
@@ -444,6 +1137,25 @@ class Workflow(_WorkflowProducerMixin):
         values: dict[str, Any] | None = None,
         value_refs: dict[str, str] | None = None,
     ) -> ChildSpec:
+        """Describe a child Flow of this workflow, for ``spawn_children``.
+
+        Args:
+            id: The child's id.
+            payload: Its input, run through the client's codec.
+            partition_key: Leave it out. A child lives in its parent's partition, and the
+                server refuses nearly every other name with ``CROSSSLOT``.
+            values: Named values to store with it.
+            value_refs: Named values given by reference (name to ``ref``).
+
+        Returns:
+            A :class:`ChildSpec`. Nothing is sent yet.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> parcels = WorkflowClient(client).workflow(type="parcel")
+            >>> parcels.child("parcel-1", payload="3 books").type
+            'parcel'
+        """
         return ChildSpec(
             id=id,
             type=self.type,
@@ -456,6 +1168,28 @@ class Workflow(_WorkflowProducerMixin):
     def context(
         self, job: FlowRecord | ClaimedFlow, state_name: str | None = None
     ) -> WorkflowContext:
+        """Make the context a handler gets, for example to call one handler in a test.
+
+        Args:
+            job: The Flow, claimed.
+            state_name: The state whose handler it is for. The state the Flow was claimed from
+                when left out.
+
+        Returns:
+            A :class:`WorkflowContext`.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> [job] = notify.claim_due("send", worker="mail-1")
+            >>> send(notify.context(job))
+            'sent'
+        """
         return WorkflowContext(
             self,
             job,
@@ -463,6 +1197,33 @@ class Workflow(_WorkflowProducerMixin):
         )
 
     def handle(self, job: FlowRecord | ClaimedFlow) -> FlowRecord | bytes:
+        """Run the handler for one claimed Flow and store its answer.
+
+        Args:
+            job: The Flow. It must say what state it was claimed from: ``claim_due`` and
+                ``start_and_claim`` of a workflow do, ``FlowClient.claim_flows`` does with
+                ``include_state=True``.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` when the state has ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+            ValueError: The workflow has no handler for the state.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> [job] = notify.claim_due("send", worker="mail-1")
+            >>> notify.handle(job)
+            b'OK'
+        """
         state_name = self._logical_state(job)
         handler = self._handler_for(state_name)
         ctx = self.context(job, state_name)
@@ -487,6 +1248,26 @@ class Workflow(_WorkflowProducerMixin):
     def handle_batch(
         self, jobs: Sequence[FlowRecord | ClaimedFlow]
     ) -> builtins.list[FlowRecord | bytes]:
+        """Run the handlers for claimed Flows of any states, and store the answers together.
+
+        Args:
+            jobs: The Flows. Each must say what state it was claimed from.
+
+        Returns:
+            One answer for each, in the same order.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> jobs = notify.claim_due("send", worker="mail-1", limit=100)
+            >>> notify.handle_batch(jobs)
+            [b'OK']
+        """
         return handle_mixed_state_batch(self, jobs)
 
     def _handle_known_state_batch(
@@ -521,6 +1302,31 @@ class Workflow(_WorkflowProducerMixin):
         *,
         state_name: str | None = None,
     ) -> FlowRecord | bytes:
+        """Store an outcome for a claimed Flow, without calling a handler.
+
+        Args:
+            job: The Flow, claimed.
+            outcome: What :func:`transition`, :func:`complete`, :func:`retry`, :func:`fail` or
+                :func:`release` returned.
+            state_name: The state it was claimed from. Read from the Flow when left out.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` when the state has ``return_record=True``.
+
+        Raises:
+            StaleLeaseError: You no longer hold the Flow: the lease ran out and another
+                worker has it, or finished it. Stop, and do not repeat the work.
+
+        Example:
+            >>> from ferricstore import WorkflowClient, complete
+            >>> mails = WorkflowClient(client).workflow(type="mail", initial_state="send")
+            >>> @mails.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> mail = mails.start_and_claim("mail-1", worker="web-1")
+            >>> mails.apply(mail, complete(result="sent by the web server itself"))
+            b'OK'
+        """
         logical_state = self._logical_state(job) if state_name is None else state_name
         return apply_sync_outcome(
             self.client,
@@ -715,11 +1521,31 @@ class Workflow(_WorkflowProducerMixin):
 
 
 class FlowWorkflow(Workflow):
-    """Constructor/decorator workflow API.
+    """One type of Flow and the handlers for its states, made by ``WorkflowClient.workflow``.
 
-    This is the primary sync workflow API. It uses the same runtime as
-    class-based ``Workflow`` subclasses, but keeps configuration in the
-    constructor and registers handlers with ``@workflow.state(...)``.
+    Add a handler for each state, start Flows with ``start``, and run ``worker()``.
+
+    A handler gets a :class:`WorkflowContext`. It returns what happens next:
+    :func:`transition`, :func:`complete`, :func:`retry`, :func:`fail` or :func:`release`.
+    Any other value, ``None`` too, completes the Flow with that value as its result. An
+    exception means another attempt, unless ``exception_policy`` says otherwise.
+
+    Example:
+        >>> from ferricstore import WorkflowClient, complete, transition
+        >>> flows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+        >>> orders = flows.workflow(type="order", initial_state="charge")
+        >>> @orders.state("charge", exception_policy="fail")
+        ... def charge(ctx):
+        ...     return transition("ship")
+        >>> @orders.state("ship")
+        ... def ship(ctx):
+        ...     return complete(result="on its way")
+        >>> orders.start("order-1", payload="3 books")
+        b'OK'
+        >>> worker = orders.worker()
+        >>> [worker.run_once().applied, worker.run_once().applied]
+        [1, 1]
+        >>> flows.close()
     """
 
     def __init__(
@@ -734,6 +1560,21 @@ class FlowWorkflow(Workflow):
         worker_config: WorkerConfig | None = None,
         value_config: ValueConfig | None = None,
     ) -> None:
+        """Make a workflow. ``WorkflowClient.workflow(...)`` is usually easier.
+
+        Args:
+            client: The client to send with, or an address.
+            claim_client: Another client, or an address, for the workers' claims.
+            type: The type of Flow that belongs to this workflow.
+            initial_state: The state a new Flow starts in.
+            partition_by: Names of facts that decide the partition, such as
+                ``("customer",)``. Pass ``customer="ann"`` when you start a Flow: all Flows of
+                that customer then share a partition, so they can be found together and can
+                share values.
+            retry_policy: How to retry, for ``install_policy``.
+            worker_config: Settings for all its workers. See :class:`WorkerConfig`.
+            value_config: How handlers read named values. See :class:`ValueConfig`.
+        """
         resolved_partition_by = validate_string_sequence(partition_by, name="partition_by")
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             worker_config=worker_config,
@@ -781,6 +1622,15 @@ class FlowWorkflow(Workflow):
         self._close_coordinator = SyncCloseCoordinator()
 
     def close(self) -> None:
+        """Close the connections this workflow opened from an address.
+
+        A client you passed in stays open. Stop the workers first.
+
+        Example:
+            >>> from ferricstore import FlowWorkflow
+            >>> orders = FlowWorkflow("ferric://127.0.0.1:6388", type="order")
+            >>> orders.close()
+        """
         self._close_coordinator.run(self._close_owned_clients)
 
     def _close_owned_clients(self) -> None:
@@ -818,6 +1668,56 @@ class FlowWorkflow(Workflow):
         return_record: bool = False,
         budget: BudgetPolicy | None = None,
     ) -> Callable[[Handler], Handler]:
+        """Make a function the handler of a state. Use it as a decorator.
+
+        Args:
+            name: The state.
+            mode: ``"fifo"`` works the Flows of a partition one after the other, for example
+                the events of one customer. ``"parallel"`` is the default. The server gets
+                it with ``install_policy``.
+            lease_ms: How long a worker holds a Flow, in milliseconds. Choose longer than
+                the handler usually takes: when it runs out, another worker starts the same
+                work.
+            claim_payload: ``False`` leaves the payload out, when the handler does not need
+                it.
+            claim_record: ``False`` gives the handler a :class:`ClaimedFlow` instead of the
+                whole :class:`FlowRecord`, which costs less.
+            claim_values: Names of the named values to load with each Flow. Others are
+                fetched when the handler calls ``ctx.value``.
+            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            exception_policy: What to do when the handler raises: ``"retry"`` (the default)
+                tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
+                of the worker. See :class:`ExceptionPolicy`.
+            on_error: The older name of ``exception_policy``. Give only one of the two.
+            retry_policy: How to retry work of this state. The server gets it with
+                ``install_policy``.
+            retry: The same thing under a shorter name. Give only one of the two.
+            return_record: ``True`` makes ``run_once`` return the Flows after the change,
+                at the cost of one more read for each.
+            budget: A spending limit the worker keeps for this state. See
+                :class:`BudgetPolicy`.
+
+        Returns:
+            The decorator. It returns the function unchanged.
+
+        Raises:
+            ValueError: The state has a handler already, both names of a pair were given, or a
+                setting is out of range.
+
+        Example:
+            An encoder that needs up to ten minutes and must not run twice:
+
+            >>> from ferricstore import WorkflowClient
+            >>> videos = WorkflowClient(client).workflow(type="video", initial_state="encode")
+            >>> @videos.state("encode", lease_ms=600_000, exception_policy="fail")
+            ... def encode(ctx):
+            ...     return ctx.payload.decode() + ".mp4"
+            >>> videos.start("video-1", payload="holiday")
+            b'OK'
+            >>> videos.worker().run_once().applied
+            1
+        """
+
         def decorate(fn: Handler) -> Handler:
             if name in self._states:
                 raise ValueError(f"duplicate workflow state: {name!r}")
@@ -858,6 +1758,22 @@ class FlowWorkflow(Workflow):
         name: str,
         **kwargs: Any,
     ) -> Callable[[Handler], Handler]:
+        """The same as ``state``.
+
+        Args:
+            name: The state.
+            **kwargs: What ``state`` takes.
+
+        Returns:
+            The decorator.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="charge")
+            >>> @orders.on("charge")
+            ... def charge(ctx):
+            ...     return "paid"
+        """
         return self.state(name, **kwargs)
 
     def start(
@@ -868,6 +1784,33 @@ class FlowWorkflow(Workflow):
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
     ) -> FlowRecord | bytes:
+        """Start a new Flow of this workflow.
+
+        Args:
+            id: The Flow's id. Choose one that names the work, such as ``"order-42"``: the
+                same id again is refused, so a call you repeat does not start it twice.
+            payload: The input for the handlers, run through the client's codec.
+            max_active_ms: Give up on it this many milliseconds from now, or
+                ``"infinity"``.
+            **attrs: The facts named in ``partition_by``, and anything else
+                ``FlowClient.enqueue`` takes, such as ``partition_key``, ``run_at_ms``,
+                ``priority`` or ``attributes``. A worker takes a ``priority`` of 1 or 2 only
+                when it was made with ``worker(priority=None)``. For a parent or a
+                ``correlation_id`` use ``create``.
+
+        Returns:
+            ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
+
+        Raises:
+            FlowAlreadyExistsError: There is a Flow with this id.
+            KeyError: A fact named in ``partition_by`` is missing.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> orders = WorkflowClient(client).workflow(type="order", initial_state="charge")
+            >>> orders.start("order-1", payload="3 books", attributes={"country": "nl"})
+            b'OK'
+        """
         return self.enqueue(
             id,
             payload=payload,
@@ -880,6 +1823,7 @@ _WORKFLOW_CLIENT_EXPORTS = frozenset({"WorkflowClient"})
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name not in _WORKFLOW_CLIENT_EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from ferricstore import workflow_client
@@ -888,4 +1832,5 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | _WORKFLOW_CLIENT_EXPORTS)

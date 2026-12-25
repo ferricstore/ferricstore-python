@@ -1,3 +1,5 @@
+"""Commands over HTTP, for programs that cannot use the native protocol."""
+
 from __future__ import annotations
 
 import asyncio
@@ -90,11 +92,37 @@ _MAP_TAG = "$ferricstore_map"
 
 
 class HttpAdapter:
-    """Sync command adapter for a FerricStore HTTP command endpoint.
+    """Send commands over ``https://`` instead of the native protocol.
 
-    The adapter keeps the SDK command surface unchanged and replaces only the
-    native socket transport. One SDK pipeline maps to one ``POST /v1/commands``
-    request.
+    ``FlowClient.from_url("https://...")`` makes one for you, and the methods of the client stay
+    the same. Use it where only HTTP gets through: behind a gateway or a load balancer, or in
+    a function that lives for one request. Elsewhere the native protocol is faster.
+
+    HTTP keeps no connection of yours, so what needs one does not work: transactions,
+    subscriptions, and Flows the server sends by itself.
+
+
+    Attributes:
+        client: The adapter itself. It lets the SDK treat all adapters alike.
+        max_connections: The most connections it keeps open.
+        max_concurrent_requests: The most requests under way at once.
+        max_batch_items: The most commands in one request.
+        coalesce_window_ms: How long a command waits for others to travel with, in
+            milliseconds.
+        coalesce_max_items: The most commands that travel together this way.
+        compact: Whether requests are in MessagePack instead of JSON.
+        requires_explicit_session: Always ``True``. There are no sessions over HTTP.
+        supports_concurrent_fanout: Always ``True``: it may be used for several requests at
+            once.
+
+    Example:
+        >>> from ferricstore import HttpAdapter
+        >>> adapter = HttpAdapter(
+        ...     "https://flows.example.com", username="app", password="change-me"
+        ... )
+        >>> adapter.execute_command("PING")
+        b'PONG'
+        >>> adapter.close()
     """
 
     client: HttpAdapter
@@ -122,6 +150,38 @@ class HttpAdapter:
         max_batch_items: int = 1_000,
         ssl_context: Any = None,
     ) -> None:
+        """Describe a server. Nothing is sent until the first command.
+
+        Args:
+            url: The server's address, such as ``https://flows.example.com``. ``http://`` works
+                for a gateway on the same machine.
+            bearer_token: A token for a gateway in front of the server, sent as
+                ``Authorization: Bearer``.
+            username: The user to sign in as. Needs ``https://``.
+            password: Its password.
+            headers: More headers for every request, such as one your gateway asks for.
+            timeout: How long to wait for an answer, in seconds. ``None`` waits for ever.
+            max_connections: The most connections to keep open.
+            max_concurrent_requests: The most requests under way at once. The number of
+                connections when left out, or 100 with ``http2``.
+            http2: ``True`` sends many requests over one connection. Install
+                ``ferricstore[http2]`` for it.
+            compact: ``True`` sends MessagePack instead of JSON: smaller when payloads are
+                bytes. Install ``ferricstore[compact]`` for it.
+            coalesce_window_ms: Hold a command back up to this many milliseconds, so that
+                commands of other threads travel in the same request. ``0`` sends at once.
+            coalesce_max_items: Send when this many are together. 64 when left out.
+            max_request_bytes: Refuse a larger request. The server has a limit too, 1 MiB
+                unless it was changed.
+            max_response_bytes: Refuse a larger answer.
+            max_batch_items: Refuse a batch with more commands. The server has a limit too, 1,000
+                unless it was changed.
+            ssl_context: Your own TLS settings, such as a private certificate authority.
+
+        Raises:
+            ValueError: The address or an option is not valid, or a password was given for an
+                address without TLS.
+        """
         self.max_connections = _positive_int(max_connections, name="max_connections")
         if not isinstance(http2, bool):
             raise TypeError("http2 must be a boolean")
@@ -179,13 +239,61 @@ class HttpAdapter:
 
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> HttpAdapter:
+        """Describe a server by its address. The same as calling the class.
+
+        Args:
+            url: The address, ``https://`` or ``http://``.
+            **kwargs: Every option of :class:`HttpAdapter`.
+
+        Returns:
+            The adapter.
+
+        Raises:
+            ValueError: The address or an option is not valid, or a password was given for an
+                address without TLS.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter.from_url("https://flows.example.com", timeout=5)
+            >>> adapter.close()
+        """
         return cls(url, **kwargs)
 
     @property
     def backpressure_scope(self) -> tuple[str, str]:
+        """What names the server, so that clients of the same one slow down together."""
         return ("http", self._transport.base_url)
 
     def execute_command(self, *args: Any) -> Any:
+        """Send one command and wait for its answer.
+
+        Use it for a command the client has no method for.
+
+        Args:
+            *args: The command's name, then its arguments, as texts, bytes or numbers.
+
+        Returns:
+            The answer as the server sent it: texts and the keys of maps are ``bytes``.
+
+        Raises:
+            HttpError: The request itself failed: ``status_code`` is 401 for a wrong password, and
+                ``None`` when no answer came.
+            FerricStoreError: The server refused the command.
+            InvalidCommandError: The command needs a connection of its own, such as ``WATCH``.
+            RequestOutcomeUnknownError: No answer came after the command was sent. It may have
+                been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> adapter.execute_command(
+            ...     "FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued"
+            ... )
+            b'OK'
+            >>> adapter.close()
+        """
         return self._execute_command_with_deadline(args, self._command_deadline([args]))
 
     def execute_flow_query_command(
@@ -194,6 +302,37 @@ class HttpAdapter:
         deadline_ms: int | None = None,
         routing_key: str | bytes | None = None,
     ) -> Any:
+        """Send a query. ``FlowClient.query`` uses this and is what a program needs.
+
+        Args:
+            *args: ``"FLOW.QUERY"``, ``"FQL1"``, the query's text, then name and value of each
+                parameter.
+            deadline_ms: Give up at this time, in milliseconds since 1970. When left out, the
+                server's own time limit holds.
+            routing_key: Accepted as on the native protocol. Over HTTP the server finds the node.
+
+        Returns:
+            The answer as the server sent it.
+
+        Raises:
+            FerricStoreError: The server refused the query, or ``deadline_ms`` passed first.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> import time
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> answer = adapter.execute_flow_query_command(
+            ...     "FLOW.QUERY",
+            ...     "FQL1",
+            ...     "FROM runs WHERE partition_key = @shop AND run_id = @id RETURN RECORD (state)",
+            ...     *("shop", "shop", "id", "order-1"),
+            ...     deadline_ms=int(time.time() * 1000) + 2_000,
+            ... )
+            >>> adapter.close()
+        """
         command = _with_flow_query_command_options(
             args,
             deadline_ms=deadline_ms,
@@ -212,6 +351,36 @@ class HttpAdapter:
         return self._execute_batch_with_deadline([command], deadline)[0]
 
     def execute_batch(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+        """Send many commands in one request and wait for all the answers.
+
+        The server carries them out one after the other. They are not one transaction: when one
+        fails, the others are carried out all the same.
+
+        Args:
+            commands: The commands, each a sequence of its name and arguments.
+
+        Returns:
+            The answers, in the same order. ``[]`` when there are no commands.
+
+        Raises:
+            FerricStoreError: The first command that failed, after all were carried out, or the
+                list is longer than ``max_batch_items``, and then nothing was sent.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> adapter.execute_batch(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CREATE", "mail-2", "TYPE", "mail", "STATE", "queued"),
+            ...     ]
+            ... )
+            [b'OK', b'OK']
+            >>> adapter.close()
+        """
         command_list = list(commands)
         return self._execute_batch_with_deadline(
             command_list,
@@ -347,9 +516,37 @@ class HttpAdapter:
         return len(_encode_json_bytes(body))
 
     def execute_batch_ordered(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+        """The same as ``execute_batch``: over HTTP the order is always kept.
+
+        Args:
+            commands: The commands, each a sequence of its name and arguments.
+
+        Returns:
+            The answers, in the same order.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is too long.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> adapter.execute_batch_ordered([("PING",), ("PING",)])
+            [b'PONG', b'PONG']
+            >>> adapter.close()
+        """
         return self.execute_batch(commands)
 
     def close(self) -> None:
+        """Close the connections. A second call does nothing, and later commands raise.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter("https://flows.example.com")
+            >>> adapter.close()
+        """
         with self._state_lock:
             if self._closed:
                 return
@@ -357,6 +554,16 @@ class HttpAdapter:
         self._transport.close()
 
     def invalidate(self) -> None:
+        """Do nothing: a request over HTTP leaves nothing behind that must be dropped.
+
+        It is here because the native adapters have it.
+
+        Example:
+            >>> from ferricstore import HttpAdapter
+            >>> adapter = HttpAdapter("https://flows.example.com")
+            >>> adapter.invalidate()
+            >>> adapter.close()
+        """
         # HTTP requests do not retain command-affine server state.
         return None
 
@@ -382,7 +589,33 @@ class HttpAdapter:
 
 
 class AsyncHttpAdapter:
-    """Async command adapter backed by bounded worker-thread HTTP requests."""
+    """Send commands over ``https://`` instead of the native protocol.
+
+    ``AsyncFlowClient.from_url("https://...")`` makes one for you, and the methods of
+    the client stay the same. Use it where only HTTP gets through: behind a gateway or a
+    load balancer, or in a function that lives for one request. Elsewhere the native
+    protocol is faster.
+
+    HTTP keeps no connection of yours, so what needs one does not work: transactions,
+    subscriptions, and Flows the server sends by itself.
+
+    Requests run in threads of the adapter's own, at most ``max_concurrent_requests`` at once.
+
+    Attributes:
+        client: The adapter itself. It lets the SDK treat all adapters alike.
+        requires_explicit_session: Always ``True``. There are no sessions over HTTP.
+        supports_concurrent_fanout: Always ``True``: it may be used for several requests at
+            once.
+
+    Example:
+        >>> from ferricstore import AsyncHttpAdapter
+        >>> adapter = AsyncHttpAdapter(
+        ...     "https://flows.example.com", username="app", password="change-me"
+        ... )
+        >>> await adapter.execute_command("PING")
+        b'PONG'
+        >>> await adapter.close()
+    """
 
     client: AsyncHttpAdapter
     requires_explicit_session = True
@@ -390,6 +623,18 @@ class AsyncHttpAdapter:
     _supports_native_flow_query_options = False
 
     def __init__(self, url: str, **kwargs: Any) -> None:
+        """Describe a server. Nothing is sent until the first command.
+
+        Args:
+            url: The server's address, such as ``https://flows.example.com``. ``http://`` works
+                for a gateway on the same machine.
+            **kwargs: Every option of :class:`HttpAdapter`: ``username`` and ``password``,
+                ``timeout``, ``max_connections``, ``http2`` and others.
+
+        Raises:
+            ValueError: The address or an option is not valid, or a password was given for an
+                address without TLS.
+        """
         self._sync = HttpAdapter(url, **kwargs)
         self._slots = asyncio.Semaphore(self._sync.max_concurrent_requests)
         self._executor = ThreadPoolExecutor(
@@ -404,13 +649,61 @@ class AsyncHttpAdapter:
 
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> AsyncHttpAdapter:
+        """Describe a server by its address. The same as calling the class.
+
+        Args:
+            url: The address, ``https://`` or ``http://``.
+            **kwargs: Every option of :class:`HttpAdapter`.
+
+        Returns:
+            The adapter.
+
+        Raises:
+            ValueError: The address or an option is not valid, or a password was given for an
+                address without TLS.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter.from_url("https://flows.example.com", timeout=5)
+            >>> await adapter.close()
+        """
         return cls(url, **kwargs)
 
     @property
     def backpressure_scope(self) -> tuple[str, str]:
+        """What names the server, so that clients of the same one slow down together."""
         return ("async-http", self._sync._transport.base_url)
 
     async def execute_command(self, *args: Any) -> Any:
+        """Send one command and wait for its answer.
+
+        Use it for a command the client has no method for.
+
+        Args:
+            *args: The command's name, then its arguments, as texts, bytes or numbers.
+
+        Returns:
+            The answer as the server sent it: texts and the keys of maps are ``bytes``.
+
+        Raises:
+            HttpError: The request itself failed: ``status_code`` is 401 for a wrong password, and
+                ``None`` when no answer came.
+            FerricStoreError: The server refused the command.
+            InvalidCommandError: The command needs a connection of its own, such as ``WATCH``.
+            RequestOutcomeUnknownError: No answer came after the command was sent. It may have
+                been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> await adapter.execute_command(
+            ...     "FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued"
+            ... )
+            b'OK'
+            >>> await adapter.close()
+        """
         if self._sync._coalescer is None or _is_blocking_command(args):
             return (await self.execute_batch([args]))[0]
         deadline = self._sync._command_deadline([args])
@@ -431,6 +724,37 @@ class AsyncHttpAdapter:
         deadline_ms: int | None = None,
         routing_key: str | bytes | None = None,
     ) -> Any:
+        """Send a query. ``AsyncFlowClient.query`` uses this and is what a program needs.
+
+        Args:
+            *args: ``"FLOW.QUERY"``, ``"FQL1"``, the query's text, then name and value of each
+                parameter.
+            deadline_ms: Give up at this time, in milliseconds since 1970. When left out, the
+                server's own time limit holds.
+            routing_key: Accepted as on the native protocol. Over HTTP the server finds the node.
+
+        Returns:
+            The answer as the server sent it.
+
+        Raises:
+            FerricStoreError: The server refused the query, or ``deadline_ms`` passed first.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> import time
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> answer = await adapter.execute_flow_query_command(
+            ...     "FLOW.QUERY",
+            ...     "FQL1",
+            ...     "FROM runs WHERE partition_key = @shop AND run_id = @id RETURN RECORD (state)",
+            ...     *("shop", "shop", "id", "order-1"),
+            ...     deadline_ms=int(time.time() * 1000) + 2_000,
+            ... )
+            >>> await adapter.close()
+        """
         command = _with_flow_query_command_options(
             args,
             deadline_ms=deadline_ms,
@@ -439,6 +763,36 @@ class AsyncHttpAdapter:
         return await self.execute_command(*command)
 
     async def execute_batch(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+        """Send many commands in one request and wait for all the answers.
+
+        The server carries them out one after the other. They are not one transaction: when one
+        fails, the others are carried out all the same.
+
+        Args:
+            commands: The commands, each a sequence of its name and arguments.
+
+        Returns:
+            The answers, in the same order. ``[]`` when there are no commands.
+
+        Raises:
+            FerricStoreError: The first command that failed, after all were carried out, or the
+                list is longer than ``max_batch_items``, and then nothing was sent.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> await adapter.execute_batch(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CREATE", "mail-2", "TYPE", "mail", "STATE", "queued"),
+            ...     ]
+            ... )
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         command_list = list(commands)
         if not command_list:
             return []
@@ -455,9 +809,39 @@ class AsyncHttpAdapter:
         )
 
     async def execute_batch_ordered(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+        """The same as ``execute_batch``: over HTTP the order is always kept.
+
+        Args:
+            commands: The commands, each a sequence of its name and arguments.
+
+        Returns:
+            The answers, in the same order.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is too long.
+            HttpError: The request itself failed.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter(
+            ...     "https://flows.example.com", username="app", password="change-me"
+            ... )
+            >>> await adapter.execute_batch_ordered([("PING",), ("PING",)])
+            [b'PONG', b'PONG']
+            >>> await adapter.close()
+        """
         return await self.execute_batch(commands)
 
     async def close(self) -> None:
+        """Close the connections. A second call does nothing, and later commands raise.
+
+        Requests that a thread has started already are finished first.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter("https://flows.example.com")
+            >>> await adapter.close()
+        """
         async with self._close_lock:
             if self._shutdown_complete:
                 return
@@ -480,6 +864,16 @@ class AsyncHttpAdapter:
                 raise cancellation
 
     async def invalidate(self) -> None:
+        """Do nothing: a request over HTTP leaves nothing behind that must be dropped.
+
+        It is here because the native adapters have it.
+
+        Example:
+            >>> from ferricstore import AsyncHttpAdapter
+            >>> adapter = AsyncHttpAdapter("https://flows.example.com")
+            >>> await adapter.invalidate()
+            >>> await adapter.close()
+        """
         self._sync.invalidate()
 
     async def _acquire_slot(self, deadline: _HttpDeadline) -> None:

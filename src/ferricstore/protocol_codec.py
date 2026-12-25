@@ -1,3 +1,5 @@
+"""Reads and writes the values of the native protocol."""
+
 from __future__ import annotations
 
 import io
@@ -8,6 +10,7 @@ from typing import Any, Final
 from ferricstore.config_validation import validate_optional_nonnegative_int
 from ferricstore.errors import FerricStoreError
 
+#: How deeply lists and maps may lie within each other in one value.
 MAX_VALUE_NESTING: Final = 128
 _U32 = struct.Struct(">I")
 _I64 = struct.Struct(">q")
@@ -67,12 +70,14 @@ class DecodeBudget:
     __slots__ = ("remaining",)
 
     def __init__(self, max_collection_items: int | None) -> None:
+        """Allow this many items. ``None`` means no limit."""
         self.remaining = validate_optional_nonnegative_int(
             max_collection_items,
             name="max_collection_items",
         )
 
     def consume(self, count: int) -> None:
+        """Count the items of one collection, and raise when the answer has too many."""
         if self.remaining is None:
             return
         if count > self.remaining:
@@ -82,14 +87,35 @@ class DecodeBudget:
         self.remaining -= count
 
     def checkpoint(self) -> int | None:
+        """Remember how many items are left, before a format is tried."""
         return self.remaining
 
     def restore(self, checkpoint: int | None) -> None:
+        """Go back to a remembered count, after a format did not fit."""
         self.remaining = checkpoint
 
 
 def encode_value(value: Any, *, max_bytes: int | None = None) -> bytes:
-    """Encode one value into a single growing buffer with an explicit depth bound."""
+    """Write one value the way it goes over the wire.
+
+    For tests and for programs that speak the protocol themselves.
+
+    Args:
+        value: ``None``, a boolean, a number, text, ``bytes``, or a list or dict of these.
+        max_bytes: Stop with an error when the result would be longer.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        FerricStoreError: The value has a type the protocol does not know, is nested too
+            deeply, or is longer than ``max_bytes``.
+
+    Example:
+        >>> from ferricstore.protocol import decode_value, encode_value
+        >>> decode_value(encode_value({"id": "order-1", "items": [1, 2]}))
+        ({b'id': b'order-1', b'items': [1, 2]}, b'')
+    """
     max_bytes = validate_optional_nonnegative_int(max_bytes, name="max_bytes")
     stream = io.BytesIO()
     _write_value(_ValueWriter(stream.write, max_bytes=max_bytes), value, depth=0)
@@ -112,7 +138,26 @@ def decode_value(
     *,
     max_collection_items: int | None = None,
 ) -> tuple[Any, bytes]:
-    """Decode one value and return its unconsumed suffix."""
+    """Read one value from what came over the wire.
+
+    For tests and for programs that speak the protocol themselves.
+
+    Args:
+        data: The bytes.
+        max_collection_items: Stop with an error when the lists and maps in it have more
+            items than this together.
+
+    Returns:
+        The value, and the bytes behind it. Text comes back as ``bytes``.
+
+    Raises:
+        FerricStoreError: The bytes are not a complete value.
+
+    Example:
+        >>> from ferricstore.protocol import decode_value, encode_value
+        >>> decode_value(encode_value("paid") + b"rest")
+        (b'paid', b'rest')
+    """
     if not data:
         raise FerricStoreError("protocol value is empty")
     value, offset = decode_value_at(

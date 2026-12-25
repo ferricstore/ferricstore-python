@@ -1,3 +1,5 @@
+"""Chooses a compact form for a batch of commands and reads its answers."""
+
 from __future__ import annotations
 
 import math

@@ -1,3 +1,5 @@
+"""Splits a batch of pub/sub messages into single ones."""
+
 from __future__ import annotations
 
 from collections import deque

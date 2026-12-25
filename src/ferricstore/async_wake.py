@@ -1,3 +1,5 @@
+"""Shares one server wake-up between the claiming tasks of an ``async`` worker."""
+
 from __future__ import annotations
 
 import asyncio

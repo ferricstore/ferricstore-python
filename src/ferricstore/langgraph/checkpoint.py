@@ -1,3 +1,8 @@
+"""Keep LangGraph checkpoints in FerricStore, so a graph goes on after a restart.
+
+Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -738,13 +743,28 @@ class _FerricStoreSaverBase(BaseCheckpointSaver[int]):
 
 
 class FerricStoreSaver(_FerricStoreSaverBase):
-    """Synchronous LangGraph checkpointer backed by a FerricStore client.
+    """Keep a graph's checkpoints in FerricStore.
 
-    The saver stores each ``(thread_id, checkpoint_ns)`` in one FerricStore hash,
-    deriving the latest checkpoint from an ordered checkpoint-ID index so
-    concurrent writers cannot move thread state backward.
-    The same saver also supports LangGraph's asynchronous graph APIs by moving
-    synchronous client work to a worker thread.
+    Give it to ``compile(checkpointer=...)`` or to LangChain's ``create_agent``. A conversation or
+    a half-finished run is then found again after a restart, and by every process that uses the
+    same server. The graph's ``async`` methods work too: they run the saver in a thread.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        client: The client it sends commands with. Closing the client is your part.
+
+    Example:
+        >>> from langgraph.func import entrypoint
+        >>> from ferricstore.langgraph import FerricStoreSaver
+        >>> @entrypoint(checkpointer=FerricStoreSaver(client))
+        ... def count(step, *, previous=0):
+        ...     return (previous or 0) + step
+        >>> chat = {"configurable": {"thread_id": "chat-42"}}
+        >>> count.invoke(2, chat)
+        2
+        >>> count.invoke(3, chat)
+        5
     """
 
     def __init__(
@@ -755,10 +775,39 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         scan_count: int = 256,
         serde: SerializerProtocol | None = None,
     ) -> None:
+        """Choose the client and where the checkpoints are kept.
+
+        Args:
+            client: A ``FlowClient``. Its codec does not matter: checkpoints are kept as raw bytes.
+            key_prefix: What every key starts with. Give each application its own when they share a
+                server.
+            scan_count: How many entries one read command asks for.
+            serde: LangGraph's serializer. When left out, LangGraph's default is used.
+        """
         super().__init__(key_prefix=key_prefix, scan_count=scan_count, serde=serde)
         self.client = client
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Get one checkpoint of a thread. LangGraph calls this at the start of every run.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``. With a ``checkpoint_id`` that
+                checkpoint is read, else the newest.
+
+        Returns:
+            The checkpoint with its metadata and pending writes. ``None`` when the thread has none.
+
+        Raises:
+            ValueError: The settings hold no ``thread_id``.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from ferricstore.langgraph import FerricStoreSaver
+            >>> saver = FerricStoreSaver(client)
+            >>> print(saver.get_tuple({"configurable": {"thread_id": "chat-42"}}))
+            None
+        """
         return _run_sync(self.client, self._storage.get_tuple(config))
 
     def list(
@@ -769,6 +818,32 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """Go through the checkpoints of a thread, newest first, to look back at a run.
+
+        ``graph.get_state_history`` uses this and gives friendlier values.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``. ``None`` means every thread, which
+                reads the whole index.
+            filter: Only checkpoints whose metadata has these values, such as
+                ``{"source": "loop"}``.
+            before: Only checkpoints older than the one these settings name.
+            limit: At most this many. When left out, all of them.
+
+        Yields:
+            The checkpoints. All are read before the first one is given.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import FerricStoreSaver
+            >>> saver = FerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = saver.put(chat, empty_checkpoint(), {"source": "input", "step": -1}, {})
+            >>> [found.metadata["step"] for found in saver.list(chat, limit=10)]
+            [-1]
+        """
         yield from _run_sync(
             self.client,
             self._storage.list(
@@ -786,6 +861,35 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Keep one checkpoint of a thread. LangGraph calls this after every step.
+
+        One writer at a time works on a thread; others wait up to 30 seconds.
+
+        Args:
+            config: LangGraph's settings with ``thread_id`` and ``checkpoint_ns``. A
+                ``checkpoint_id`` in them is kept as the new checkpoint's parent.
+            checkpoint: The checkpoint.
+            metadata: What LangGraph notes beside it, such as the step's number.
+            new_versions: Not used: every checkpoint is kept whole.
+
+        Returns:
+            Settings that name the new checkpoint.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import FerricStoreSaver
+            >>> saver = FerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = saver.put(chat, empty_checkpoint(), {"source": "input", "step": -1}, {})
+            >>> found = saver.get_tuple(saved)
+            >>> found.metadata["source"]
+            'input'
+        """
         del new_versions
         thread_id, _ = self._storage._identity(config)
         return run_sync_with_locks(
@@ -804,6 +908,33 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        """Keep what single tasks of a step wrote, before the step is done.
+
+        LangGraph calls this, so that a retry after a crash does not run the finished tasks again.
+
+        Args:
+            config: LangGraph's settings that name a checkpoint, as ``put`` returns them.
+            writes: Pairs of channel and value.
+            task_id: The task that wrote them.
+            task_path: The task's place in the graph.
+
+        Raises:
+            ValueError: The settings hold no ``checkpoint_id``.
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import FerricStoreSaver
+            >>> saver = FerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = saver.put(chat, empty_checkpoint(), {"source": "input", "step": -1}, {})
+            >>> saver.put_writes(saved, [("answer", "42")], task_id="task-1")
+            >>> found = saver.get_tuple(saved)
+            >>> found.pending_writes
+            [('task-1', 'answer', '42')]
+        """
         thread_id, _ = self._storage._identity(config)
         run_sync_with_locks(
             self.client,
@@ -815,6 +946,19 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         )
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Do what ``get_tuple`` does, in a thread, for a graph's ``async`` methods.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``.
+
+        Returns:
+            The checkpoint. ``None`` when the thread has none.
+
+        Example:
+            ``graph.ainvoke`` calls it. By hand::
+
+                found = await saver.aget_tuple({"configurable": {"thread_id": "chat-42"}})
+        """
         return await asyncio.to_thread(self.get_tuple, config)
 
     async def alist(
@@ -825,6 +969,23 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> AsyncIterator[CheckpointTuple]:
+        """Do what ``list`` does, in a thread, for a graph's ``async`` methods.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``. ``None`` means every thread.
+            filter: Only checkpoints whose metadata has these values.
+            before: Only checkpoints older than the one these settings name.
+            limit: At most this many. When left out, all of them.
+
+        Yields:
+            The checkpoints, newest first.
+
+        Example:
+            ``graph.aget_state_history`` calls it. By hand::
+
+                chat = {"configurable": {"thread_id": "chat-42"}}
+                steps = [found.metadata["step"] async for found in saver.alist(chat, limit=10)]
+        """
         items = await asyncio.to_thread(
             lambda: list(self.list(config, filter=filter, before=before, limit=limit))
         )
@@ -838,6 +999,25 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Do what ``put`` does, in a thread, for a graph's ``async`` methods.
+
+        Args:
+            config: LangGraph's settings with ``thread_id`` and ``checkpoint_ns``.
+            checkpoint: The checkpoint.
+            metadata: What LangGraph notes beside it.
+            new_versions: Not used: every checkpoint is kept whole.
+
+        Returns:
+            Settings that name the new checkpoint.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            ``graph.ainvoke`` calls it. By hand::
+
+                saved = await saver.aput(chat, checkpoint, {"source": "input", "step": -1}, {})
+        """
         return await asyncio.to_thread(self.put, config, checkpoint, metadata, new_versions)
 
     async def aput_writes(
@@ -847,9 +1027,42 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        """Do what ``put_writes`` does, in a thread, for a graph's ``async`` methods.
+
+        Args:
+            config: LangGraph's settings that name a checkpoint.
+            writes: Pairs of channel and value.
+            task_id: The task that wrote them.
+            task_path: The task's place in the graph.
+
+        Raises:
+            ValueError: The settings hold no ``checkpoint_id``.
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            ``graph.ainvoke`` calls it. By hand::
+
+                await saver.aput_writes(saved, [("answer", "42")], task_id="task-1")
+        """
         await asyncio.to_thread(self.put_writes, config, writes, task_id, task_path)
 
     def delete_thread(self, thread_id: str) -> None:
+        """Delete everything kept for one thread, for example when a person deletes a conversation.
+
+        Nothing is deleted by itself: checkpoints have no expiry.
+
+        Args:
+            thread_id: The thread. One that does not exist is no error.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from ferricstore.langgraph import FerricStoreSaver
+            >>> FerricStoreSaver(client).delete_thread("chat-42")
+        """
         normalized_thread_id = _text(thread_id, name="thread_id")
         run_sync_with_locks(
             self.client,
@@ -861,11 +1074,47 @@ class FerricStoreSaver(_FerricStoreSaverBase):
         )
 
     async def adelete_thread(self, thread_id: str) -> None:
+        """Do what ``delete_thread`` does, in a thread, for ``async`` code.
+
+        Args:
+            thread_id: The thread. One that does not exist is no error.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            ::
+
+                await saver.adelete_thread("chat-42")
+        """
         await asyncio.to_thread(self.delete_thread, thread_id)
 
 
 class AsyncFerricStoreSaver(_FerricStoreSaverBase):
-    """Native-async LangGraph checkpointer backed by an AsyncFlowClient."""
+    """Keep a graph's checkpoints in FerricStore.
+
+    Give it to ``compile(checkpointer=...)`` or to LangChain's ``create_agent``. A conversation or
+    a half-finished run is then found again after a restart, and by every process that uses the
+    same server. It
+    works only with the graph's ``async`` methods, such as ``ainvoke``.
+
+    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+
+    Attributes:
+        client: The client it sends commands with. Closing the client is your part.
+
+    Example:
+        >>> from langgraph.func import entrypoint
+        >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+        >>> @entrypoint(checkpointer=AsyncFerricStoreSaver(client))
+        ... async def count(step, *, previous=0):
+        ...     return (previous or 0) + step
+        >>> chat = {"configurable": {"thread_id": "chat-42"}}
+        >>> await count.ainvoke(2, chat)
+        2
+        >>> await count.ainvoke(3, chat)
+        5
+    """
 
     def __init__(
         self,
@@ -875,10 +1124,33 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         scan_count: int = 256,
         serde: SerializerProtocol | None = None,
     ) -> None:
+        """Choose the client and where the checkpoints are kept.
+
+        Args:
+            client: An ``AsyncFlowClient``. Its codec does not matter: checkpoints are kept
+                as raw bytes.
+            key_prefix: What every key starts with. Give each application its own when they share a
+                server.
+            scan_count: How many entries one read command asks for.
+            serde: LangGraph's serializer. When left out, LangGraph's default is used.
+        """
         super().__init__(key_prefix=key_prefix, scan_count=scan_count, serde=serde)
         self.client = client
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Not available here: use ``aget_tuple``, or ``FerricStoreSaver`` for plain functions.
+
+        Args:
+            config: Not used.
+
+        Raises:
+            NotImplementedError: Always.
+
+        Example:
+            ::
+
+                found = await saver.aget_tuple({"configurable": {"thread_id": "chat-42"}})
+        """
         raise NotImplementedError("use aget_tuple() with AsyncFerricStoreSaver")
 
     def list(
@@ -889,6 +1161,22 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        """Not available here: use ``alist``, or ``FerricStoreSaver`` for plain functions.
+
+        Args:
+            config: Not used.
+            filter: Not used.
+            before: Not used.
+            limit: Not used.
+
+        Raises:
+            NotImplementedError: Always.
+
+        Example:
+            ::
+
+                steps = [found.metadata["step"] async for found in saver.alist(chat, limit=10)]
+        """
         raise NotImplementedError("use alist() with AsyncFerricStoreSaver")
         yield
 
@@ -899,6 +1187,22 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Not available here: use ``aput``, or ``FerricStoreSaver`` for plain functions.
+
+        Args:
+            config: Not used.
+            checkpoint: Not used.
+            metadata: Not used.
+            new_versions: Not used.
+
+        Raises:
+            NotImplementedError: Always.
+
+        Example:
+            ::
+
+                saved = await saver.aput(chat, checkpoint, {"source": "input", "step": -1}, {})
+        """
         raise NotImplementedError("use aput() with AsyncFerricStoreSaver")
 
     def put_writes(
@@ -908,9 +1212,45 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        """Not available here: use ``aput_writes``, or ``FerricStoreSaver`` for plain functions.
+
+        Args:
+            config: Not used.
+            writes: Not used.
+            task_id: Not used.
+            task_path: Not used.
+
+        Raises:
+            NotImplementedError: Always.
+
+        Example:
+            ::
+
+                await saver.aput_writes(saved, [("answer", "42")], task_id="task-1")
+        """
         raise NotImplementedError("use aput_writes() with AsyncFerricStoreSaver")
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """Get one checkpoint of a thread. LangGraph calls this at the start of every run.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``. With a ``checkpoint_id`` that
+                checkpoint is read, else the newest.
+
+        Returns:
+            The checkpoint with its metadata and pending writes. ``None`` when the thread has none.
+
+        Raises:
+            ValueError: The settings hold no ``thread_id``.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+            >>> saver = AsyncFerricStoreSaver(client)
+            >>> print(await saver.aget_tuple({"configurable": {"thread_id": "chat-42"}}))
+            None
+        """
         return await _run_async(self.client, self._storage.get_tuple(config))
 
     async def alist(
@@ -921,6 +1261,34 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> AsyncIterator[CheckpointTuple]:
+        """Go through the checkpoints of a thread, newest first, to look back at a run.
+
+        ``graph.aget_state_history`` uses this and gives friendlier values.
+
+        Args:
+            config: LangGraph's settings with the ``thread_id``. ``None`` means every thread, which
+                reads the whole index.
+            filter: Only checkpoints whose metadata has these values, such as
+                ``{"source": "loop"}``.
+            before: Only checkpoints older than the one these settings name.
+            limit: At most this many. When left out, all of them.
+
+        Yields:
+            The checkpoints. All are read before the first one is given.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+            >>> saver = AsyncFerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = await saver.aput(
+            ...     chat, empty_checkpoint(), {"source": "input", "step": -1}, {}
+            ... )
+            >>> [found.metadata["step"] async for found in saver.alist(chat, limit=10)]
+            [-1]
+        """
         items = await _run_async(
             self.client,
             self._storage.list(
@@ -940,6 +1308,37 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        """Keep one checkpoint of a thread. LangGraph calls this after every step.
+
+        One writer at a time works on a thread; others wait up to 30 seconds.
+
+        Args:
+            config: LangGraph's settings with ``thread_id`` and ``checkpoint_ns``. A
+                ``checkpoint_id`` in them is kept as the new checkpoint's parent.
+            checkpoint: The checkpoint.
+            metadata: What LangGraph notes beside it, such as the step's number.
+            new_versions: Not used: every checkpoint is kept whole.
+
+        Returns:
+            Settings that name the new checkpoint.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+            >>> saver = AsyncFerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = await saver.aput(
+            ...     chat, empty_checkpoint(), {"source": "input", "step": -1}, {}
+            ... )
+            >>> found = await saver.aget_tuple(saved)
+            >>> found.metadata["source"]
+            'input'
+        """
         del new_versions
         thread_id, _ = self._storage._identity(config)
 
@@ -962,6 +1361,35 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        """Keep what single tasks of a step wrote, before the step is done.
+
+        LangGraph calls this, so that a retry after a crash does not run the finished tasks again.
+
+        Args:
+            config: LangGraph's settings that name a checkpoint, as ``aput`` returns them.
+            writes: Pairs of channel and value.
+            task_id: The task that wrote them.
+            task_path: The task's place in the graph.
+
+        Raises:
+            ValueError: The settings hold no ``checkpoint_id``.
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from langgraph.checkpoint.base import empty_checkpoint
+            >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+            >>> saver = AsyncFerricStoreSaver(client)
+            >>> chat = {"configurable": {"thread_id": "chat-42", "checkpoint_ns": ""}}
+            >>> saved = await saver.aput(
+            ...     chat, empty_checkpoint(), {"source": "input", "step": -1}, {}
+            ... )
+            >>> await saver.aput_writes(saved, [("answer", "42")], task_id="task-1")
+            >>> found = await saver.aget_tuple(saved)
+            >>> found.pending_writes
+            [('task-1', 'answer', '42')]
+        """
         thread_id, _ = self._storage._identity(config)
 
         async def operation() -> None:
@@ -977,6 +1405,22 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
         )
 
     async def adelete_thread(self, thread_id: str) -> None:
+        """Delete everything kept for one thread, for example when a person deletes a conversation.
+
+        Nothing is deleted by itself: checkpoints have no expiry.
+
+        Args:
+            thread_id: The thread. One that does not exist is no error.
+
+        Raises:
+            TimeoutError: Another writer held the thread for more than 30 seconds.
+
+        Example:
+            Needs the FerricStore (Elixir) server:
+
+            >>> from ferricstore.langgraph import AsyncFerricStoreSaver
+            >>> await AsyncFerricStoreSaver(client).adelete_thread("chat-42")
+        """
         normalized_thread_id = _text(thread_id, name="thread_id")
 
         async def operation() -> None:

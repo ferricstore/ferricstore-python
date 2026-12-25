@@ -1,3 +1,5 @@
+"""The thread of ``AutobatchFlowClient`` that sends the gathered calls."""
+
 from __future__ import annotations
 
 import threading

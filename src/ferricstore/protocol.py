@@ -1,3 +1,5 @@
+"""The native connections: single ones, pools, and pools that follow a cluster."""
+
 from __future__ import annotations
 
 from importlib import import_module
@@ -40,6 +42,7 @@ __all__ = [name for name in _EXPORTS if not name.startswith("_")]
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name.startswith("__"):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name in {"asyncio", "socket", "time", "zlib"}:
@@ -62,6 +65,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | set(__all__))
 
 
