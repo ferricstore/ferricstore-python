@@ -1,68 +1,81 @@
-# Patterns and Recipes
+# Patterns
 
-For complete worked examples, read [Use Case Examples](use-cases.md).
+You know the problem and look for the part of the SDK that solves it. Each row leads to an
+example that runs.
 
-This page is the shorter pattern index.
+| You want | Use | Where |
+| --- | --- | --- |
+| Do something after the web request | A queue | [Web servers](web.md) |
+| Never do the same thing twice | A Flow id from your own data, `idempotent=True`, and an idempotency key for other services | [Production](production.md#make-every-step-safe-to-repeat) |
+| Go on where it stopped after a crash | A state for each step | [Workflows](workflow.md#a-complete-workflow) |
+| Undo the first steps when a later one fails | States that go back | [An order that can be undone](use-cases.md#an-order-that-can-be-undone) |
+| Wait for a payment, a webhook, a person | A state without a handler, and a signal | [Signals](signals.md#wait-for-a-payment) |
+| Wait, but only for a while | The same state with `run_at_ms` and a handler for the time-out | [Signals](signals.md#wait-but-not-for-ever) |
+| Ask a person, on record | An approval | [Governance](governance.md#approvals) |
+| Do a thousand parts at once, then go on | Children | [Children](children.md) |
+| Handle the messages of one customer in order | A partition for the customer, and a `fifo` state | [Queue workers](worker.md#one-at-a-time-in-order) |
+| Let urgent work go first | `priority` | [Queue workers](worker.md#priorities) |
+| Do something every night | A schedule | [Schedules](schedules.md) |
+| Do something in three days | `run_at_ms` | [Workflows](workflow.md#wait-for-a-time) |
+| Call a service at most 100 times a second | A limit | [Governance](governance.md#limits) |
+| Stop when the money is spent | A budget | [Governance](governance.md#budgets) |
+| Leave a service alone while it is down | A circuit | [Governance](governance.md#circuits) |
+| Share a large input between Flows | A stored value and its reference | [Payloads and values](data.md#one-value-for-many-flows) |
+| Answer a user in the fewest milliseconds | Push | [Push](push.md) |
+| Find what failed, and run it again | `failures`, and `rewind` | [Queries](queries.md#lists), [history](history.md#go-back) |
+| Try two versions of a step on real work | Copies of a Flow | [History](history.md#try-another-way-with-copies) |
+| Keep the state of an agent | The LangGraph saver, on a FerricStore server | [LangGraph](langgraph.md) |
+| Keep a result that is slow to make | `fetch_or_compute`, on a FerricStore server | [Key-value stores](key-value.md#cache-slow-work) |
 
-| Pattern | Use |
+## Where to put data
+
+| Data | Place |
 | --- | --- |
-| Durable queue | `QueueClient.queue(...)`. |
-| Explicit state machine | `WorkflowClient.workflow(...)` / `AsyncWorkflowClient.workflow(...)` with named states. |
-| Saga | States for each step plus explicit compensation states. |
-| IoT fanout | Parent flow plus child device-command flows; device ACKs use `signal`. |
-| AI orchestration | States for plan, tools, draft, review, final answer. |
-| Human approval | Long wait state plus external `signal`. |
-| Batch fanout | Parent flow splits work into children and waits for completion. |
-| Webhook ingestion | Deterministic flow id plus `idempotent=True`. |
-| Periodic jobs | Deterministic flow id per schedule window plus `run_at_ms`. |
+| What every step needs, and is small | The payload |
+| What only one step needs, or is large | A named value |
+| The same for many Flows | `value_put`, and a reference in each Flow |
+| What a step found out, for later steps | A named value: `transition(..., values={...})` |
+| What came out in the end | The result: `complete(result=...)` |
+| What you want to search by | Attributes |
+| Files of many megabytes | Your object storage, and its address in the payload |
 
-## Web apps and serverless
+[Payloads and values](data.md) explains each of them.
 
-Web handlers and serverless functions should enqueue/start work and return.
-Long-running workers should run in a separate process that claims and completes
-work. See [Web server and worker split](production.md#web-server-and-worker-split)
-for a full FastAPI plus worker example.
+## The smallest whole pattern
 
-## Hot-path defaults
-
-Use these defaults unless the handler explicitly needs more data:
+A step that calls another service, safe to repeat:
 
 ```python
-from ferricstore import QueueClient
+from ferricstore import JsonCodec, WorkflowClient, complete, transition
 
-client = QueueClient.from_url("ferric://127.0.0.1:6388")
-emails = client.queue(type="email")
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+refunds = flows.workflow(type="refund", initial_state="pay_back")
 
-emails.enqueue("job-1", payload=b"...")
-emails.worker(
-    batch_size=1000,
-    lease_ms=60_000,
-    complete_async_depth=4,
-).run(send_email)
+
+def pay_back_at_bank(cents, idempotency_key):
+    return f"receipt for {idempotency_key}"
+
+
+@refunds.state("pay_back")
+def pay_back(ctx):
+    receipt = pay_back_at_bank(ctx.payload["cents"], idempotency_key=f"{ctx.id}:pay_back")
+    return transition("tell_customer", values={"receipt": receipt})
+
+
+@refunds.state("tell_customer")
+def tell_customer(ctx):
+    print("mail with", ctx.value("receipt"))
+    return complete()
+
+
+refunds.start("refund-1", payload={"cents": 900}, idempotent=True)
+worker = refunds.worker()
+while flows.get("refund-1").state != "completed":
+    worker.run_once()
 ```
-
-## Data placement
-
-| Data | Best place |
-| --- | --- |
-| routing/current-state bytes | `payload` |
-| per-flow large bytes | named values |
-| reusable large bytes | `value_put` and `value_refs` |
-| external API result | named value for future states, terminal `result` for final output |
-| audit trail | Flow history plus named values |
-
-## Idempotency
-
-Use stable keys:
 
 ```text
-<flow_id>:<state>
-<flow_id>:<state>:<external-operation>
+mail with receipt for refund-1:pay_back
 ```
 
-Use `fencing_token` for stale local writes and external idempotency keys for
-side effects.
-
-## Production checklist
-
-See [Production Readiness](production.md).
+More: [whole examples](use-cases.md).

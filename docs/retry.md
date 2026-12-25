@@ -1,230 +1,245 @@
-# Retry and Errors
+# Retries and Errors
 
-FerricFlow separates business outcomes from unexpected handler exceptions.
-That distinction matters for correctness.
+Things go wrong while work is done: a service does not answer, a card is refused, a
+machine is switched off. This page is about telling these cases apart, so that work
+that can still succeed is tried again and work that cannot is not.
 
-## Business failures are explicit
+The worker of a [queue](worker.md) and of a [workflow](workflow.md) act the same way.
 
-A business failure is part of the domain model. The handler should return the
-next durable outcome directly.
+## What to do when
 
-```python
-from ferricstore import fail, retry, transition
+| What happened | In the handler | Then |
+| --- | --- | --- |
+| It may work later: a timeout, a busy service | let the error out, or `return retry(...)` | It is tried again after a wait that grows. |
+| It will never work: the card does not exist | `return fail(...)` | The Flow ends as `failed`. |
+| Nothing is wrong with the work, but this machine cannot do it | `return release(...)` | Another worker takes it, and no attempt is used up. |
+| The business says no, and there is a next step | `return transition("ask_other_card")` | It goes on there. Not every no is an error. |
+| The worker died | nothing | The lease runs out and another worker takes it. |
 
+## When the handler raises
 
-@workflow.state("charge")
-def charge(job):
-    result = payment_gateway.charge(job.payload)
-
-    if result.declined:
-        return fail(error=b"card declined")
-
-    if result.rate_limited:
-        return retry(error=b"rate limited", run_at_ms=next_attempt_ms)
-
-    return transition("ship", values={"charge": result.id.encode()})
-```
-
-Use explicit outcomes for expected cases:
-
-| Outcome | Use when |
-| --- | --- |
-| `transition(...)` | Work succeeded and the flow should move to another state. |
-| `complete(...)` | Workflow is done. |
-| `retry(...)` | Work should run again later. |
-| `fail(...)` | Workflow should become terminal failed. |
-| `release(...)` | This worker cannot do it now, and that is not the Flow's fault. |
-
-The SDK should not guess these decisions.
-
-## Handing a Flow back
-
-`release()` returns a claimed Flow to the state it ran from, with no attempt
-spent. Use it when the worker is the reason: it is shutting down, its GPU is
-gone, a dependency of this machine is missing.
-
-```python
-from ferricstore import release
-
-
-@workflow.state("render")
-def render(job):
-    if not gpu.available():
-        return release(reason="gpu lost", run_at_ms=now_ms() + 5_000)
-    return complete(result=gpu.render(job.payload))
-```
-
-`reason` is 1 to 64 bytes and kept in the history. Without `run_at_ms` the Flow
-is due at once. Queue handlers may return it too, and outside a handler there
-are `client.release(...)` and `client.release_many(...)`.
-
-A Flow may be released 100 times before it moves on. After that a release
-counts as a retry, so a Flow that stops every worker still ends. Set another
-limit with `client.install_policy(type, max_releases=...)`, and read the count
-as `record.releases`.
-
-This needs ferricstore2 0.2.11 or newer. In a group of nodes, run
-`CLUSTER.UPGRADE FINALIZE` once every node has that version.
-
-## Handler exceptions use a policy
-
-A handler exception is Python code raising unexpectedly: timeout, HTTP 500,
-bug, dependency error, deploy interruption, and similar cases.
-
-The SDK keyword is `exception_policy`. It applies only when the handler raises.
-
-Default:
-
-```text
-exception_policy=ExceptionPolicy.RETRY
-```
-
-That means normal worker examples can omit it.
-
-```python
-@workflow.state("charge")
-def charge(job):
-    payment_gateway.charge(job.payload)
-    return transition("ship")
-```
-
-If the handler raises, the SDK sends `FLOW.RETRY`.
-
-Advanced override:
-
-```python
-from ferricstore import ExceptionPolicy
-
-
-@workflow.state("validate", exception_policy=ExceptionPolicy.FAIL)
-def validate(job):
-    validate_input(job.payload)
-    return transition("charge")
-```
-
-Policy behavior:
-
-| `exception_policy` | Behavior |
-| --- | --- |
-| `ExceptionPolicy.RETRY` | Handler exception sends `FLOW.RETRY`. Best default for transient work. |
-| `ExceptionPolicy.FAIL` | Handler exception sends `FLOW.FAIL`. Useful when exceptions mean invalid data. |
-| `ExceptionPolicy.RAISE` | Exception escapes. Useful for tests or external supervisors. |
-
-Prefer `exception_policy=ExceptionPolicy.RETRY` in new code.
-
-## What happens internally
-
-With retry:
-
-```text
-worker claims flow
-handler raises
-SDK catches exception
-SDK sends FLOW.RETRY
-flow becomes due again according to retry policy
-worker keeps processing other flows
-```
-
-With fail:
-
-```text
-worker claims flow
-handler raises
-SDK catches exception
-SDK sends FLOW.FAIL
-flow becomes terminal failed
-history records failure
-```
-
-With raise:
-
-```text
-worker claims flow
-handler raises
-SDK does not mutate the flow
-exception escapes
-lease eventually expires
-another worker may reclaim later
-```
-
-## Retry policy defaults
-
-Put the normal retry policy on the high-level client. Workflows and queues
-created from that client inherit it.
-
-```python
-from ferricstore import RetryPolicy, WorkflowClient
-
-client = WorkflowClient.from_url(
-    url,
-    retry_policy=RetryPolicy(
-        max_retries=10,
-        backoff="exponential",
-        base_ms=500,
-        max_ms=60_000,
-        jitter_pct=20,
-    ),
-)
-```
-
-Override only where behavior is different:
-
-```python
-workflow = client.workflow(type="order", initial_state="charge")
-
-
-@workflow.state("charge", retry_policy=RetryPolicy(max_retries=3))
-def charge(job):
-    payment_gateway.charge(job.payload)
-    return transition("ship")
-```
-
-Install the policy for the workflow type:
-
-```python
-workflow.install_policy()
-```
-
-For queues:
+An error that leaves the handler is an unexpected one, and most of those pass. So the
+worker tries the Flow again later. You need not catch anything for this:
 
 ```python
 from ferricstore import QueueClient, RetryPolicy
 
-client = QueueClient.from_url(url, retry_policy=RetryPolicy(max_retries=20))
-emails = client.queue(type="email")
-emails.install_policy()
+client = QueueClient.from_url("ferric://127.0.0.1:6388")
+reports = client.queue(type="report")
+reports.install_policy(retry_policy=RetryPolicy(max_retries=5, base_ms=200, max_ms=60_000))
+reports.enqueue("report-may")
+
+answers = [TimeoutError("the database is busy"), "42 sales"]
+
+
+def write_report(job):
+    answer = answers.pop(0)
+    if isinstance(answer, Exception):
+        print("trying:", answer)
+        raise answer
+    print("written:", answer)
+
+
+worker = reports.worker(block_ms=1_000)
+while answers:
+    worker.run_once(write_report)
 ```
 
-## Low-level policy install
+```text
+trying: the database is busy
+written: 42 sales
+```
+
+`exception_policy` of a worker or of a workflow's state changes what an error does:
+
+| `exception_policy` | An error in the handler |
+| --- | --- |
+| `"retry"`, the default | tries the Flow again after a wait |
+| `"fail"` | ends the Flow as `failed` at once, for work that must not run twice |
+| `"raise"` | leaves the worker, which stops. For tests: the Flow is free again when its lease runs out |
+
+## Say it yourself
+
+When the handler knows what is wrong, it returns an outcome:
 
 ```python
-from ferricstore import RetryPolicy
+from ferricstore import WorkflowClient, complete, fail, retry, transition
 
-client.install_policy(
-    "order",
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+payments = flows.workflow(type="payment", initial_state="charge")
+
+
+def charge_card(card):
+    return {"4242": "paid", "4000": "declined", "5555": "busy"}[card]
+
+
+@payments.state("charge")
+def charge(ctx):
+    answer = charge_card(ctx.payload.decode())
+    if answer == "busy":
+        return retry(error="the card service is busy")
+    if answer == "declined":
+        return fail(error="card declined")
+    return transition("receipt")
+
+
+@payments.state("receipt")
+def receipt(ctx):
+    return complete(result="receipt sent")
+
+
+for card in ("4242", "4000", "5555"):
+    payments.start(f"pay-{card}", payload=card)
+
+payments.worker(states=["charge"], block_ms=1_000).run_once()
+for card in ("4242", "4000", "5555"):
+    flow = flows.get(f"pay-{card}")
+    print(card, flow.state, "attempts:", flow.raw[b"attempts"])
+```
+
+```text
+4242 receipt attempts: 0
+4000 failed attempts: 0
+5555 charge attempts: 1
+```
+
+`retry(run_at_ms=...)` chooses the time itself, for example when the other service says
+"come back in a minute". It counts as an attempt like any other.
+
+## How often, and how long to wait
+
+A retry policy belongs to a type, or to one state of it. The server keeps it, so
+install it once when you deploy and it holds for every worker:
+
+```python
+from ferricstore import FlowStatePolicy
+
+policy = flows.install_policy(
+    "payment",
+    retry_policy=RetryPolicy(max_retries=5, backoff="exponential", base_ms=1_000),
     states={
-        "charge": RetryPolicy(
-            max_retries=10,
-            backoff="exponential",
-            base_ms=1_000,
-            max_ms=86_400_000,
-            jitter_pct=20,
-            exhausted_to="failed",
+        "charge": FlowStatePolicy.parallel(
+            retry=RetryPolicy(
+                max_retries=10,
+                backoff="exponential",
+                base_ms=2_000,
+                max_ms=60_000,
+                jitter_pct=20,
+                exhausted_to="needs_help",
+            )
         )
     },
 )
+print(policy.states["charge"]["retry"]["max_retries"])
 ```
 
-## Backoff Kinds
+```text
+10
+```
 
-Supported policy values:
+| Setting | What it does | In `RetryPolicy()` | Server without a policy |
+| --- | --- | --- | --- |
+| `max_retries` | How many times to try again after the first time, up to 1,000. | 3 | 3 |
+| `backoff` | How the wait grows: `none`, `fixed`, `linear` or `exponential`. | `fixed` | `exponential` |
+| `base_ms` | The first wait. | 100 | 1,000 |
+| `max_ms` | The longest wait. | 1,000 | 30,000 |
+| `jitter_pct` | How much to vary each wait, so that a thousand Flows that failed together do not come back together. | 0 | 20 |
+| `exhausted_to` | The state a Flow goes to when all tries are used up. | `failed` | `failed` |
 
-* `none`
-* `fixed`
-* `linear`
-* `exponential`
+The two columns differ: a `RetryPolicy()` that you install without settings tries again
+sooner than the server does by itself.
 
-## Max Retries
+A queue and a workflow also take the policy when you make them, and send it with
+`install_policy()`:
 
-FerricStore caps retry policy server-side. Do not use infinite retries. For long
-retry windows, use larger `max_ms`, not unbounded retry count.
+```python
+videos = client.queue(type="video", retry_policy=RetryPolicy(max_retries=20, max_ms=600_000))
+videos.install_policy()
+```
+
+What you leave out of `install_policy` keeps its old setting on a queue or a client. A
+workflow replaces the whole policy, because the program says all there is to say about
+it; pass `replace=False` to change only what you name. When two deployments may run at
+once, give `expected_generation=client.policy_get("video").generation`: the second then
+gets `StalePolicyGenerationError` and does not undo the first.
+
+## When all tries are used up
+
+The Flow ends as `failed` and is kept for 7 days. Look at what went wrong, fix it, and
+send the Flow back with [`rewind`](history.md#go-back):
+
+```python
+fragile = client.queue(type="import")
+fragile.install_policy(retry_policy=RetryPolicy(max_retries=0))
+fragile.enqueue("import-9", payload="customers.csv")
+
+
+def import_file(job):
+    raise ValueError("line 7 has no e-mail")
+
+
+fragile.worker(block_ms=1_000).run_once(import_file)
+
+flow = client.get("import-9")
+[error] = client.value_mget([flow.raw[b"error_ref"]])
+print(flow.state, "-", error.decode())
+```
+
+```text
+failed - line 7 has no e-mail
+```
+
+To keep such Flows from ending, set `exhausted_to` to a state of your own, such as
+`needs_help`. No worker claims it, a [query](queries.md) lists it, and a
+[signal](signals.md) or a transition moves the Flow on when somebody has looked.
+
+## Hand a Flow back
+
+`release()` gives a Flow back when the worker is the reason, and not the work: the GPU
+is gone, or this machine lacks a file. It goes to the state it came from, and no
+attempt is used up. This needs ferricstore2 0.2.11 or newer.
+
+```python
+from ferricstore import release
+
+pictures = client.queue(type="render")
+
+
+def render(job):
+    if not gpu_is_there():
+        return release(reason="gpu lost")
+    return draw(job.payload)
+```
+
+`reason`, up to 64 bytes, is kept in the history. With `run_at_ms` the Flow is not due
+before that time. After 100 releases a further one counts as a retry, so a Flow that
+stops every worker still comes to an end; `install_policy(max_releases=...)` sets
+another number, and `flow.releases` reads the count.
+
+[`worker.drain()`](worker.md#stop-a-worker) releases what a worker has not started when
+your program is asked to stop.
+
+## Errors of the SDK
+
+Every error is a `FerricStoreError`, so you can catch that one. These tell you more:
+
+| Error | What it means | What to do |
+| --- | --- | --- |
+| `FlowAlreadyExistsError` | There is a Flow with this id. | In a producer that repeats its calls, use `idempotent=True`. |
+| `FlowNotFoundError` | There is no such Flow. | Give the `partition_key` it was created with. It may also have ended more than 7 days ago. |
+| `FlowWrongStateError` | It is not in the state you said. | Read it again: somebody moved it. |
+| `StaleLeaseError` | You no longer hold it: the lease ran out and another worker has it. | Stop, and do not repeat the work. Take a longer lease, or extend it. |
+| `OverloadedError` | The server is too busy, and did not do it. | The SDK has waited and tried again already. Send less. |
+| `RequestOutcomeUnknownError` | The connection was lost before the answer came. | The server may have done it or not. Read the Flow, or repeat with `idempotent=True`. |
+| `FlowQueryError` | A query was refused. | `str(error)` says where and why. See [Queries](queries.md). |
+
+A handler need not catch these. But they also end a worker: `run()` stops with a
+`StaleLeaseError` when a handler took longer than its lease, and with
+`RequestOutcomeUnknownError` when the connection is lost. Start it again then, as
+[Production](production.md#keep-workers-running) shows.
+
+## Next
+
+- [Troubleshooting](troubleshooting.md): by what you see.
+- [Effects](governance.md#effects): for a call that must not be made twice, to a
+  service that takes no idempotency key.
