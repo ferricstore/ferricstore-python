@@ -751,6 +751,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         """Work until ``stop()`` or ``drain()`` is called.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The loops have stopped, and this object
+                cannot run again: make a new one, or let the program end and start again.
+            OSError: The server cannot be reached.
             RuntimeError: It runs already, or is closed.
 
         Example:

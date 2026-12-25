@@ -335,6 +335,10 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             handler: The function, async or not.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: make a new one to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: It is closed, or runs already.
 
         Example:

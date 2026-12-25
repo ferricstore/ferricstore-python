@@ -221,6 +221,10 @@ class WorkflowWorker:
         """Work until ``stop()`` or ``drain()`` is called, in this thread.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: It runs already, or is closed.
 
         Example:
@@ -234,6 +238,10 @@ class WorkflowWorker:
         """The same as ``run``.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: It runs already, or is closed.
 
         Example:

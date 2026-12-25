@@ -424,6 +424,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -447,6 +451,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -468,6 +476,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function. It gets a list of Flows.
 
         Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
