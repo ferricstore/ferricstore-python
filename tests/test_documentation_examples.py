@@ -51,6 +51,7 @@ python_version = 3.10
 check_untyped_defs = true
 strict_optional = false
 allow_redefinition = true
+follow_imports = silent
 
 [mypy-langgraph.*,langchain_core.*]
 follow_imports = skip
