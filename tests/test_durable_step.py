@@ -539,6 +539,53 @@ def test_sync_workflow_context_advance_applies_continuation_with_refreshed_claim
     assert executor.calls[1][executor.calls[1].index("FENCING") + 1] == 8
 
 
+def _leases(calls: list[Any]) -> list[tuple[str, int]]:
+    return [(call[0], call[call.index("LEASE_MS") + 1]) for call in calls if "LEASE_MS" in call]
+
+
+def test_a_step_in_a_handler_keeps_the_lease_of_its_state() -> None:
+    """30 seconds would end a longer lease before the worker renews it."""
+    refreshed = [b"flow-1", b"tenant-1", b"lease-2", 8, b"warn"]
+    again = [b"flow-1", b"tenant-1", b"lease-3", 9, b"done"]
+    last = [b"flow-1", b"tenant-1", b"lease-4", 10, b"over"]
+    executor = SequenceExecutor([_record(), refreshed, again, last, b"OK"])
+    workflow = FlowWorkflow(
+        FlowClient(executor, codec=JsonCodec()), type="order", initial_state="charge"
+    )
+
+    @workflow.state("charge", exception_policy="raise", lease_ms=600_000)
+    def handler(ctx: Any) -> Any:
+        ctx.step(name="charge", run=lambda: "paid", to_state="warn")
+        ctx.advance(to_state="done")
+        ctx.advance(to_state="over", lease_ms=5_000)
+        return "completion-result"
+
+    workflow.handle_claimed_batch_count("charge", [FlowRecord.from_resp(_record())])
+
+    assert _leases(executor.calls) == [
+        ("FLOW.EXTEND_LEASE", 600_000),
+        ("FLOW.STEP_CONTINUE", 600_000),
+        ("FLOW.STEP_CONTINUE", 600_000),
+        ("FLOW.STEP_CONTINUE", 5_000),
+    ]
+
+
+def test_step_continue_in_a_handler_keeps_the_lease_of_its_state() -> None:
+    refreshed = [b"flow-1", b"tenant-1", b"lease-2", 8, b"warn"]
+    executor = SequenceExecutor([refreshed])
+    workflow = FlowWorkflow(FlowClient(executor), type="order", initial_state="charge")
+
+    @workflow.state("charge", lease_ms=600_000)
+    def handler(ctx: Any) -> Any:
+        return None
+
+    workflow.context(FlowRecord.from_resp(_record()), "charge").flow.step_continue(
+        "warn", return_job=True
+    )
+
+    assert _leases(executor.calls) == [("FLOW.STEP_CONTINUE", 600_000)]
+
+
 def test_sync_context_step_applies_waiting_outcome_with_refreshed_claim() -> None:
     executor = SequenceExecutor(
         [
@@ -1093,6 +1140,39 @@ def test_async_workflow_context_step_applies_continuation_with_refreshed_claim()
         completed = executor.calls[2]
         items_index = completed.index("ITEMS")
         assert completed[items_index + 1 :] == ("flow-1", b"lease-2", 8)
+
+    asyncio.run(scenario())
+
+
+def test_an_async_step_in_a_handler_keeps_the_lease_of_the_workflow() -> None:
+    async def scenario() -> None:
+        refreshed = [b"flow-1", b"tenant-1", b"lease-2", 8, b"warn"]
+        again = [b"flow-1", b"tenant-1", b"lease-3", 9, b"done"]
+        last = [b"flow-1", b"tenant-1", b"lease-4", 10, b"over"]
+        executor = AsyncSequenceExecutor([_record(), refreshed, again, last, [b"OK"]])
+        workflow = AsyncWorkflow(
+            AsyncFlowClient(executor, codec=JsonCodec()),
+            type="order",
+            states=["charge"],
+            initial_state="charge",
+            lease_ms=600_000,
+        )
+
+        @workflow.state("charge", exception_policy="raise")
+        async def handler(ctx: Any) -> Any:
+            await ctx.step(name="charge", run=lambda: "paid", to_state="warn")
+            await ctx.advance(to_state="done")
+            await ctx.flow.step_continue("over", return_job=True)
+            return "completion-result"
+
+        await workflow._handle_claimed_batch("charge", [_job()])
+
+        assert _leases(executor.calls) == [
+            ("FLOW.EXTEND_LEASE", 600_000),
+            ("FLOW.STEP_CONTINUE", 600_000),
+            ("FLOW.STEP_CONTINUE", 600_000),
+            ("FLOW.STEP_CONTINUE", 600_000),
+        ]
 
     asyncio.run(scenario())
 

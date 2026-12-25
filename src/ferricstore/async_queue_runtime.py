@@ -271,7 +271,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 milliseconds; the server uses 60,000.
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
-            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            value_max_bytes: Leave out a named value larger than this many bytes;
+                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 and
+                FerricStore up to 0.12.26 send every value whole.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
                 requests than ``idle_sleep_s`` alone.

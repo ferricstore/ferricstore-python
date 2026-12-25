@@ -1741,7 +1741,9 @@ class FlowWorkflow(Workflow):
                 whole :class:`FlowRecord`, which costs less.
             claim_values: Names of the named values to load with each Flow. Others are
                 fetched when the handler calls ``ctx.value``.
-            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            value_max_bytes: Leave out a named value larger than this many bytes;
+                ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up
+                to 0.2.13 and FerricStore up to 0.12.26 send every value whole.
             exception_policy: What to do when the handler raises: ``"retry"`` (the default)
                 tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
                 of the worker. See :class:`ExceptionPolicy`.

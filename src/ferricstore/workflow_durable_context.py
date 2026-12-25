@@ -55,11 +55,15 @@ class SyncDurableWorkflowContextMixin:
     state_name: str
     _applied_step: AppliedWorkflowStep | None
 
+    def _lease_ms(self) -> int:
+        """Tell how long the worker holds this Flow, which is what it renews with."""
+        raise NotImplementedError
+
     def advance(
         self,
         *,
         to_state: str,
-        lease_ms: int = 30_000,
+        lease_ms: int | None = None,
         now_ms: int | None = None,
     ) -> ClaimedFlow:
         """Store that the handler reached another state, and go on in the same handler.
@@ -71,7 +75,8 @@ class SyncDurableWorkflowContextMixin:
         Args:
             to_state: The state that says how far you are. Give it a handler: after a crash
                 the Flow goes on there.
-            lease_ms: How long you hold the Flow from now, in milliseconds.
+            lease_ms: How long you hold the Flow from now, in milliseconds. As long as the
+                worker holds it when left out, which then renews it in time.
             now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
@@ -114,7 +119,7 @@ class SyncDurableWorkflowContextMixin:
                 self.client.advance(
                     self.job,
                     to_state=to_state,
-                    lease_ms=lease_ms,
+                    lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
                     now_ms=now_ms,
                 ),
             )
@@ -130,7 +135,7 @@ class SyncDurableWorkflowContextMixin:
         name: str,
         run: Callable[[], Any],
         to_state: str,
-        lease_ms: int = 30_000,
+        lease_ms: int | None = None,
         now_ms: int | None = None,
     ) -> Any:
         """Do one piece of work, store its result, and go on in the same handler.
@@ -145,7 +150,8 @@ class SyncDurableWorkflowContextMixin:
             run: The work. It is called with nothing.
             to_state: The state that says that this step is done. Give it a handler: after
                 a crash the Flow goes on there.
-            lease_ms: How long you hold the Flow from now, in milliseconds.
+            lease_ms: How long you hold the Flow from now, in milliseconds. As long as the
+                worker holds it when left out, which then renews it in time.
             now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
@@ -189,7 +195,7 @@ class SyncDurableWorkflowContextMixin:
                 name=name,
                 run=run,
                 to_state=to_state,
-                lease_ms=lease_ms,
+                lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
                 now_ms=now_ms,
             )
         except DurableStepOutcomeUnknownError as exc:
@@ -342,11 +348,15 @@ class AsyncDurableWorkflowContextMixin:
     state_name: str
     _applied_step: AppliedWorkflowStep | None
 
+    def _lease_ms(self) -> int:
+        """Tell how long the worker holds this Flow, which is what it renews with."""
+        raise NotImplementedError
+
     async def advance(
         self,
         *,
         to_state: str,
-        lease_ms: int = 30_000,
+        lease_ms: int | None = None,
         now_ms: int | None = None,
     ) -> ClaimedFlow:
         """Store that the handler reached another state, and go on in the same handler.
@@ -358,7 +368,8 @@ class AsyncDurableWorkflowContextMixin:
         Args:
             to_state: The state that says how far you are. Give it a handler: after a crash
                 the Flow goes on there.
-            lease_ms: How long you hold the Flow from now, in milliseconds.
+            lease_ms: How long you hold the Flow from now, in milliseconds. As long as the
+                worker holds it when left out, which then renews it in time.
             now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
@@ -401,7 +412,7 @@ class AsyncDurableWorkflowContextMixin:
                 await self.client.advance(
                     self.job,
                     to_state=to_state,
-                    lease_ms=lease_ms,
+                    lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
                     now_ms=now_ms,
                 ),
             )
@@ -417,7 +428,7 @@ class AsyncDurableWorkflowContextMixin:
         name: str,
         run: Callable[[], Any],
         to_state: str,
-        lease_ms: int = 30_000,
+        lease_ms: int | None = None,
         now_ms: int | None = None,
     ) -> Any:
         """Do one piece of work, store its result, and go on in the same handler.
@@ -432,7 +443,8 @@ class AsyncDurableWorkflowContextMixin:
             run: The work. It is called with nothing, and may be an ``async`` function.
             to_state: The state that says that this step is done. Give it a handler: after
                 a crash the Flow goes on there.
-            lease_ms: How long you hold the Flow from now, in milliseconds.
+            lease_ms: How long you hold the Flow from now, in milliseconds. As long as the
+                worker holds it when left out, which then renews it in time.
             now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
@@ -476,7 +488,7 @@ class AsyncDurableWorkflowContextMixin:
                 name=name,
                 run=run,
                 to_state=to_state,
-                lease_ms=lease_ms,
+                lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
                 now_ms=now_ms,
             )
         except DurableStepOutcomeUnknownError as exc:

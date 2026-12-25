@@ -628,7 +628,8 @@ class AsyncWorkflowFlowCommands:
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
                 a Flow created without one.
             **kwargs: Anything else ``AsyncFlowClient.extend_lease`` takes. ``lease_ms`` is how
-                long you hold it from now, in milliseconds.
+                long you hold it from now, in milliseconds: as long as the worker holds
+                it when left out.
 
         Returns:
             The Flow, a :class:`FlowRecord`. The tokens stay the same.
@@ -645,6 +646,8 @@ class AsyncWorkflowFlowCommands:
             >>> held.state
             'running'
         """
+        if id is None:
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
         return await self.client.extend_lease(
             self._ctx.id if id is None else id,
             self._ctx.lease_token if lease_token is None else lease_token,
@@ -732,7 +735,8 @@ class AsyncWorkflowFlowCommands:
             fencing_token: Another fencing token. The one of this claim when left out.
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
                 a Flow created without one.
-            **kwargs: Anything else ``AsyncFlowClient.step_continue`` takes.
+            **kwargs: Anything else ``AsyncFlowClient.step_continue`` takes. The new lease is as
+                long as the worker's, unless you give a ``lease_ms``.
 
         Returns:
             The Flow with its new lease.
@@ -747,6 +751,8 @@ class AsyncWorkflowFlowCommands:
             >>> job.fencing_token > ctx.fencing_token
             True
         """
+        if id is None:
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
         return await self.client.step_continue(
             self._ctx.id if id is None else id,
             lease_token=self._ctx.lease_token if lease_token is None else lease_token,
@@ -1921,6 +1927,9 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
         if use_local_cache:
             self._value_cache.update(values)
         return values
+
+    def _lease_ms(self) -> int:
+        return int(self.workflow.lease_ms)
 
     async def _load_values(self, names: list[str]) -> dict[str, Any]:
         value_refs: dict[str, Any] | None = self.value_refs

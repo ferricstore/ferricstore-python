@@ -110,8 +110,8 @@ These are for workers that must do many thousand Flows a second. Measure before 
 ## ValueConfig
 
 `ValueConfig(local_cache=True)` keeps a value that `ctx.value(...)` has read for the rest of the
-handler. It is off by default, because it costs memory. `value_max_bytes` is sent to the
-server, but no server acts on it yet.
+handler. It is off by default, because it costs memory. `value_max_bytes` leaves out larger
+values; see [large values](data.md#large-values).
 
 ## BackpressurePolicy
 

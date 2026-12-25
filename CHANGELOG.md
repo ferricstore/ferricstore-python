@@ -88,6 +88,13 @@ The project is currently public alpha. APIs may change before `1.0`.
   cover every feature, from the quickstart to production and troubleshooting. The
   tests check that no comment is missing and that every example fits the SDK, and
   the integration tests run the examples on a server.
+- `ctx.step`, `ctx.advance`, `ctx.flow.step_continue` and `ctx.flow.extend_lease` in a
+  handler hold the Flow for the lease of the worker unless you give a `lease_ms`. They
+  cut a longer lease to 30 seconds, so it could run out before the worker renewed it,
+  and another worker did the same work again.
+- Fixed `complete_and_claim` at a full running limit: the claim's error is again a
+  `GovernanceError` with `reason="limit_exhausted"`, so workers wait for room
+  instead of taking it for an unknown error.
 
 ## 0.20.0 - 2026-12-24
 

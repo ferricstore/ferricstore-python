@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import struct
 
-from ferricstore.errors import FerricStoreError
+from ferricstore.claim_limits import limit_is_full
+from ferricstore.errors import FerricStoreError, GovernanceError
 from ferricstore.protocol_codec import DecodeBudget
 from ferricstore.protocol_constants import (
     _COMPACT_FLOW_CLAIM_DUE_REQUEST,
@@ -123,3 +124,22 @@ def test_decode_complete_and_claim_partial_item_errors_and_service_errors() -> N
     # Wrong tag or truncated bytes return None.
     assert _try_fast_complete_and_claim(b"\x80\x00", 0, DecodeBudget(10_000)) is None
     assert _try_fast_complete_and_claim(body[:-2], 0, DecodeBudget(10_000)) is None
+
+
+def test_a_claim_over_a_running_limit_is_recognised_by_its_message() -> None:
+    """The fused answer has room for a status and a message, not for the refusal's fields."""
+    message = b"Governance credits exhausted for flow-running:mail/queued"
+    body = (
+        bytes([_COMPACT_FLOW_COMPLETE_AND_CLAIM, 0])
+        + struct.pack(">I", 1)
+        + bytes([1])
+        + struct.pack(">H", 1)
+        + _bin(message)
+    )
+    decoded = _try_fast_complete_and_claim(body, 0, DecodeBudget(10_000))
+    assert decoded is not None
+    complete_val, claim_val = decoded
+    assert complete_val == b"OK"
+    assert isinstance(claim_val, GovernanceError)
+    assert claim_val.reason == "limit_exhausted"
+    assert limit_is_full(claim_val)

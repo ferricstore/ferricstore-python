@@ -151,7 +151,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             server_shards: Into how many groups to divide the partitions, 1 to 1,024.
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
-            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            value_max_bytes: Leave out a named value larger than this many bytes;
+                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 and
+                FerricStore up to 0.12.26 send every value whole.
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
             max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
                 idle worker asks less often. The same as ``idle_sleep_s`` when left out.
