@@ -6,11 +6,9 @@ import copy
 import functools
 import inspect
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, TypeVar, cast
 
-if TYPE_CHECKING:
-    from ferricstore.async_client_core import AsyncFlowClient
-    from ferricstore.client_core import FlowClient
+ClientT = TypeVar("ClientT")
 
 
 class CommandQueued(Exception):
@@ -82,18 +80,18 @@ def _async_until_queued(method: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
-def transaction_client(client: FlowClient) -> tuple[FlowClient, FlowClient]:
+def transaction_client(client: ClientT) -> tuple[ClientT, ClientT]:
     """Return the client that runs the transaction, and the one to give to the caller."""
-    own = copy.copy(client)
-    own.executor = cast(Any, _TransactionExecutor(own))
-    return own, cast("FlowClient", _TransactionCalls(own))
+    own: Any = copy.copy(client)
+    own.executor = _TransactionExecutor(own)
+    return own, cast("ClientT", _TransactionCalls(own))
 
 
-def async_transaction_client(client: AsyncFlowClient) -> tuple[AsyncFlowClient, AsyncFlowClient]:
+def async_transaction_client(client: ClientT) -> tuple[ClientT, ClientT]:
     """Return the client that runs the transaction, and the one to give to the caller."""
-    own = copy.copy(client)
-    own.executor = cast(Any, _AsyncTransactionExecutor(own))
-    return own, cast("AsyncFlowClient", _TransactionCalls(own))
+    own: Any = copy.copy(client)
+    own.executor = _AsyncTransactionExecutor(own)
+    return own, cast("ClientT", _TransactionCalls(own))
 
 
 __all__ = ["async_transaction_client", "transaction_client"]

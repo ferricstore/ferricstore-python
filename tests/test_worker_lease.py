@@ -170,19 +170,17 @@ def test_a_flow_that_was_handed_back_is_not_renewed() -> None:
 
 
 def test_the_thread_ends_when_nothing_is_held() -> None:
-    def threads() -> list[threading.Thread]:
-        return [each for each in threading.enumerate() if each.name == "ferricstore-worker-leases"]
-
-    before = len(threads())
     _server, keeper, held = held_jobs("a")
-    assert len(threads()) == before + 1
+    first = keeper._thread
+    assert first is not None and first.is_alive()
     held.settle()
-    wait_for(lambda: len(threads()) == before)
+    wait_for(lambda: keeper._thread is None and not first.is_alive())
     again = held.drain.hold([job("b")])
-    assert len(threads()) == before + 1
+    second = keeper._thread
+    assert second is not None and second.is_alive()
     again.settle()
     keeper.close()
-    wait_for(lambda: len(threads()) == before)
+    wait_for(lambda: keeper._thread is None and not second.is_alive())
 
 
 def test_a_batch_with_a_shorter_lease_does_not_wait_for_the_longer_one() -> None:

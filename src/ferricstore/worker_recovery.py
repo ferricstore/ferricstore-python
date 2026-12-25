@@ -180,8 +180,9 @@ class Settlement:
 
     def raise_refusal(self) -> None:
         """Raise the first refusal, when there was one."""
-        if self._refusal is not None:
-            raise self._refusal
+        refusal = self._refusal
+        if refusal is not None:
+            raise refusal
 
 
 def unstorable_message(error: BaseException) -> str:

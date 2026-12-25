@@ -23,7 +23,6 @@ from ferricstore.worker_core import (
     raise_task_errors,
     task_terminal_error,
 )
-from ferricstore.worker_lease import Keeper
 from ferricstore.worker_recovery import lost_the_server
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
@@ -35,6 +34,16 @@ DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 _CANCEL_UNWIND_GRACE_S: Final = 0.5
 
 HeldJob = ClaimedFlow | FlowRecord
+
+
+class Keeper(Protocol):
+    """Renews what a worker's drain says it holds."""
+
+    def keep(self, held: HeldJobs) -> None:
+        """Set when the batch is renewed first."""
+
+    def wake(self, held: HeldJobs) -> None:
+        """Look again at what is held, when this batch comes before all others."""
 
 
 class _Unfinished(Enum):

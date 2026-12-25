@@ -8,30 +8,18 @@ import inspect
 import threading
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import Any, Final
 
 from ferricstore.batch_core import refused_batch_results
 from ferricstore.client_helpers import _extend_lease_command_args
 from ferricstore.errors import FerricStoreError
-
-if TYPE_CHECKING:
-    from ferricstore.worker_drain import HeldJobs, WorkerDrain
+from ferricstore.worker_drain import HeldJobs, WorkerDrain
 
 _NEVER: Final = float("inf")
 _RENEWALS_IN_A_LEASE: Final = 3
 _SHORTEST_PAUSE_S: Final = 0.001
 
 LeaseMs = Callable[[str], int]
-
-
-class Keeper(Protocol):
-    """Renews what a worker's drain says it holds."""
-
-    def keep(self, held: HeldJobs) -> None:
-        """Set when the batch is renewed first."""
-
-    def wake(self, held: HeldJobs) -> None:
-        """Look again at what is held, when this batch comes before all others."""
 
 
 def keeps_leases(client: Any, enabled: bool) -> bool:
@@ -249,4 +237,4 @@ async def _awaited(answer: Any) -> Any:
         return error
 
 
-__all__ = ["AsyncLeaseKeeper", "Keeper", "LeaseKeeper", "keeps_leases"]
+__all__ = ["AsyncLeaseKeeper", "LeaseKeeper", "keeps_leases"]
