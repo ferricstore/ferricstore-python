@@ -1861,6 +1861,9 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
 
         A value that came with the claim costs nothing. Another one costs a request.
 
+        A claim without ``claim_payload`` and ``claim_values`` does not tell which values the
+        Flow has: this then returns ``default``. Name what you need in ``claim_values``.
+
         Args:
             name: The value's name.
             default: What to return when the Flow has no such value.
@@ -1868,7 +1871,9 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
                 sends nothing. The workflow's ``value_config`` decides when left out.
 
         Returns:
-            The value, read back by the client's codec, or ``default``.
+            The value, read back by the client's codec, or ``default``. ferricstore2 answers a
+            value over 64 KiB that did not come with the claim as a dict with its ``ref`` and
+            ``value_size``; name large values in ``claim_values`` to get them whole.
 
         Example:
             >>> await ctx.value("address")
@@ -1890,7 +1895,8 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
                 nothing. The workflow's ``value_config`` decides when left out.
 
         Returns:
-            A dict by name. Names the Flow does not have are left out.
+            A dict by name. Names the Flow does not have are left out. What ``value`` says about
+            large values and about ``claim_values`` holds here too.
 
         Example:
             >>> await ctx.value_many(["address", "gift_note"])
