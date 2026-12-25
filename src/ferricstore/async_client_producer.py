@@ -82,7 +82,9 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
                 Now when left out.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
-            priority: 0, 1 or 2. Higher is claimed first. 0 when left out.
+            priority: 0, 1 or 2. Higher is claimed first. 0 when left out. Queue and
+                workflow workers take only priority 0 unless they are made with
+                ``priority=None``.
             idempotent: ``True`` accepts a second call with the same content, so your
                 own retry is safe. The same id with other content is still refused.
             retention_ttl_ms: How long to keep the Flow after it ends, in milliseconds.
@@ -177,7 +179,8 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
                 Now when left out.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
-            priority: 0, 1 or 2. Higher is claimed first.
+            priority: 0, 1 or 2. Higher is claimed first. Queue and workflow workers
+                take only priority 0 unless they are made with ``priority=None``.
             idempotent: ``True`` accepts a second call with the same content.
             retention_ttl_ms: How long to keep the Flow after it ends, in milliseconds.
                 The type's policy decides when left out, else 7 days.

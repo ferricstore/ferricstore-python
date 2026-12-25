@@ -413,7 +413,8 @@ class Workflow(_WorkflowProducerMixin):
                 only Flows created without a partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
             limit: At most this many Flows.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
@@ -555,7 +556,8 @@ class Workflow(_WorkflowProducerMixin):
                 only Flows created without a partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
             limit: At most this many Flows.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
@@ -622,7 +624,8 @@ class Workflow(_WorkflowProducerMixin):
                 only Flows created without a partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
             limit: At most this many Flows.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
@@ -1791,8 +1794,9 @@ class FlowWorkflow(Workflow):
                 ``"infinity"``.
             **attrs: The facts named in ``partition_by``, and anything else
                 ``FlowClient.enqueue`` takes, such as ``partition_key``, ``run_at_ms``,
-                ``priority`` or ``attributes``. For a parent or a ``correlation_id`` use
-                ``create``.
+                ``priority`` or ``attributes``. A worker takes a ``priority`` of 1 or 2 only
+                when it was made with ``worker(priority=None)``. For a parent or a
+                ``correlation_id`` use ``create``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.

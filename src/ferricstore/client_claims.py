@@ -121,7 +121,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
@@ -257,7 +258,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
@@ -434,7 +436,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
@@ -558,7 +561,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
@@ -671,7 +675,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             partition_keys: Only these partitions. Give this or ``partition_key``.
             lease_ms: How long you hold them, in milliseconds.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
             include_record: ``False`` returns small :class:`ClaimedFlow` rows in place of
@@ -1468,7 +1473,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.
@@ -1629,7 +1635,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.

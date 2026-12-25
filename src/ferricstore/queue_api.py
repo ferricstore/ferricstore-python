@@ -99,7 +99,8 @@ class Queue:
             max_active_ms: Give up on it this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: Anything else ``create`` takes, such as ``partition_key``,
-                ``run_at_ms``, ``priority`` or ``idempotent``.
+                ``run_at_ms``, ``priority`` or ``idempotent``. A worker takes a ``priority``
+                of 1 or 2 only when it was made with ``worker(priority=None)``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.

@@ -197,7 +197,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             on_error: The older name of ``exception_policy``. Give only one of the two.
             retry_policy: How to retry, for ``install_policy``.
             value_config: How handlers read named values. See :class:`ValueConfig`.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in

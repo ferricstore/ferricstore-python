@@ -703,7 +703,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.

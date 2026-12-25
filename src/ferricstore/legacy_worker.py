@@ -34,7 +34,7 @@ class Worker:
         partial_retry_delay_s: How long it waits before it asks again after a claim that
             was not full, in seconds.
         partial_retries: How often it asks again after such a claim.
-        priority: The one priority it takes.
+        priority: The one priority it takes. All, highest first, when left out.
         reclaim_expired: Whether it takes Flows whose lease ran out.
         reclaim_ratio: How much of a claim goes to those first, in percent.
 
@@ -81,7 +81,8 @@ class Worker:
             partial_retry_delay_s: How long to wait before asking again after a claim that
                 was not full, in seconds.
             partial_retries: How often to ask again after such a claim.
-            priority: Only Flows of this priority: 0, 1 or 2.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of a claim goes to those first, in percent.

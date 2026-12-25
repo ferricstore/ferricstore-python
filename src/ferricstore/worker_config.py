@@ -150,7 +150,8 @@ class WorkerConfig:
         batch_size: How many Flows to claim at once. 10 when left out.
         lease_ms: How long the worker holds a claimed Flow, in milliseconds. Sync
             queues only.
-        priority: Take only Flows of this priority, 0 to 2.
+        priority: Take only Flows of this priority, 0 to 2. 0 when left out. To take all,
+            give ``priority=None`` to ``worker()``.
         reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
             worker.
         reclaim_ratio: How much of a claim goes to those first, in percent.

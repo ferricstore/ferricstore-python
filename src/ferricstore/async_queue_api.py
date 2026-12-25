@@ -70,8 +70,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
     """Claim loops for one queue in one event loop. What ``AsyncQueue.worker()`` makes.
 
     It takes Flows that were made without a partition, and divides them among its
-    ``workers``. For Flows of your own partitions use :class:`AsyncQueueFlowWorker`. It
-    holds each Flow for 30 seconds: longer work must call ``extend_lease``.
+    ``workers``. For Flows of your own partitions, and for Flows with a priority of 1 or 2,
+    use :class:`AsyncQueueFlowWorker`. It holds each Flow for 30 seconds: longer work must
+    call ``extend_lease``.
 
     Example:
         >>> from ferricstore import AsyncQueueFlow
@@ -724,7 +725,8 @@ class AsyncQueue:
             max_active_ms: Give up on it this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: Anything else ``create`` takes, such as ``partition_key``,
-                ``run_at_ms``, ``priority`` or ``idempotent``.
+                ``run_at_ms``, ``priority`` or ``idempotent``. Do not give a ``priority``
+                to Flows for ``worker()``: it takes only priority 0.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
@@ -810,7 +812,7 @@ class AsyncQueue:
         Args:
             **kwargs: Settings of :class:`AsyncQueueFlow`, such as
                 ``concurrency`` and ``batch_size``. It sees only Flows made without a
-                partition; for others use :class:`AsyncQueueFlowWorker`.
+                partition and with priority 0; for others use :class:`AsyncQueueFlowWorker`.
 
         Returns:
             A worker. Start it with ``run(handler)`` or ``start(handler)``.

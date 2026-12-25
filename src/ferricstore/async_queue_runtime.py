@@ -247,7 +247,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             lease_ms: How long the worker holds a claimed Flow, in milliseconds. Choose
                 longer than a whole batch takes, or call ``extend_lease`` in the handler:
                 when it runs out, another worker starts the same work.
-            priority: Only Flows of this priority. ``None`` takes all, highest first.
+            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
+                highest first.
             reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
                 worker.
             reclaim_ratio: How much of a claim goes to those first, in percent.
