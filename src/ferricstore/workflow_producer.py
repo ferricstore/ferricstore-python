@@ -76,8 +76,6 @@ class _WorkflowProducerMixin:
     ) -> FlowRecord | bytes:
         """Start a new Flow of this workflow.
 
-        ``create`` also takes a parent and a ``correlation_id``; this one does not.
-
         Args:
             id: The Flow's id. The same id again is refused, so a call you repeat does not
                 start it twice.
@@ -85,7 +83,8 @@ class _WorkflowProducerMixin:
             max_active_ms: Give up on it this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: The facts named in ``partition_by``, and anything else
-                ``FlowClient.enqueue`` takes, such as ``partition_key`` or ``run_at_ms``.
+                ``FlowClient.enqueue`` takes, such as ``partition_key``, ``run_at_ms`` or
+                ``correlation_id``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
@@ -187,13 +186,13 @@ class _WorkflowProducerMixin:
         """Start many Flows of this workflow with one request.
 
         Args:
-            partition_key: The partition for all of them. ``None`` lets the server choose one
-                for each. ``partition_by`` is not used here: make the key with
-                ``partition_key(...)``.
+            partition_key: The partition for all of them. ``None`` uses the facts named in
+                ``partition_by``, and without those the server chooses one for each.
             items: One :class:`CreateItem` for each.
             max_active_ms: Give up on them this many milliseconds from now, or
                 ``"infinity"``.
-            **attrs: Anything else ``FlowClient.create_many`` takes, for all of them, such as
+            **attrs: The facts named in ``partition_by``, and anything else
+                ``FlowClient.create_many`` takes, for all of them, such as
                 ``independent=True``.
 
         Returns:
@@ -202,6 +201,8 @@ class _WorkflowProducerMixin:
         Raises:
             FlowAlreadyExistsError: One of the ids is taken. None of the Flows is started
                 then, unless you gave ``independent=True``.
+            KeyError: A fact named in ``partition_by`` is missing, and there is a Flow
+                without a partition of its own.
 
         Example:
             >>> from ferricstore import CreateItem, WorkflowClient
@@ -216,6 +217,8 @@ class _WorkflowProducerMixin:
         """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
+        if partition_key is None and any(item.partition_key is None for item in items):
+            partition_key = self._resolve_partition_key(attrs)
         return self.client.create_many(
             partition_key,
             items,

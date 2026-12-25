@@ -91,7 +91,9 @@ print(len(campaign), "orders from the campaign")
 
 They all need `partition_key`, return at most 100 Flows (`count`), and take `from_ms` and
 `to_ms` for the time of the last change. The oldest change comes first; `rev=True` turns
-that around. The records have no payload: `client.value_mget([client.get(id).payload_ref])` reads one.
+that around. The three that follow a family also take `attributes`, and `terminal_only=True` for
+those that have ended. The records have no payload: `client.get(id, payload=True)` reads one Flow
+with its payload, result and error.
 
 **On FerricStore a list is a moment behind**, usually less than a second. An order that was
 created just now may be missing. `client.get` is never behind, and on ferricstore2 nothing
@@ -122,7 +124,7 @@ in use and `client.attribute_values(type, name)` their values, with counts. Thes
 only attributes that the type's policy names. Set that once, before you create the Flows:
 
 ```python
-client.command("FLOW.POLICY.SET", "invoice", "INDEXED_ATTRIBUTES", ["country"])
+client.install_policy("invoice", indexed_attributes=["country"])
 client.create("invoice-1", type="invoice", partition_key="shop-7", attributes={"country": "PT"})
 ```
 

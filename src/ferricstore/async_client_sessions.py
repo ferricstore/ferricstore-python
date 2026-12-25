@@ -14,9 +14,10 @@ from ferricstore.batch_core import (
     require_batch_items,
 )
 from ferricstore.config_validation import validate_string_sequence
-from ferricstore.errors import map_exception
+from ferricstore.errors import TransactionAbortedError, map_exception
 from ferricstore.flow_query_request import _with_flow_query_command_options
 from ferricstore.lifecycle_core import await_cancellation_safe, raise_primary_with_cleanup
+from ferricstore.transaction_core import async_transaction_client
 from ferricstore.types import (
     PubSubMessage,
 )
@@ -441,8 +442,9 @@ class AsyncTransactionSession:
     """Several key-value commands that happen as one. Made by ``client.transaction()``.
 
     Use it as a ``with`` block: the end of the block does everything that was queued in
-    it, and an exception in the block does nothing. For a program that must see the
-    answers, call ``execute`` yourself before the block ends.
+    it, and an exception in the block does nothing. The answers are in ``results``
+    afterwards. When a watched key changed, nothing is done, and the end of the block raises
+    ``TransactionAbortedError``.
 
     Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
@@ -451,12 +453,13 @@ class AsyncTransactionSession:
 
         >>> await client.set("{order-7}:state", "open")
         b'OK'
-        >>> session = client.transaction(watch=["{order-7}:state"])
+        >>> session = client.transaction(watch=["{order-7}:state"], multi=False)
         >>> async with session as tx:
-        ...     queued = await tx.command("SET", "{order-7}:state", "paid")
-        ...     queued = await tx.command("INCR", "{order-7}:payments")
-        ...     answers = await session.execute()
-        >>> answers
+        ...     if await tx.kv_get("{order-7}:state") == b"open":
+        ...         started = await tx.multi()
+        ...         queued = await tx.kv_set("{order-7}:state", "paid")
+        ...         queued = await tx.incr("{order-7}:payments")
+        >>> session.results
         [b'OK', 1]
     """
 
@@ -466,6 +469,7 @@ class AsyncTransactionSession:
         *,
         key: str | bytes | None = None,
         watch: Sequence[str] | None = None,
+        multi: bool = True,
     ) -> None:
         """Prepare a transaction. Use ``client.transaction()`` instead.
 
@@ -473,6 +477,8 @@ class AsyncTransactionSession:
             client: The client whose connection settings and codec to use.
             key: One of the keys you will use.
             watch: Keys that must not change before the commands are done.
+            multi: ``False`` leaves it to you to call ``multi``, after you read the watched
+                keys.
         """
         self.client = client
         self.key = key
@@ -481,7 +487,10 @@ class AsyncTransactionSession:
         )
         self._active_client: AsyncFlowClient | None = None
         self._owns_client = False
+        self._multi = multi
         self.closed = False
+        #: The answers, once the transaction ended. ``None`` when nothing was done.
+        self.results: Any = None
 
     async def __aenter__(self) -> AsyncFlowClient:
         """Watch the keys, start to queue commands, and return the client to queue them with."""
@@ -491,12 +500,14 @@ class AsyncTransactionSession:
             raise RuntimeError("transaction session is already active")
         session_keys = ((self.key,) if self.key is not None else ()) + tuple(self.watch_keys)
         session_client, owns_client = await self.client._acquire_session_client(session_keys)
+        session_client, calls = async_transaction_client(session_client)
         self._active_client = session_client
         self._owns_client = owns_client
         try:
             if self.watch_keys:
                 await session_client.watch(*self.watch_keys)
-            await session_client.multi()
+            if self._multi:
+                await session_client.multi()
         except BaseException as primary:
             if self.watch_keys:
                 with contextlib.suppress(BaseException):
@@ -507,14 +518,15 @@ class AsyncTransactionSession:
             except BaseException as cleanup:
                 cleanup_error = cleanup
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
-        return session_client
+        return calls
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Do the queued commands, or drop them when the block raised."""
         if self.closed:
             return
-        if exc_type is None:
-            await self.execute()
+        if exc_type is None and self._queueing():
+            if await self.execute() is None:
+                raise TransactionAbortedError("a watched key changed, so nothing was done")
         else:
             try:
                 await self.discard()
@@ -541,6 +553,8 @@ class AsyncTransactionSession:
         """
         if self._active_client is None:
             raise RuntimeError("transaction session is not active")
+        if not self._queueing():
+            raise RuntimeError("call multi() before execute(): nothing was queued yet")
         self.closed = True
         session_client = self._active_client
         try:
@@ -558,6 +572,7 @@ class AsyncTransactionSession:
                     cleanup_error = cleanup
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
         await self._release()
+        self.results = result
         return result
 
     async def discard(self) -> Any:
@@ -582,7 +597,10 @@ class AsyncTransactionSession:
         self.closed = True
         session_client = self._active_client
         try:
-            result = await session_client.discard()
+            if self._queueing():
+                result = await session_client.discard()
+            else:
+                result = await session_client.unwatch()
         except BaseException as primary:
             cleanup_error: BaseException | None = None
             try:
@@ -592,6 +610,9 @@ class AsyncTransactionSession:
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
         await self._release()
         return result
+
+    def _queueing(self) -> bool:
+        return self._active_client is not None and self._active_client._transaction_mode
 
     async def _release(self, *, invalidate: bool = False) -> None:
         active_client = self._active_client

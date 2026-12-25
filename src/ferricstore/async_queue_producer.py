@@ -7,6 +7,7 @@ from typing import Any
 
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_producer import AsyncProducerLoop
+from ferricstore.producer_commands import create_items
 from ferricstore.types import CreateItem
 from ferricstore.worker_core import AsyncWorkerInvocationTracker
 
@@ -143,18 +144,11 @@ class _AsyncQueueProducerMixin:
             attrs["max_active_ms"] = max_active_ms
         state = attrs.pop("state", self.state)
         independent = attrs.pop("independent", True)
-        create_items = [
-            item
-            if isinstance(item, CreateItem)
-            else CreateItem(item[0], item[1])
-            if isinstance(item, tuple)
-            else CreateItem(item)
-            for item in items
-        ]
+        flows = create_items(items)
 
         async def send(client: AsyncFlowClient) -> Any:
             return await client.enqueue_many(
-                create_items,
+                flows,
                 type=self.type,
                 state=state,
                 independent=independent,

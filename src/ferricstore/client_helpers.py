@@ -5,7 +5,9 @@ from __future__ import annotations
 import builtins
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, cast
 
 from ferricstore.batch_core import (
@@ -15,6 +17,7 @@ from ferricstore.batch_core import (
 from ferricstore.codecs import Codec
 from ferricstore.config_validation import (
     normalize_optional_max_active_ms,
+    validate_bool,
     validate_nonnegative_int,
     validate_optional_bool,
     validate_optional_flow_priority,
@@ -22,18 +25,15 @@ from ferricstore.config_validation import (
     validate_positive_int,
     validate_string_sequence,
 )
-from ferricstore.model_core import _normalize_ref_meta
+from ferricstore.errors import FerricStoreError
+from ferricstore.model_core import _get, _normalize_ref_meta
 from ferricstore.mutation_core import JobMutation, MutationKind
-from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     ChildSpec,
     ClaimedFlow,
     CreateItem,
     FencedItem,
     FlowRecord,
-    FlowStatePolicy,
-    FlowStatePolicyLike,
-    normalize_flow_state_mode,
 )
 from ferricstore.worker_core import expand_many_result
 
@@ -54,6 +54,22 @@ def _validate_ownership_token(ownership_token: object) -> None:
         raise ValueError("ownership_token must be non-empty bytes")
 
 
+@contextmanager
+def _named_compute_timeout() -> Iterator[None]:
+    """Say what ``:timeout`` means, the server's whole answer to a caller that waited."""
+    try:
+        yield
+    except FerricStoreError as exc:
+        if str(exc) != ":timeout":
+            raise
+        raise FerricStoreError(
+            "the caller that computes this value did not hand in a value in time; "
+            "call fetch_or_compute again, the job may be yours now",
+            raw=exc.raw,
+            retryable=True,
+        ) from exc
+
+
 def _validate_claim_guard(lease_token: object, fencing_token: object) -> None:
     _validate_lease_token(lease_token)
     _validate_fencing_token(fencing_token)
@@ -61,14 +77,6 @@ def _validate_claim_guard(lease_token: object, fencing_token: object) -> None:
 
 def _flow_return(value: Any) -> FlowRecord | bytes:
     return cast(FlowRecord | bytes, value)
-
-
-def _split_flow_state_policy(policy: FlowStatePolicyLike) -> tuple[str | None, RetryPolicy | None]:
-    if isinstance(policy, FlowStatePolicy):
-        return normalize_flow_state_mode(policy.mode), policy.retry
-    if isinstance(policy, RetryPolicy):
-        return None, policy
-    raise TypeError("state policies must be RetryPolicy or FlowStatePolicy")
 
 
 def _json_arg(value: Mapping[str, Any] | str) -> str:
@@ -381,10 +389,9 @@ def _run_steps_many_args(
             worker,
             "LEASE_MS",
             lease_ms,
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
         ]
     )
+    _append(args, "NOW", now_ms)
     _append_encoded(args, "PAYLOAD", codec, payload)
     _append_encoded(args, "RESULT", codec, result)
     _append(args, "RETENTION_TTL_MS", retention_ttl_ms)
@@ -425,9 +432,8 @@ def _step_continue_args(
         fencing_token,
         "LEASE_MS",
         lease_ms,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append(args, "WORKER", worker)
     _append_encoded(args, "PAYLOAD", codec, payload)
@@ -453,7 +459,7 @@ def _step_continue_args(
 def _complete_many_args(
     codec: Codec,
     partition_key: str | bytes | None,
-    items: builtins.list[ClaimedFlow],
+    items: Sequence[ClaimedFlow | FencedItem],
     *,
     result: Any,
     payload: Any,
@@ -514,7 +520,7 @@ def _complete_many_args(
 def _append_claimed_items_args(
     args: builtins.list[Any],
     partition_key: str | bytes | None,
-    items: builtins.list[ClaimedFlow],
+    items: Sequence[ClaimedFlow | FencedItem],
     command: str,
 ) -> builtins.list[Any]:
     mixed = partition_key is None
@@ -539,11 +545,12 @@ def _append_fenced_items_args(
     command: str,
     *,
     include_lease: bool = False,
+    lease_needed: bool = True,
 ) -> builtins.list[Any]:
     mixed = partition_key is None
     for item in items:
         _validate_fencing_token(item.fencing_token)
-        if include_lease:
+        if include_lease and (lease_needed or item.lease_token is not None):
             try:
                 _validate_lease_token(item.lease_token)
             except ValueError as exc:
@@ -560,7 +567,7 @@ def _append_fenced_items_args(
         else:
             args.extend([item.id, item.fencing_token])
         if include_lease:
-            args.append(item.lease_token)
+            args.append("-" if item.lease_token is None else item.lease_token)
     return args
 
 
@@ -624,9 +631,8 @@ def _complete_command_args(
         lease_token,
         "FENCING",
         fencing_token,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append_encoded(args, "RESULT", codec, result)
     _append_encoded(args, "PAYLOAD", codec, payload)
@@ -670,7 +676,6 @@ def _transition_command_args(
     priority: int | None = None,
 ) -> builtins.list[Any]:
     _validate_claim_guard(lease_token, fencing_token)
-    now_ms = now_ms if now_ms is not None else _now_ms()
     args: builtins.list[Any] = [
         "FLOW.TRANSITION",
         id,
@@ -680,9 +685,8 @@ def _transition_command_args(
         lease_token,
         "FENCING",
         fencing_token,
-        "NOW",
-        now_ms,
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append_encoded(args, "PAYLOAD", codec, payload)
     _append(args, "RUN_AT", run_at_ms if run_at_ms is not None else now_ms)
@@ -730,9 +734,8 @@ def _retry_command_args(
         lease_token,
         "FENCING",
         fencing_token,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append_encoded(args, "ERROR", codec, error)
     _append_encoded(args, "PAYLOAD", codec, payload)
@@ -780,9 +783,8 @@ def _fail_command_args(
         lease_token,
         "FENCING",
         fencing_token,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append_encoded(args, "ERROR", codec, error)
     _append_encoded(args, "PAYLOAD", codec, payload)
@@ -804,11 +806,34 @@ def _fail_command_args(
     return args
 
 
+def _extend_lease_command_args(
+    id: str,
+    lease_token: bytes,
+    *,
+    fencing_token: int,
+    lease_ms: int,
+    partition_key: str | bytes | None = None,
+    now_ms: int | None = None,
+) -> list[Any]:
+    args: list[Any] = [
+        "FLOW.EXTEND_LEASE",
+        id,
+        lease_token,
+        "FENCING",
+        fencing_token,
+        "LEASE_MS",
+        lease_ms,
+    ]
+    _append(args, "NOW", now_ms)
+    _append(args, "PARTITION", partition_key)
+    return args
+
+
 def _job_mutation_command_args(
     codec: Codec,
     mutation: JobMutation,
     *,
-    now_ms: int,
+    now_ms: int | None,
 ) -> builtins.list[Any]:
     job = mutation.job
     options = dict(mutation.options)
@@ -845,6 +870,31 @@ def _append_named_counts(
     args.append(len(value_refs))
     for name, ref in value_refs.items():
         args.extend([name, ref])
+
+
+def _append_payload_return(
+    args: builtins.list[Any], *, payload: bool, payload_max_bytes: int | None
+) -> None:
+    if validate_bool(payload, name="payload"):
+        args.extend(["PAYLOAD", True])
+    elif payload_max_bytes is not None:
+        raise ValueError("payload_max_bytes needs payload=True")
+    _append(args, "PAYLOAD_MAX_BYTES", payload_max_bytes)
+
+
+def _flow_record(codec: Codec, value: dict[Any, Any]) -> FlowRecord:
+    """Read a Flow the server sent, with what programs stored run through the codec."""
+    raw_values = _get(value, "values")
+    values = None
+    if isinstance(raw_values, dict):
+        values = {_text(key): codec.decode(item) for key, item in raw_values.items()}
+    payload = codec.decode(_get(value, "payload"))
+    record = FlowRecord.from_resp(value, payload=payload, values=values)
+    for name in ("result", "error"):
+        stored = _get(value, name)
+        if isinstance(stored, bytes):
+            record = replace(record, **{name: codec.decode(stored)})
+    return record
 
 
 def _append_value_return(
@@ -910,6 +960,21 @@ def _append_read_options(
     _append_bool(args, "CONSISTENT_PROJECTION", consistent_projection)
 
 
+def _spawn_targets(
+    wait: str, wait_state: str | None, success: str | None, failure: str | None
+) -> tuple[str, str]:
+    """The states the parent goes to. The servers want both, also when only one can happen."""
+    if success is None:
+        raise ValueError("spawn_children needs success: the state the parent goes to")
+    if wait == "none":
+        return success, success if failure is None else failure
+    if failure is None:
+        raise ValueError("spawn_children needs failure: the state for when the children fail")
+    if wait_state is None:
+        raise ValueError(f"spawn_children with wait={wait!r} needs wait_state")
+    return success, failure
+
+
 def _ok_response(value: Any) -> bool:
     return value in ("OK", b"OK", True)
 
@@ -928,6 +993,37 @@ def _parse_kv_response(value: Any) -> dict[str, Any]:
     if isinstance(value, (bytes, str)):
         return _parse_text_sections(_text(value))
     return {"value": value}
+
+
+def _parse_hotness(value: Any) -> dict[str, Any]:
+    """Split the flat answer into the totals and one dict per prefix."""
+    if not isinstance(value, (list, tuple)) or len(value) % 2:
+        return _parse_kv_response(value)
+    totals: dict[str, Any] = {}
+    prefixes: list[dict[str, Any]] = []
+    target = totals
+    for index in range(0, len(value), 2):
+        name = _text(value[index])
+        if name == "prefix":
+            target = {}
+            prefixes.append(target)
+        target[name] = value[index + 1]
+    totals["prefixes"] = prefixes
+    return totals
+
+
+def _parse_acl_user(value: Any) -> Any:
+    """Give one user as a dict, however the server lists them. ``None`` when not there."""
+    user = _normalize_admin_response(value)
+    if isinstance(user, (list, tuple)):
+        if not user:
+            return None
+        if len(user) % 2:
+            return user
+        user = _parse_kv_response(user)
+    if isinstance(user, dict) and "enabled" not in user and "flags" in user:
+        user = {"enabled": "on" in [_text(flag) for flag in user["flags"]], **user}
+    return user
 
 
 def _parse_text_sections(text: str) -> dict[str, Any]:

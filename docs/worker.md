@@ -84,6 +84,7 @@ What the handler does decides what happens to the Flow:
 | raises an error | is tried again after a wait, 3 times unless a policy says otherwise |
 | returns `retry(...)`, `fail(...)` or `release(...)` | does what it says; see [Retries and errors](retry.md) |
 | never comes back, because the machine died | is given to another worker when the lease runs out |
+| returns something that the codec cannot store | is `failed`, and the error says so: the work was done, so it is not done again |
 
 ## The settings that matter
 
@@ -100,49 +101,50 @@ worker = emails.worker(
 | --- | --- | --- |
 | `concurrency` | 1 | How many handlers run at once, each in a thread. For work that waits for other services take 10 to 100. For work that uses the processor run more processes instead. |
 | `batch_size` | 10 | How many Flows one claim takes. One to three times `concurrency` keeps the threads busy. |
-| `lease_ms` | 30,000 | How long the worker holds what it claimed. Take more than a whole batch needs, not one handler: the last Flow of a batch waits for a free thread first. |
+| `lease_ms` | 30,000 | How long the work of a crashed worker waits for another one. It need not cover the work itself: see [Long work](#long-work). |
 | `block_ms` | off | With nothing to do, let the server hold the request this long and answer the moment there is work. 5,000 is a good value: less delay and fewer requests than asking again and again. |
 | `state`, `states` | the queue's state | Which states to take work from. |
 | `partition_key` | none | See [Partitions](#partitions). |
-| `priority` | 0 | See [Priorities](#priorities). |
+| `priority` | all | See [Priorities](#priorities). |
 | `claim_values` | none | Names of the [named values](data.md) to load with each Flow. |
 | `claim_payload` | `True` | `False` leaves the payload on the server, for handlers that need only the id. |
 | `exception_policy` | `"retry"` | What to do when the handler raises. See [Retries and errors](retry.md#when-the-handler-raises). |
 
 ## Long work
 
-A short lease finds a crash quickly, but a film takes an hour to encode. Keep the
-lease short and extend it while you work. From then on, another worker gets the
-film only when this one has been silent for a minute:
+A worker holds each Flow with a **lease**, and renews it until the handler is done. A film
+that takes an hour to encode needs no other setting than a mail:
 
 ```python
 films = client.queue(type="encode")
-films.enqueue("film-1", payload={"minutes": 3})
+films.enqueue("film-1", payload={"seconds": 2})
 
 
 def encode(job):
-    for minute in range(job.payload["minutes"]):
-        client.extend_lease(
-            job.id,
-            job.lease_token,
-            fencing_token=job.fencing_token,
-            partition_key=job.partition_key,
-            lease_ms=60_000,
-        )
-        print("encoding minute", minute + 1)
+    time.sleep(job.payload["seconds"])
 
 
-films.worker(lease_ms=60_000, block_ms=1_000).run_once(encode)
+result = films.worker(lease_ms=1_000, block_ms=1_000).run_once(encode)
+print("done:", result.completed, "lost:", result.lost)
 ```
 
 ```text
-encoding minute 1
-encoding minute 2
-encoding minute 3
+done: 1 lost: 0
 ```
 
-`extend_lease` raises `StaleLeaseError` when the lease was already lost. Let that
-error out of the handler: another worker has the film.
+So `lease_ms` says only how long the work of a machine that died waits for another one. The
+worker renews when a third of the lease is over. When the server cannot be reached for a whole
+lease, another worker may take the Flow. This one then finishes its handler, and counts the
+Flow as `lost`: the other worker's result is the one that is kept.
+
+With `lease_renewal=False` a handler that takes longer than `lease_ms` loses its Flow. That is
+a way to give up on handlers that hang. To stop such work for good use `max_active_ms`.
+
+In an async worker a handler that computes for long without an `await` stops the event loop,
+and the renewal with it. Do such work in a thread: `await asyncio.to_thread(encode, film)`.
+
+When you claim yourself, without a worker, nobody renews: call `client.extend_lease` during
+the work.
 
 ## Partitions
 
@@ -219,14 +221,13 @@ a partition and cannot have a priority.
 
 ## Priorities
 
-`priority` is 0, 1 or 2. Workers take the Flows with the higher number first, but
-only when you ask them to look at all of them:
+`priority` is 0, 1 or 2. Workers take the Flows with the higher number first:
 
 ```python
 emails.enqueue("news-dee", payload={"to": "dee@example.com"})
 emails.enqueue("password-ann", payload={"to": "ann@example.com"}, priority=2)
 
-worker = emails.worker(priority=None, batch_size=1, block_ms=1_000)
+worker = emails.worker(batch_size=1, block_ms=1_000)
 while worker.run_once(send_email).claimed:
     pass
 ```
@@ -236,9 +237,8 @@ sending password-ann to ann@example.com
 sending news-dee to dee@example.com
 ```
 
-Without `priority=None` a worker takes only priority 0, and the password mail stays
-where it is. The async queue's `worker()` has no such option; use
-`AsyncQueueFlowWorker(client, type="email", priority=None)` there.
+With `priority=2` a worker takes only the urgent ones. Keep some workers for them when the
+others are often busy for long.
 
 ## Many Flows at once
 

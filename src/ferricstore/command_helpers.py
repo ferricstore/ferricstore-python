@@ -21,6 +21,15 @@ def _append_flag(args: builtins.list[Any], name: str, enabled: bool) -> None:
         args.append(name)
 
 
+def _zadd_conditions(*, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) -> builtins.list[Any]:
+    args: builtins.list[Any] = []
+    for name, enabled in (("NX", nx), ("XX", xx), ("GT", gt), ("LT", lt), ("CH", ch)):
+        _append_flag(args, name, enabled)
+    if (nx and (xx or gt or lt)) or (gt and lt):
+        raise ValueError("ZADD takes nx, or xx, and one of gt and lt; not all of them together")
+    return args
+
+
 def _validate_mset_slots(keys: builtins.list[str | bytes]) -> None:
     if len(keys) < 2:
         return

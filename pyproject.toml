@@ -146,7 +146,6 @@ ignore = [
 "src/ferricstore/http_validation.py" = ["D101", "D102", "D103", "D105", "D107"]
 "src/ferricstore/lifecycle_core.py" = ["D101", "D102", "D103", "D105", "D107"]
 "src/ferricstore/metrics_response.py" = ["D101", "D102", "D103", "D105", "D107"]
-"src/ferricstore/mutation_core.py" = ["D101", "D102", "D103", "D105", "D107"]
 "src/ferricstore/protocol_command_schema.py" = ["D101", "D102", "D103", "D105", "D107"]
 "src/ferricstore/protocol_compact_budget.py" = ["D101", "D102", "D103", "D105", "D107"]
 "src/ferricstore/protocol_config.py" = ["D101", "D102", "D103", "D105", "D107"]

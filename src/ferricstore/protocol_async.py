@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import Any, cast
+from collections.abc import Callable
+from typing import Any
 
+from ferricstore.command_waits import request_timeout
 from ferricstore.errors import (
     FerricStoreError,
     InvalidCommandError,
@@ -67,6 +69,7 @@ from ferricstore.protocol_transport_commands import (
     compact_preferred_claim_request,
     prepare_adapter_protocol_command,
 )
+from ferricstore.protocol_waiting_lanes import select_lane
 
 
 class AsyncProtocolAdapter(
@@ -272,7 +275,7 @@ class AsyncProtocolAdapter(
             command.lane_id,
             command.payload,
             command.flags,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return self._response_value(response)
@@ -345,7 +348,7 @@ class AsyncProtocolAdapter(
             lane_id,
             command.payload,
             command.flags,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return self._response_value(response)
@@ -422,7 +425,7 @@ class AsyncProtocolAdapter(
             command.lane_id,
             command.payload,
             command.flags | _FLAG_TRACE,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return {"value": self._response_value(response), "trace": response.trace or {}}
@@ -507,7 +510,7 @@ class AsyncProtocolAdapter(
             lane_id,
             command.payload,
             command.flags | _FLAG_TRACE,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return {"value": self._response_value(response), "trace": response.trace or {}}
@@ -784,6 +787,7 @@ class AsyncProtocolAdapter(
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
         _skip_connect: bool = False,
     ) -> ProtocolResponse:
         request = self._request_without_timeout(
@@ -793,10 +797,10 @@ class AsyncProtocolAdapter(
             flags,
             exact_lane=exact_lane,
             expected_collection_items=expected_collection_items,
+            wait_s=wait_s,
             _skip_connect=_skip_connect,
         )
-        effective_timeout = self.timeout if timeout is _USE_ADAPTER_TIMEOUT else timeout
-        effective_timeout = cast(float | None, effective_timeout)
+        effective_timeout = request_timeout(self, timeout, wait_s)
         if effective_timeout is None:
             return await request
         try:
@@ -818,6 +822,7 @@ class AsyncProtocolAdapter(
         *,
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse:
         return await self._request(
             opcode,
@@ -827,6 +832,7 @@ class AsyncProtocolAdapter(
             timeout=timeout,
             exact_lane=True,
             expected_collection_items=expected_collection_items,
+            wait_s=wait_s,
         )
 
     async def _request_without_timeout(
@@ -838,6 +844,7 @@ class AsyncProtocolAdapter(
         *,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
         _skip_connect: bool = False,
     ) -> ProtocolResponse:
         if not _skip_connect and hasattr(self, "_connect_lock"):
@@ -845,12 +852,14 @@ class AsyncProtocolAdapter(
         loop = asyncio.get_running_loop()
         request_id: int | None = None
         future: asyncio.Future[ProtocolResponse] | None = None
+        give_back: Callable[[], None] | None = None
         try:
             async with self._write_lock:
                 payload, flags = compact_preferred_claim_request(self, opcode, payload, flags)
                 request_id = self._next_request_id()
-                if not exact_lane:
-                    lane_id = self._next_lane_id(lane_id)
+                lane_id, give_back = select_lane(
+                    self, lane_id, exact_lane=exact_lane, wait_s=wait_s
+                )
                 future = loop.create_future()
                 self._reserve_pending_request(request_id)
                 self._pending[request_id] = future
@@ -865,8 +874,9 @@ class AsyncProtocolAdapter(
                 if expected_collection_items is not None:
                     _response_item_count_map(self)[request_id] = expected_collection_items
                 trace_enabled = bool(flags & _FLAG_TRACE)
+                client_trace: dict[str, Any] = {}
                 if trace_enabled:
-                    self._pending_traces[request_id] = {}
+                    self._pending_traces[request_id] = client_trace
                 writer = getattr(self, "_writer", None)
                 try:
                     trace = await self._send(opcode, lane_id, request_id, payload, flags)
@@ -918,11 +928,11 @@ class AsyncProtocolAdapter(
                         message="protocol write failed",
                     ) from write_error
                 if trace_enabled and trace is not None:
-                    pending_trace = self._pending_traces.get(request_id)
-                    if pending_trace is not None:
-                        pending_trace.update(trace)
+                    client_trace.update(trace)
             return await future
         finally:
+            if give_back is not None and future is not None and not future.cancelled():
+                give_back()
             if request_id is not None:
                 self._pending.pop(request_id, None)
                 self._pending_traces.pop(request_id, None)

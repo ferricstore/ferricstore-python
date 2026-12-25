@@ -107,6 +107,12 @@ class FlowStatePolicy:
             partition. Left out, workers take as many at once as they can.
         retry: How to retry work that failed in this state. The type's own retry policy
             when left out.
+        retention_ttl_ms: How long to keep a Flow that ended from this state, in
+            milliseconds. The type's own when left out.
+        history_max_events: How many events of its history to keep.
+        max_running: At most this many Flows of the state run at once, over all workers and
+            partitions. A claim that asks for more than there is room for is refused as a
+            whole, so let workers claim one Flow at a time.
 
     Example:
         Charge one customer's payments in order, but send e-mails side by side:
@@ -125,10 +131,15 @@ class FlowStatePolicy:
 
     mode: FlowStateMode | str | None = None
     retry: RetryPolicy | None = None
+    retention_ttl_ms: int | None = None
+    history_max_events: int | None = None
+    max_running: int | None = None
 
     def __post_init__(self) -> None:
         """Refuse values that could not work, before anything is sent."""
         normalize_flow_state_mode(self.mode)
+        for name in ("retention_ttl_ms", "history_max_events", "max_running"):
+            validate_optional_positive_int(getattr(self, name), name=name)
 
     @classmethod
     def fifo(cls, *, retry: RetryPolicy | None = None) -> FlowStatePolicy:
@@ -1032,7 +1043,7 @@ class ClaimedFlow:
         fencing_token: A number that grows with every claim. Hand it to other systems
             that can refuse an older one.
         partition_key: The partition the server keeps it in.
-        type: Empty unless the claim returned whole records.
+        type: The type it was claimed as.
         state: Always ``"running"`` for a claimed Flow.
         run_state: The state it was claimed from. Only with ``include_state=True``.
         payload: The Flow's input, or ``None`` when it was left out.
@@ -1132,11 +1143,12 @@ class ClaimedFlow:
         )
 
     @classmethod
-    def from_compact_rows(cls, values: list[Any]) -> list[ClaimedFlow]:
+    def from_compact_rows(cls, values: list[Any], *, type: str = "") -> list[ClaimedFlow]:
         """Build jobs from all rows of an answer. The client does this; only tests need it.
 
         Args:
             values: The rows, each as in ``from_resp``.
+            type: The type that was claimed. The rows do not carry it.
 
         Example:
             >>> from ferricstore import ClaimedFlow
@@ -1189,6 +1201,7 @@ class ClaimedFlow:
                     partition_key=partition_key,
                     lease_token=lease_token,
                     fencing_token=raw_fencing if isinstance(raw_fencing, int) else int(raw_fencing),
+                    type=type,
                     run_state=run_state,
                     attributes=attributes,
                 )
@@ -1432,7 +1445,8 @@ class FlowRecord:
         partition_key: The partition the server keeps it in. For a Flow created without
             one this is a name the server made up.
         run_state: While a worker holds it: the state it was claimed from.
-        payload: Its input, when the call returns it: a claim does, ``get`` does not.
+        payload: Its input, when the call returns it: a claim does, and ``get`` with
+            ``payload=True``.
         lease_token: The token of the worker that holds it, else empty.
         fencing_token: A number that grows with every claim.
         version: How often it was changed.
@@ -1452,17 +1466,18 @@ class FlowRecord:
         value_missing: The values you asked for that are not there. The current servers
             send nothing here: look for the name in ``values``.
         max_active_ms: How long it may take in all, from when it was created.
-        result: What it was completed with, when the call returns it.
-        error: What it failed with, when the call returns it.
+        result: What it was completed with. Only ``get`` with ``payload=True`` returns it.
+        error: What it failed with. Only ``get`` with ``payload=True`` returns it. An error
+            the server made itself is a dict with a ``reason``.
         raw: The server's whole answer with ``bytes`` keys. Fields without an attribute
-            of their own are only here, such as ``raw[b"attempts"]``,
-            ``raw[b"next_run_at_ms"]`` and ``raw[b"result_ref"]``.
+            of their own are only here, such as ``raw[b"priority"]`` and
+            ``raw[b"lease_deadline_ms"]``.
 
     Example:
         >>> client.create("order-1", type="order", attributes={"region": "eu"})
         b'OK'
         >>> flow = client.get("order-1")
-        >>> flow.state, flow.attributes["region"], flow.raw[b"attempts"]
+        >>> flow.state, flow.attributes["region"], flow.attempts
         ('queued', 'eu', 0)
     """
 
@@ -1505,6 +1520,60 @@ class FlowRecord:
     def releases(self) -> int:
         """How often workers handed the Flow back with ``release`` since it last moved on."""
         return _optional_int(_get(self.raw or {}, "releases")) or 0
+
+    @property
+    def attempts(self) -> int:
+        """How often a try has failed in the state it is in."""
+        return _optional_int(_get(self.raw or {}, "attempts")) or 0
+
+    @property
+    def created_at_ms(self) -> int | None:
+        """When it was created, in milliseconds since 1970."""
+        return _optional_int(_get(self.raw or {}, "created_at_ms"))
+
+    @property
+    def updated_at_ms(self) -> int | None:
+        """When it last changed, in milliseconds since 1970."""
+        return _optional_int(_get(self.raw or {}, "updated_at_ms"))
+
+    @property
+    def next_run_at_ms(self) -> int | None:
+        """When a worker may claim it next. ``None`` while it runs and once it has ended."""
+        return _optional_int(_get(self.raw or {}, "next_run_at_ms"))
+
+    @property
+    def result_ref(self) -> str | None:
+        """Where the server keeps the result: give it to ``value_mget``, or read the Flow with
+        ``get(..., payload=True)``.
+        """
+        return _optional_str(_get(self.raw or {}, "result_ref"))
+
+    @property
+    def error_ref(self) -> str | None:
+        """Where the server keeps the error: give it to ``value_mget``, or read the Flow with
+        ``get(..., payload=True)``.
+        """
+        return _optional_str(_get(self.raw or {}, "error_ref"))
+
+    @property
+    def result_size(self) -> int | None:
+        """The result's size in bytes, or ``None`` when the call did not return it."""
+        return _optional_int(_get(self.raw or {}, "result_size"))
+
+    @property
+    def result_omitted(self) -> bool:
+        """Whether the server left the result out because it was too large."""
+        return _get(self.raw or {}, "result_omitted") in (True, "true", b"true")
+
+    @property
+    def error_size(self) -> int | None:
+        """The error's size in bytes, or ``None`` when the call did not return it."""
+        return _optional_int(_get(self.raw or {}, "error_size"))
+
+    @property
+    def error_omitted(self) -> bool:
+        """Whether the server left the error out because it was too large."""
+        return _get(self.raw or {}, "error_omitted") in (True, "true", b"true")
 
     @property
     def payload_ref(self) -> str | None:

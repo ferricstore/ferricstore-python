@@ -19,6 +19,7 @@ from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
 from ferricstore.mutation_core import JobMutation
+from ferricstore.policy_args import merge_state_policies
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -39,6 +40,7 @@ from ferricstore.types import (
 from ferricstore.worker_core import (
     validate_many_result,
 )
+from ferricstore.worker_recovery import from_handler
 from ferricstore.workflow_applied import AppliedWorkflowStep, parked_step
 from ferricstore.workflow_execution import (
     apply_uniform_batch,
@@ -65,12 +67,16 @@ from ferricstore.workflow_types import (
     Retry,
     StateConfig,
     Transition,
+    _HandlerT,
     complete,
     state,
 )
 
 if TYPE_CHECKING:
     from ferricstore.workflow_worker import WorkflowWorker
+
+
+_DEFAULT_LEASE_MS = 30_000
 
 
 class Workflow(_WorkflowProducerMixin):
@@ -232,6 +238,10 @@ class Workflow(_WorkflowProducerMixin):
         *,
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
+        states: Mapping[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -247,6 +257,14 @@ class Workflow(_WorkflowProducerMixin):
             retry_policy: How to retry failed work of this workflow. The workflow's own
                 ``retry_policy`` when left out.
             retry: The same thing under a shorter name. Give only one of the two.
+            states: Settings for single states that ``@workflow.state`` does not take, such as
+                ``FlowStatePolicy(max_running=5)``. They are added to those of the decorator.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created.
                 ``"infinity"`` never gives up.
@@ -285,8 +303,11 @@ class Workflow(_WorkflowProducerMixin):
             retry_policy=retry_policy,
             retry=retry,
             default_retry=self.retry_policy,
-            states=state_policies,
+            states=merge_state_policies(state_policies, states),
             include_states=True,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
@@ -456,7 +477,7 @@ class Workflow(_WorkflowProducerMixin):
                 worker=worker,
                 partition_key=partition_key,
                 partition_keys=partition_keys,
-                lease_ms=config.lease_ms,
+                lease_ms=self.lease_ms(state_name),
                 limit=limit,
                 priority=priority,
                 reclaim_expired=reclaim_expired,
@@ -476,7 +497,7 @@ class Workflow(_WorkflowProducerMixin):
                 worker=worker,
                 partition_key=partition_key,
                 partition_keys=partition_keys,
-                lease_ms=config.lease_ms,
+                lease_ms=self.lease_ms(state_name),
                 limit=limit,
                 priority=priority,
                 reclaim_expired=reclaim_expired,
@@ -744,17 +765,19 @@ class Workflow(_WorkflowProducerMixin):
         """
         return cast(int, handle_claimed_jobs(self, state_name, jobs, materialize=False))
 
-    def get(self, id: str, *, partition_key: str | bytes | None = None) -> FlowRecord | None:
+    def get(
+        self, id: str, *, partition_key: str | bytes | None = None, payload: bool = False
+    ) -> FlowRecord | None:
         """Read one Flow of this workflow.
 
         Args:
             id: The Flow's id.
             partition_key: The partition it was created with. Leave it out for a Flow
                 created without one.
+            payload: ``True`` adds the payload, the result and the error.
 
         Returns:
-            The :class:`FlowRecord`, or ``None`` when there is no such Flow. The payload is not
-            in it: read ``value_mget([flow.raw["payload_ref"]])``.
+            The :class:`FlowRecord`, or ``None`` when there is no such Flow.
 
         Example:
             >>> from ferricstore import WorkflowClient
@@ -767,7 +790,7 @@ class Workflow(_WorkflowProducerMixin):
             >>> notify.get("notify-1").state
             'send'
         """
-        return self.client.get(id, partition_key=partition_key)
+        return self.client.get(id, partition_key=partition_key, payload=payload)
 
     def history(self, id: str, **kwargs: Any) -> builtins.list[Any]:
         """Read what happened to one Flow, oldest first.
@@ -892,8 +915,9 @@ class Workflow(_WorkflowProducerMixin):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -935,8 +959,9 @@ class Workflow(_WorkflowProducerMixin):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -978,8 +1003,9 @@ class Workflow(_WorkflowProducerMixin):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -1434,7 +1460,7 @@ class Workflow(_WorkflowProducerMixin):
     ) -> Outcome:
         config = self._states[state_name]
         if config.on_error == "raise":
-            raise exc
+            raise from_handler(exc)
         if config.on_error == "fail":
             return Fail(error=str(exc))
         return Retry(error=str(exc))
@@ -1518,6 +1544,31 @@ class Workflow(_WorkflowProducerMixin):
                 states[config.name] = config
                 handlers[config.name] = member
         return states, handlers
+
+    def lease_ms(self, state_name: str) -> int:
+        """Tell how long a worker holds a Flow of a state, in milliseconds.
+
+        The state's own ``lease_ms`` counts first, then the ``worker_config``'s, then
+        30 seconds.
+
+        Args:
+            state_name: The state. It must have a handler.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> videos = WorkflowClient(client).workflow(type="video", initial_state="encode")
+            >>> @videos.state("encode", lease_ms=60_000)
+            ... def encode(ctx):
+            ...     return "done"
+            >>> videos.lease_ms("encode")
+            60000
+        """
+        config = self.worker_config
+        return (
+            self._states[state_name].lease_ms
+            or (config.lease_ms if config is not None else None)
+            or _DEFAULT_LEASE_MS
+        )
 
     def _handler_for(self, state_name: str) -> Handler:
         handler = self._handlers.get(state_name)
@@ -1662,7 +1713,7 @@ class FlowWorkflow(Workflow):
         name: str,
         *,
         mode: FlowStateMode | str | None = None,
-        lease_ms: int = 30_000,
+        lease_ms: int | None = None,
         claim_payload: bool = True,
         claim_record: bool = True,
         claim_values: builtins.list[str] | None = None,
@@ -1673,7 +1724,7 @@ class FlowWorkflow(Workflow):
         retry: RetryPolicy | None = None,
         return_record: bool = False,
         budget: BudgetPolicy | None = None,
-    ) -> Callable[[Handler], Handler]:
+    ) -> Callable[[_HandlerT], _HandlerT]:
         """Make a function the handler of a state. Use it as a decorator.
 
         Args:
@@ -1681,9 +1732,9 @@ class FlowWorkflow(Workflow):
             mode: ``"fifo"`` works the Flows of a partition one after the other, for example
                 the events of one customer. ``"parallel"`` is the default. The server gets
                 it with ``install_policy``.
-            lease_ms: How long a worker holds a Flow, in milliseconds. Choose longer than
-                the handler usually takes: when it runs out, another worker starts the same
-                work.
+            lease_ms: How long a worker holds a Flow, in milliseconds. It renews the lease
+                while the handler runs, so this is how soon another worker takes over after
+                a crash. The ``worker_config`` decides when left out, else 30 seconds.
             claim_payload: ``False`` leaves the payload out, when the handler does not need
                 it.
             claim_record: ``False`` gives the handler a :class:`ClaimedFlow` instead of the
@@ -1724,7 +1775,7 @@ class FlowWorkflow(Workflow):
             1
         """
 
-        def decorate(fn: Handler) -> Handler:
+        def decorate(fn: _HandlerT) -> _HandlerT:
             if name in self._states:
                 raise ValueError(f"duplicate workflow state: {name!r}")
             handler = state(
@@ -1763,7 +1814,7 @@ class FlowWorkflow(Workflow):
         self,
         name: str,
         **kwargs: Any,
-    ) -> Callable[[Handler], Handler]:
+    ) -> Callable[[_HandlerT], _HandlerT]:
         """The same as ``state``.
 
         Args:
@@ -1800,9 +1851,7 @@ class FlowWorkflow(Workflow):
                 ``"infinity"``.
             **attrs: The facts named in ``partition_by``, and anything else
                 ``FlowClient.enqueue`` takes, such as ``partition_key``, ``run_at_ms``,
-                ``priority`` or ``attributes``. A worker takes a ``priority`` of 1 or 2 only
-                when it was made with ``worker(priority=None)``. For a parent or a
-                ``correlation_id`` use ``create``.
+                ``priority``, ``attributes`` or ``correlation_id``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.

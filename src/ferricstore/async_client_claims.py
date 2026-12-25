@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Sequence
+from functools import partial
 from typing import Any, cast
 
 from ferricstore.async_client_state import _AsyncClientMixinBase
@@ -15,8 +16,7 @@ from ferricstore.client_claim_options import (
     _resolve_include_record,
 )
 from ferricstore.client_helpers import (
-    _append,
-    _now_ms,
+    _extend_lease_command_args,
 )
 from ferricstore.errors import FerricStoreError
 from ferricstore.omitted_payloads import fill_omitted_payloads, omitted_payload_read
@@ -64,8 +64,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 credit is one Flow.
             max_batch: At most this many Flows in one ``recv``.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
-                from. Give ``include_attributes=True`` with it: this release cannot read what
-                the server sends for the state alone, and the connection closes.
+                from.
             include_attributes: ``True`` asks for the attributes too. ferricstore2 up to
                 0.2.13 sends them empty: read them with ``get``.
             state: Only Flows that wait in this state. Every state when left out. With
@@ -139,7 +138,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 prefer_partitions=prefer_partitions,
                 prefer_window_ms=prefer_window_ms,
                 priority=priority,
-                decoder=ClaimedFlow.from_compact_rows,
+                decoder=partial(ClaimedFlow.from_compact_rows, type=type),
             ),
         )
 
@@ -199,7 +198,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             limit: At most this many Flows, up to 10,000.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -289,7 +288,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             return await self._fill_omitted_payloads(
                 self._records(response), payload=payload, payload_max_bytes=payload_max_bytes
             )
-        return ClaimedFlow.from_compact_rows(response)
+        return ClaimedFlow.from_compact_rows(response, type=type)
 
     async def _fill_omitted_payloads(
         self,
@@ -325,7 +324,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -355,9 +354,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -485,7 +484,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             limit: At most this many Flows, up to 10,000.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             include_record: ``False`` returns small :class:`ClaimedFlow` rows in place of
                 whole records.
@@ -551,7 +550,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             return await self._fill_omitted_payloads(
                 self._records(response), payload=payload, payload_max_bytes=payload_max_bytes
             )
-        return ClaimedFlow.from_compact_rows(response)
+        return ClaimedFlow.from_compact_rows(response, type=type)
 
     async def extend_lease(
         self,
@@ -567,7 +566,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
 
         Call it now and then during long work, such as every 10 seconds with a lease of
         30. A short lease then finds a crash quickly, and long work still finishes. The
-        SDK's workers do this only when you ask them to.
+        SDK's workers do this by themselves; call it for Flows that you claimed yourself.
 
         Args:
             id: The Flow's id.
@@ -575,7 +574,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             fencing_token: The fencing token the claim gave you.
             lease_ms: Hold it for this many milliseconds from now.
             partition_key: The Flow's partition: ``job.partition_key`` from the claim.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -601,17 +600,13 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             >>> held.lease_token == job.lease_token
             True
         """
-        args: builtins.list[Any] = [
-            "FLOW.EXTEND_LEASE",
+        args = _extend_lease_command_args(
             id,
             lease_token,
-            "FENCING",
-            fencing_token,
-            "LEASE_MS",
-            lease_ms,
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
-        ]
-        _append(args, "PARTITION", partition_key)
+            fencing_token=fencing_token,
+            lease_ms=lease_ms,
+            partition_key=partition_key,
+            now_ms=now_ms,
+        )
         response = await self.executor.execute_command(*args)
         return await self._record_or_get(response, id, partition_key)

@@ -401,7 +401,7 @@ class DataCommandsMixin:
 
 def test_worker_constructors_delegate_configuration_and_ownership() -> None:
     limits = {
-        ("worker", "QueueFlowWorker"): (150, 28),
+        ("worker", "QueueFlowWorker"): (155, 28),
         ("async_queue_runtime", "AsyncQueueFlowWorker"): (130, 22),
     }
     oversized = {

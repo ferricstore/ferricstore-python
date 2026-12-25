@@ -8,8 +8,9 @@ import threading
 import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from ferricstore.command_waits import request_timeout, timeout_with_wait
 from ferricstore.errors import FerricStoreError
 from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
@@ -60,6 +61,7 @@ from ferricstore.protocol_responses import (
 from ferricstore.protocol_retry import request_may_mutate, request_outcome_error
 from ferricstore.protocol_sync_state import _SyncProtocolStateMixin
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
+from ferricstore.protocol_waiting_lanes import select_lane
 
 
 class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
@@ -372,11 +374,11 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse:
         trace_enabled = bool(flags & _FLAG_TRACE)
         request_started_ns = time.perf_counter_ns() if trace_enabled else 0
-        effective_timeout = self.timeout if timeout is _USE_ADAPTER_TIMEOUT else timeout
-        effective_timeout = cast(float | None, effective_timeout)
+        effective_timeout = request_timeout(self, timeout, wait_s)
         deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
         parent_deadline = _sync_adapter_deadline(self)
         if parent_deadline is not None:
@@ -391,6 +393,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
                 flags,
                 exact_lane=exact_lane,
                 expected_collection_items=expected_collection_items,
+                wait_s=wait_s,
                 _deadline=deadline,
                 _expire_at_adapter_timeout=False,
             )
@@ -428,6 +431,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         *,
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse:
         return self._request(
             opcode,
@@ -437,6 +441,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             timeout=timeout,
             exact_lane=True,
             expected_collection_items=expected_collection_items,
+            wait_s=wait_s,
         )
 
     def _submit_request(
@@ -448,6 +453,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         *,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
         _deadline: float | None = None,
         _expire_at_adapter_timeout: bool = True,
     ) -> tuple[int, Future[ProtocolResponse]]:
@@ -474,9 +480,10 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             lock_acquired_ns = time.perf_counter_ns() if trace_enabled else 0
             payload, flags = compact_preferred_claim_request(self, opcode, payload, flags)
             request_id = self._next_request_id()
-            if not exact_lane:
-                lane_id = self._next_lane_id(lane_id)
+            lane_id, give_back = select_lane(self, lane_id, exact_lane=exact_lane, wait_s=wait_s)
             future: Future[ProtocolResponse] = Future()
+            if give_back is not None:
+                future.add_done_callback(lambda _future: give_back())
             if expected_collection_items is None:
                 expected_collection_items = _expected_payload_collection_items(opcode, payload)
             client_trace: dict[str, Any] | None = None
@@ -484,7 +491,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
                 client_trace = {
                     "request_lock_wait_us": (lock_acquired_ns - submit_started_ns) // 1000
                 }
-            response_timeout: float | None = getattr(self, "timeout", None)
+            response_timeout = timeout_with_wait(getattr(self, "timeout", None), wait_s)
             self._register_pending_request(
                 request_id,
                 future,
@@ -537,7 +544,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         flags: int = 0,
         *,
         expected_collection_items: int | None = None,
-        _expire_at_adapter_timeout: bool = True,
+        wait_s: float = 0.0,
     ) -> tuple[int, Future[ProtocolResponse]]:
         return self._submit_request(
             opcode,
@@ -546,7 +553,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             flags,
             exact_lane=True,
             expected_collection_items=expected_collection_items,
-            _expire_at_adapter_timeout=_expire_at_adapter_timeout,
+            wait_s=wait_s,
         )
 
     def _reader_loop(self, sock: socket.socket | ssl.SSLSocket | None = None) -> None:

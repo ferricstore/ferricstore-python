@@ -6,10 +6,12 @@ import builtins
 import inspect
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import Any, cast
 
 from ferricstore.async_client_state import _AsyncClientMixinBase
 from ferricstore.batch_core import (
+    refused_batch_results,
     require_batch_items,
 )
 from ferricstore.client_claim_options import _claim_due_command_args
@@ -57,7 +59,7 @@ from ferricstore.types import (
     FencedItem,
     FlowRecord,
 )
-from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_core import claims_after_completion, validate_many_result
 
 
 class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
@@ -115,7 +117,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state it goes to.
             run_at_ms: Not to be claimed in the new state before this time, in
                 milliseconds since 1970.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             priority: A new priority, 0, 1 or 2.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
@@ -222,7 +224,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             attributes_merge: Attributes to set. The others stay as they are.
             attributes_delete: Names of attributes to take away.
             state_meta: Facts about the step it goes to.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             worker: A new owner's name.
             return_job: ``True`` returns a small :class:`ClaimedFlow`, without
@@ -305,7 +307,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             to_state: The next step. After a crash the Flow waits there, so some worker
                 must know how to go on from it.
             lease_ms: Hold it for this many milliseconds from now.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -397,7 +399,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
                 there, so some worker must know how to go on from it.
             lease_ms: Hold the Flow for this many milliseconds, from the start of the
                 step and again from its end. Choose longer than ``run`` takes.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -502,7 +504,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
     async def complete_many(
         self,
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         *,
         result: Any = None,
         payload: Any = None,
@@ -551,7 +553,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -621,7 +623,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
                 worked.
 
         Returns:
-            A list in the order of ``jobs``: ``b"OK"`` or ``b"ok"``, or ``[b"error",
+            A list in the order of ``jobs``: ``b"OK"``, or ``[b"error",
             reason]`` for one that was refused, for example because its lease ran out. A
             refused one does not raise. ``[]`` when ``jobs`` is empty.
 
@@ -671,7 +673,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         claim_now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -709,8 +711,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.
@@ -724,8 +726,11 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             include_attributes: ``False`` leaves the attributes out, to save bytes.
 
         Returns:
-            The new claims, empty when nothing is due. It does not say which Flows were
-            refused: use ``complete_jobs`` and ``claim_flows`` when you must know.
+            The new claims, empty when nothing is due.
+
+        Raises:
+            FerricStoreError: A Flow could not be completed. Its ``results`` say what became
+                of each, and its ``claimed`` has the new claims: do not lose them.
 
         Example:
             >>> from ferricstore import CreateItem
@@ -791,18 +796,13 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             include_state=include_state,
             include_attributes=include_attributes,
         )
-        responses = await self._execute_command_batch([tuple(complete_args), tuple(claim_args)])
-        if len(responses) != 2:
-            raise FerricStoreError(
-                "complete-and-claim batch returned invalid response cardinality",
-                raw=responses,
-            )
-        validate_many_result(
-            responses[0],
-            len(jobs),
-            operation="FLOW.COMPLETE_MANY",
+        try:
+            answers = await self._execute_command_batch([tuple(complete_args), tuple(claim_args)])
+        except FerricStoreError as error:
+            answers = refused_batch_results(error, 2)
+        return claims_after_completion(
+            answers, len(jobs), partial(ClaimedFlow.from_compact_rows, type=type)
         )
-        return ClaimedFlow.from_compact_rows(responses[1])
 
     async def complete_jobs_and_claim_jobs(
         self,
@@ -894,7 +894,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state it ends in.
             ttl_ms: Keep it for this many milliseconds from now, in place of its
                 retention.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -908,8 +908,6 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             FerricStoreError: The Flow has already ended.
 
         Example:
-            ``get`` does not carry the result. Read it by its reference:
-
             >>> await client.create("order-3", type="shop")
             b'OK'
             >>> [job] = await client.claim_flows("shop", worker="shipper-1")
@@ -921,9 +919,9 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             ...     result="track 9Z",
             ... )
             b'OK'
-            >>> flow = await client.get("order-3")
-            >>> flow.state, await client.value_mget([flow.raw[b"result_ref"]])
-            ('completed', [b'track 9Z'])
+            >>> flow = await client.get("order-3", payload=True)
+            >>> flow.state, flow.result
+            ('completed', b'track 9Z')
         """
         args = _complete_command_args(
             self.codec,
@@ -1045,7 +1043,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Example:
             >>> from ferricstore import CreateItem
-            >>> from ferricstore.mutation_core import JobMutation, MutationKind
+            >>> from ferricstore import JobMutation, MutationKind
             >>> await client.enqueue_many(
             ...     [CreateItem("call-1"), CreateItem("call-2")], type="webhook"
             ... )
@@ -1061,9 +1059,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         """
         if not mutations:
             return []
-        batch_now_ms = now_ms if now_ms is not None else _now_ms()
         commands = [
-            tuple(_job_mutation_command_args(self.codec, mutation, now_ms=batch_now_ms))
+            tuple(_job_mutation_command_args(self.codec, mutation, now_ms=now_ms))
             for mutation in mutations
         ]
         responses = await self._execute_command_batch(commands)
@@ -1093,7 +1090,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         priority: int | None = None,
         independent: bool | None = None,
     ) -> builtins.list[FlowRecord] | Any:
-        """Move many claimed Flows to their next state in one request.
+        """Move many Flows to another state in one request, claimed or waiting.
 
         Args:
             partition_key: The partition all of them are in, or ``None`` to use each
@@ -1101,9 +1098,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             from_state: The state they must be in now: ``"running"`` for Flows you
                 claimed.
             to_state: The state they go to. Not ``"running"``, and not an end.
-            items: The Flows, each with its ``lease_token`` and ``fencing_token``. This
-                client sends no Flow without a lease token; to move Flows that wait use
-                ``signal``.
+            items: The Flows, each with its ``fencing_token``, and with its
+                ``lease_token`` when you claimed it. A Flow that waits has none.
             payload: A new payload for all of them, run through the client's codec.
             values: Named values to store with the Flow in the same write, run through the
                 client's codec.
@@ -1125,7 +1121,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -1133,7 +1129,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             FlowWrongStateError: A Flow is not in ``from_state``.
             StaleLeaseError: You no longer hold the Flow: the lease ran out and another
                 worker has it, or finished it. Stop, and do not repeat the work.
-            ValueError: An item has no ``lease_token``, or not the right partition.
+            ValueError: An item of ``"running"`` Flows has no ``lease_token``, or an item is
+                of another partition.
 
         Example:
             >>> from ferricstore import CreateItem, FencedItem
@@ -1182,6 +1179,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             items,
             "FLOW.TRANSITION_MANY",
             include_lease=True,
+            lease_needed=from_state == "running",
         )
         return self._records_or_response(await self.executor.execute_command(*args))
 
@@ -1233,7 +1231,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state it goes back to.
             run_at_ms: Try again at this time, in milliseconds since 1970, in place of
                 the policy's wait.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -1258,7 +1256,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             ...     error="503 from mail server",
             ...     return_record=True,
             ... )
-            >>> flow.state, flow.raw[b"attempts"]
+            >>> flow.state, flow.attempts
             ('queued', 1)
         """
         args = _retry_command_args(
@@ -1287,7 +1285,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
     async def retry_many(
         self,
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         *,
         error: Any = None,
         payload: Any = None,
@@ -1332,7 +1330,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -1421,7 +1419,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state it ends in.
             ttl_ms: Keep it for this many milliseconds from now, in place of its
                 retention.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -1445,7 +1443,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             ...     error="not an image",
             ...     return_record=True,
             ... )
-            >>> flow.state, await client.value_mget([flow.raw[b"error_ref"]])
+            >>> flow.state, await client.value_mget([flow.error_ref])
             ('failed', [b'not an image'])
         """
         args = _fail_command_args(
@@ -1474,7 +1472,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
     async def fail_many(
         self,
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         *,
         error: Any = None,
         payload: Any = None,
@@ -1516,7 +1514,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -1606,7 +1604,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state it ends in.
             ttl_ms: Keep it for this many milliseconds from now, in place of its
                 retention.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -1634,9 +1632,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             id,
             "FENCING",
             fencing_token,
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
         ]
+        _append(args, "NOW", now_ms)
         _append(args, "LEASE_TOKEN", lease_token)
         _append(args, "PARTITION", partition_key)
         _append(args, "REASON", self.codec.encode(reason) if reason is not None else None)
@@ -1698,7 +1695,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -1768,7 +1765,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             expect_state: Only when it is in this state now, such as ``"failed"``.
             run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
             reason: Why, run through the client's codec. Kept in the history.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -1800,9 +1797,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             id,
             "TO_EVENT",
             to_event,
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
         ]
+        _append(args, "NOW", now_ms)
         _append(args, "PARTITION", partition_key)
         _append(args, "EXPECT_STATE", expect_state)
         _append(args, "RUN_AT", run_at_ms)

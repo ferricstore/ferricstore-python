@@ -11,7 +11,6 @@ from ferricstore.client_helpers import (
     _append_bool,
     _append_named_values,
     _append_priority,
-    _now_ms,
 )
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.model_core import _normalize_ref_meta
@@ -47,7 +46,7 @@ class _ClientValuesMixin(_ClientMixinBase):
             override: ``True`` replaces a value that is there under that name.
             ttl_ms: Remove a shared value after this many milliseconds. It is kept when
                 left out. Not for a named value, which goes when its Flow goes.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -76,9 +75,8 @@ class _ClientValuesMixin(_ClientMixinBase):
         args: builtins.list[Any] = [
             "FLOW.VALUE.PUT",
             self.codec.encode(value),
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
         ]
+        _append(args, "NOW", now_ms)
         _append(args, "PARTITION", partition_key)
         _append(args, "OWNER_FLOW_ID", owner_flow_id)
         _append(args, "NAME", name)
@@ -167,7 +165,7 @@ class _ClientValuesMixin(_ClientMixinBase):
             transition_to: Move it to this state. Needs ``if_state``.
             run_at_ms: With a move: not to be claimed before this time, in milliseconds
                 since 1970.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             priority: With a move: the new priority, 0, 1 or 2.
             values: Named values to leave with the Flow, run through the client's codec.
@@ -212,7 +210,7 @@ class _ClientValuesMixin(_ClientMixinBase):
             _append(args, "IF_STATE", if_state)
         _append(args, "TRANSITION_TO", transition_to)
         _append(args, "RUN_AT", run_at_ms)
-        _append(args, "NOW", now_ms if now_ms is not None else _now_ms())
+        _append(args, "NOW", now_ms)
         _append_priority(args, priority)
         _append_named_values(
             args,

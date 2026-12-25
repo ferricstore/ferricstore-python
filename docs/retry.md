@@ -94,7 +94,7 @@ for card in ("4242", "4000", "5555"):
 payments.worker(states=["charge"], block_ms=1_000).run_once()
 for card in ("4242", "4000", "5555"):
     flow = flows.get(f"pay-{card}")
-    print(card, flow.state, "attempts:", flow.raw[b"attempts"])
+    print(card, flow.state, "attempts:", flow.attempts)
 ```
 
 ```text
@@ -180,9 +180,8 @@ def import_file(job):
 
 fragile.worker(block_ms=1_000).run_once(import_file)
 
-flow = client.get("import-9")
-[error] = client.value_mget([flow.raw[b"error_ref"]])
-print(flow.state, "-", error.decode())
+flow = client.get("import-9", payload=True)
+print(flow.state, "-", flow.error.decode())
 ```
 
 ```text
@@ -228,15 +227,18 @@ Every error is a `FerricStoreError`, so you can catch that one. These tell you m
 | `FlowAlreadyExistsError` | There is a Flow with this id. | In a producer that repeats its calls, use `idempotent=True`. |
 | `FlowNotFoundError` | There is no such Flow. | Give the `partition_key` it was created with. It may also have ended more than 7 days ago. |
 | `FlowWrongStateError` | It is not in the state you said. | Read it again: somebody moved it. |
-| `StaleLeaseError` | You no longer hold it: the lease ran out and another worker has it. | Stop, and do not repeat the work. Take a longer lease, or extend it. |
+| `StaleLeaseError` | You no longer hold it: the lease ran out and another worker has it. | Stop, and do not repeat the work. In a worker this is counted as `lost`. |
+| `TransactionAbortedError` | A key that the [transaction](key-value.md) watches changed, so nothing was done. | Read again and repeat the block. |
+| `GovernanceError` | A budget, a limit or an effect policy said no. | `error.reason` says which: see [Governance](governance.md#when-the-answer-is-no). |
+| `LockNotOwnedError` | Somebody else holds the [lock](key-value.md) now. | Stop what the lock protects. |
+| `InvalidCommandError` | The call was written wrong. Nothing was sent. | Correct it: the same call never works. |
 | `OverloadedError` | The server is too busy, and did not do it. | The SDK has waited and tried again already. Send less. |
 | `RequestOutcomeUnknownError` | The connection was lost before the answer came. | The server may have done it or not. Read the Flow, or repeat with `idempotent=True`. |
 | `FlowQueryError` | A query was refused. | `str(error)` says where and why. See [Queries](queries.md). |
 
-A handler need not catch these. But they also end a worker: `run()` stops with a
-`StaleLeaseError` when a handler took longer than its lease, and with
-`RequestOutcomeUnknownError` when the connection is lost. Start it again then, as
-[Production](production.md#keep-workers-running) shows.
+A handler need not catch these, and most do not end a worker: a Flow that another worker took
+is counted as `lost`, and a worker that loses the server asks again until it is back.
+[Production](production.md#keep-workers-running) says what does end one.
 
 ## Next
 

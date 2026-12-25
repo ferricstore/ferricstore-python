@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
-from ferricstore.batch_core import is_pipeline_status_batch
-from ferricstore.errors import FerricStoreError, OverloadedError, classify_server_error
+from ferricstore.batch_core import batch_results, is_pipeline_status_batch
+from ferricstore.errors import (
+    FerricStoreError,
+    OverloadedError,
+    RequestOutcomeUnknownError,
+    classify_server_error,
+)
 from ferricstore.protocol_common import _error_message, _map_get, _optional_text
 from ferricstore.protocol_constants import (
     _KNOWN_RESPONSE_STATUSES,
@@ -86,6 +92,20 @@ def _batch_item_value(item: Any) -> Any:
     )
 
 
+def _batch_answers(
+    items: list[Any],
+    item_value: Callable[[Any], Any] = _batch_item_value,
+) -> list[Any]:
+    """Every item's value, or the error it was refused with."""
+    answers: list[Any] = []
+    for item in items:
+        try:
+            answers.append(item_value(item))
+        except FerricStoreError as error:
+            answers.append(error)
+    return answers
+
+
 def _retry_after_ms(value: Any) -> int | None:
     raw = _map_get(value, "retry_after_ms") if isinstance(value, dict) else None
     if raw is None:
@@ -106,12 +126,29 @@ def _pipeline_pair_list(value: list[Any]) -> bool:
 
 def _flow_many_group_values(value: Any, expected_count: int) -> list[Any]:
     if _ok_scalar(value):
-        return [value] * expected_count
+        return [b"OK"] * expected_count
     if not isinstance(value, list) or len(value) != expected_count:
         raise FerricStoreError("protocol Flow many returned invalid result", raw=value)
     if _pipeline_pair_list(value):
-        return [_batch_item_value(item) for item in value]
+        return batch_results(_batch_answers(value))
     return value
+
+
+def _flow_many_group_answers(
+    response: ProtocolResponse,
+    response_value: Callable[[ProtocolResponse], Any],
+    expected_count: int,
+) -> list[Any]:
+    """What became of each Flow of one many command, a refusal as its error.
+
+    A command that was refused as a whole refused each of its Flows.
+    """
+    try:
+        return _flow_many_group_values(response_value(response), expected_count)
+    except RequestOutcomeUnknownError:
+        raise
+    except FerricStoreError as error:
+        return [error] * expected_count if error.results is None else error.results
 
 
 def _ok_scalar(value: Any) -> bool:
@@ -137,7 +174,9 @@ def _status_text(value: Any) -> str | None:
 
 
 __all__ = [
+    "_batch_answers",
     "_batch_item_value",
+    "_flow_many_group_answers",
     "_flow_many_group_values",
     "_ok_scalar",
     "_pipeline_pair_list",

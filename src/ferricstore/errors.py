@@ -8,6 +8,35 @@ from typing import Any, TypedDict
 _MAX_RETRY_AFTER_MS = 2**64 - 1
 
 
+_GOVERNANCE_REASONS: dict[Any, str] = {
+    "GOVERNANCE_APPROVAL_REQUIRED": "approval_required",
+    "GOVERNANCE_BUDGET_EXHAUSTED": "budget_exhausted",
+    "GOVERNANCE_CIRCUIT_OPEN": "circuit_open",
+    "GOVERNANCE_EFFECT_DENIED": "effect_denied",
+    "GOVERNANCE_LIMIT_EXCEEDED": "limit_exhausted",
+    "GOVERNANCE_UNAVAILABLE": "governance_unavailable",
+}
+
+#: These say "not found" or "already exists" too, but of something else than a Flow.
+_NOT_ABOUT_FLOWS = re.compile(
+    r"^(?:err )?(?:topk|cms|tdigest|bf|cf|bloom|busygroup|distlock|user|command|query index)\b"
+)
+
+
+def refusal_field(raw: Any, name: str) -> Any:
+    """Read one field of what the server sent with a refusal. ``None`` when it is not there."""
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        raw = raw[1]
+    for inner in ("error", "value"):
+        nested = raw.get(inner, raw.get(inner.encode())) if isinstance(raw, dict) else None
+        if isinstance(nested, dict):
+            raw = nested
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get(name, raw.get(name.encode()))
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+
+
 def _optional_retry_after_ms(value: object) -> int | None:
     if type(value) is not int or not 0 <= value <= _MAX_RETRY_AFTER_MS:
         return None
@@ -37,13 +66,17 @@ class FerricStoreError(RuntimeError):
         code: A short, stable name for the kind of error, for logs and metrics.
         message: The server's text. It may change between releases: decide by the class,
             not by the text.
-        raw: What the server sent. A governance refusal has its reason in
-            ``raw[b"code"]``.
+        raw: What the server sent.
         retryable: ``True`` when a later try may work, ``None`` when the server did not
             say.
         safe_to_retry: ``True`` when nothing was done, so that sending the same request
             again cannot do it twice.
         retry_after_ms: How long to wait before that, in milliseconds.
+        results: Only after a batch: what became of each item, in the order you sent them. An
+            item that was refused has its error in the list, and the others were carried out.
+            ``None`` when nothing is known about the items.
+        claimed: Only after ``complete_flows_and_claim_flows``: the new claims, when only the
+            completion was refused. They are yours, so work on them or give them back.
 
     Example:
         >>> from ferricstore import FerricStoreError
@@ -72,6 +105,8 @@ class FerricStoreError(RuntimeError):
         self.retryable = retryable
         self.safe_to_retry = safe_to_retry
         self.retry_after_ms = _optional_retry_after_ms(retry_after_ms)
+        self.results: list[Any] | None = None
+        self.claimed: list[Any] | None = None
 
 
 class FlowNotFoundError(FerricStoreError):
@@ -124,8 +159,9 @@ class StaleLeaseError(FerricStoreError):
     """You no longer hold the Flow: your lease ran out and another worker has it.
 
     Stop working on it and do not repeat the call: the other worker does the work now.
-    When this happens often, ``lease_ms`` is shorter than the work takes. Raise it, or
-    call ``extend_lease`` while you work.
+    The SDK's workers renew their leases and count such a Flow as ``lost``. When you claim
+    yourself and this happens often, raise ``lease_ms``, or call ``extend_lease`` while you
+    work.
 
     Example:
         Leave quietly when another worker took over::
@@ -140,6 +176,30 @@ class StaleLeaseError(FerricStoreError):
     """
 
     code = "stale_lease"
+
+
+class TransactionAbortedError(FerricStoreError):
+    """A watched key changed before the transaction was sent, so nothing was done.
+
+    Read the keys again, decide again, and repeat the block.
+
+    Example:
+        Try again until nobody was faster::
+
+            from ferricstore import TransactionAbortedError
+
+            while True:
+                try:
+                    with client.transaction(watch=["stock"], multi=False) as tx:
+                        if int(tx.kv_get("stock")) > 0:
+                            tx.multi()
+                            tx.decr("stock")
+                    break
+                except TransactionAbortedError:
+                    continue
+    """
+
+    code = "transaction_aborted"
 
 
 class StalePolicyGenerationError(FerricStoreError):
@@ -287,6 +347,57 @@ class InvalidCommandError(FerricStoreError):
     """
 
     code = "invalid_command"
+
+
+class GovernanceError(FerricStoreError):
+    """A rule of yours said no: a budget is used up, a limit is full, an effect is not allowed.
+
+    Nothing was done. Ask again when there is room, or do something else.
+
+    Args:
+        message: What went wrong.
+        raw: What the server sent.
+        retryable: Whether the server says that a later try may work.
+        safe_to_retry: Whether the server says that nothing was done.
+        retry_after_ms: How long the server asks you to wait.
+
+    Attributes:
+        reason: Which rule it was: ``"budget_exhausted"``, ``"limit_exhausted"``,
+            ``"effect_denied"``, ``"approval_required"`` or ``"circuit_open"``. ``None`` when
+            the server did not say.
+        retry_after_ms: For a budget: how long until it starts anew, in milliseconds.
+        raw: What the server sent, such as the ``limit`` and how much was ``requested``.
+
+    Example:
+        >>> from ferricstore import GovernanceError
+        >>> held = client.budget_reserve("sms:tenant-9", amount=60, limit=100, window_ms=60_000)
+        >>> try:
+        ...     client.budget_reserve("sms:tenant-9", amount=60, limit=100, window_ms=60_000)
+        ... except GovernanceError as error:
+        ...     print(error.reason)
+        budget_exhausted
+    """
+
+    code = "governance_refused"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw: Any = None,
+        retryable: bool | None = None,
+        safe_to_retry: bool | None = None,
+        retry_after_ms: int | None = None,
+    ) -> None:
+        """Make the error. The SDK does this; the class describes the arguments."""
+        super().__init__(
+            message,
+            raw=raw,
+            retryable=retryable,
+            safe_to_retry=safe_to_retry,
+            retry_after_ms=retry_after_ms,
+        )
+        self.reason = _GOVERNANCE_REASONS.get(refusal_field(raw, "code"))
 
 
 class RequestOutcomeUnknownError(FerricStoreError):
@@ -462,7 +573,8 @@ def classify_server_error(
         "retry_after_ms": validated_retry_after_ms,
     }
 
-    if "overloaded" in lower or "busy" in lower:
+    about_flows = _NOT_ABOUT_FLOWS.match(lower) is None
+    if about_flows and ("overloaded" in lower or "busy" in lower):
         return OverloadedError(
             message,
             raw=raw,
@@ -475,7 +587,9 @@ def classify_server_error(
             retryable=retryable,
             safe_to_retry=safe_to_retry,
         )
-    if "already exists" in lower:
+    if refusal_field(raw, "code") in _GOVERNANCE_REASONS:
+        return GovernanceError(message, raw=raw, **metadata)
+    if about_flows and "already exists" in lower:
         return FlowAlreadyExistsError(message, raw=raw, **metadata)
     if "wrong state" in lower:
         return FlowWrongStateError(message, raw=raw, **metadata)
@@ -483,11 +597,11 @@ def classify_server_error(
         return StalePolicyGenerationError(message, raw=raw)
     if "stale flow lease" in lower or "stale lease" in lower or "stale token" in lower:
         return StaleLeaseError(message, raw=raw, **metadata)
-    if "not found" in lower or "does not exist" in lower:
+    if about_flows and ("not found" in lower or "does not exist" in lower):
         return FlowNotFoundError(message, raw=raw, **metadata)
     if "lock is held" in lower or "held by another owner" in lower:
         return LockHeldError(message, raw=raw, **metadata)
-    if "not the lock owner" in lower or "caller is not the lock owner" in lower:
+    if "not the lock owner" in lower or "lock does not exist" in lower:
         return LockNotOwnedError(message, raw=raw, **metadata)
     if "wrong number of arguments" in lower or "syntax error" in lower:
         return InvalidCommandError(message, raw=raw, **metadata)
@@ -546,6 +660,8 @@ def map_exception(exc: Exception) -> Exception:
                 retry_after_ms=exc.retry_after_ms,
             )
             if type(classified) is not FerricStoreError:
+                classified.results = exc.results
+                classified.claimed = exc.claimed
                 return classified
         return exc
 

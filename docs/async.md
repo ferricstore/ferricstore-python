@@ -93,8 +93,9 @@ async def work():
 asyncio.run(work())
 ```
 
-The object that `AsyncQueue.worker()` returns runs once. That is why the loop makes a new one.
-More about this in [Production](production.md#keep-workers-running).
+The worker goes on by itself when the connection is lost. The loop is for what it cannot get
+over, such as a server that is not there when the program starts. More about this in
+[Production](production.md#keep-workers-running).
 
 ## A workflow
 
@@ -143,8 +144,8 @@ In a worker program call `await orders.run()` in place of the loop. `orders.star
 does the same in the background and returns at once.
 
 `ctx.value`, and all calls through `ctx.flow` and `ctx.client`, need `await`. Name the values
-that your handlers read in `claim_values` of the workflow. They then come with the claim, and
-one that is not named may be missing without an error.
+that your handlers read in `claim_values` of the workflow. They then come with the claim; one
+that is not named costs a request of its own.
 
 ## Many calls at once
 
@@ -175,8 +176,8 @@ For Flows that you have at hand, `enqueue_many` does more with less than `gather
 | | |
 | --- | --- |
 | A client belongs to one event loop. | A second loop, such as in another thread, needs its own. |
-| `AsyncQueue.worker()` takes priority 0 and Flows without a partition. | For others make the worker yourself: `AsyncQueueFlowWorker(client, type="email", priority=None, partition_key="ANY")`. |
-| `lease_ms` of a `WorkerConfig` is not used. | The lease is 30 seconds. Extend it for longer work, or give `AsyncQueueFlowWorker` its own `lease_ms`. |
+| `AsyncQueue.worker()` takes only Flows without a partition. | For others make the worker yourself: `AsyncQueueFlowWorker(client, type="email", partition_key="ANY")`. |
+| A handler that computes for long without an `await` stops everything else, the renewal of its lease too. | `await asyncio.to_thread(...)` for such work. |
 | Payloads of workflows are not loaded. | `claim_payload=True`. |
 | A cancelled call may still have been done. | Cancelling a task stops the waiting, not the server. |
 | Methods that return a future, and `autobatch`, are missing. | Make tasks. |

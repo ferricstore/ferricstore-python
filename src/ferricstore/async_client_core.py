@@ -34,7 +34,9 @@ from ferricstore.backpressure import (
 )
 from ferricstore.client_helpers import (
     _append,
+    _named_compute_timeout,
     _ok_response,
+    _parse_hotness,
     _parse_kv_response,
     _validate_ownership_token,
 )
@@ -411,19 +413,25 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         key: str | bytes | None = None,
         *,
         watch: Sequence[str] | None = None,
+        multi: bool = True,
     ) -> AsyncTransactionSession:
         """Run several key-value commands as one unit: all of them, or none.
 
-        The block sends its commands when it ends. Inside it every command answers
-        ``b"QUEUED"``, so methods that turn the answer into a number, such as ``incr``, fail
-        there: use ``command``. All keys must share a slot; see ``cluster_keyslot``.
+        The server does the commands when the block ends. Inside it every method answers
+        ``b"QUEUED"``; the real answers are in ``results`` of the session afterwards. All keys
+        must share a slot; see ``cluster_keyslot``.
+
+        To decide by what a key holds, watch it, read it, and call ``multi`` when you start to
+        write, as in the second example.
 
         Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
         Args:
             key: One of the keys you will use, so that the right connection is chosen.
-            watch: Keys that must not change before the block is sent. If one did, nothing
-                is done.
+            watch: Keys that must not change before the block ends. If one did, nothing is
+                done, and the block raises ``TransactionAbortedError``.
+            multi: ``False`` lets you read first: commands are done at once until you call
+                ``tx.multi()``.
 
         Returns:
             A :class:`AsyncTransactionSession`.
@@ -436,8 +444,21 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
             ...     queued = await tx.command("INCRBY", "{acme}:to", 30)
             >>> await client.kv_get("{acme}:to")
             b'30'
+
+            Sell one when there is one, even when others sell at the same time:
+
+            >>> await client.incrby("stock", 3)
+            3
+            >>> async with client.transaction(watch=["stock"], multi=False) as tx:
+            ...     if int(await tx.kv_get("stock")) > 0:
+            ...         started = await tx.multi()
+            ...         queued = await tx.decr("stock")
+            >>> await client.kv_get("stock")
+            b'2'
         """
-        return AsyncTransactionSession(cast("AsyncFlowClient", self), key=key, watch=watch)
+        return AsyncTransactionSession(
+            cast("AsyncFlowClient", self), key=key, watch=watch, multi=multi
+        )
 
     def pubsub_session(self) -> AsyncPubSubSession:
         """Open a session that receives messages others ``publish``.
@@ -521,7 +542,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         states: builtins.list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> Any:
         """Ask the server to tell you when Flows become ready, instead of asking again and again.
@@ -538,7 +559,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
@@ -828,7 +849,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         args: builtins.list[Any] = ["FETCH_OR_COMPUTE", key, ttl_ms]
         if hint is not None:
             args.append(hint)
-        response = await self.executor.execute_command(*args)
+        with _named_compute_timeout():
+            response = await self.executor.execute_command(*args)
         return FetchOrComputeResult.from_resp(response, decode=self.codec.decode)
 
     async def fetch_or_compute_result(
@@ -1223,17 +1245,17 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
             *args: ``"TOP"`` and a number, for how many prefixes to count.
 
         Returns:
-            A dict with ``hot_reads``, ``cold_reads``, ``hot_read_pct`` and
-            ``cold_reads_per_second``, as texts in bytes. The server lists several
-            prefixes, but only the last one is in the dict; for all of them use
-            ``client.command("FERRICSTORE.HOTNESS")``.
+            A dict with ``hot_reads``, ``cold_reads``, ``hot_read_pct``,
+            ``cold_reads_per_second`` and ``top_n``, as texts in bytes, and ``prefixes``: a
+            list with a dict for each prefix, with ``prefix``, ``hot``, ``cold`` and
+            ``cold_pct``. A prefix is the part of a key before its first ``:``.
 
         Example:
             >>> reads = await client.ferricstore_hotness()
             >>> float(reads["hot_read_pct"]) >= 0
             True
         """
-        return _parse_kv_response(await self.executor.execute_command("FERRICSTORE.HOTNESS", *args))
+        return _parse_hotness(await self.executor.execute_command("FERRICSTORE.HOTNESS", *args))
 
     async def ferricstore_metrics(self, *args: Any) -> Any:
         """Read the server's counters as numbers, to use in a program.

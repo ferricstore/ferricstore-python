@@ -122,6 +122,7 @@ def test_sync_claim_due_decodes_compact_rows_for_claimed_flow_contract() -> None
             fencing_token=7,
             run_state="ready",
             attributes={"tenant": "acme"},
+            type="order",
         )
     ]
 
@@ -185,6 +186,7 @@ def test_async_claim_due_decodes_compact_rows_for_claimed_flow_contract() -> Non
                 fencing_token=7,
                 run_state="ready",
                 attributes={"tenant": "acme"},
+                type="order",
             )
         ]
 

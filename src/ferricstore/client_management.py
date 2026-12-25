@@ -14,8 +14,11 @@ from ferricstore.client_helpers import (
     _invocation_definition_put_args,
     _management_pair_args,
     _management_rule_args,
+    _named_compute_timeout,
     _normalize_admin_response,
     _ok_response,
+    _parse_acl_user,
+    _parse_hotness,
     _parse_kv_response,
     _validate_ownership_token,
 )
@@ -256,7 +259,8 @@ class _ClientManagementMixin(_ClientMixinBase):
         args: builtins.list[Any] = ["FETCH_OR_COMPUTE", key, ttl_ms]
         if hint is not None:
             args.append(hint)
-        response = self.executor.execute_command(*args)
+        with _named_compute_timeout():
+            response = self.executor.execute_command(*args)
         return FetchOrComputeResult.from_resp(response, decode=self.codec.decode)
 
     def fetch_or_compute_result(
@@ -644,17 +648,17 @@ class _ClientManagementMixin(_ClientMixinBase):
             *args: ``"TOP"`` and a number, for how many prefixes to count.
 
         Returns:
-            A dict with ``hot_reads``, ``cold_reads``, ``hot_read_pct`` and
-            ``cold_reads_per_second``, as texts in bytes. The server lists several
-            prefixes, but only the last one is in the dict; for all of them use
-            ``client.command("FERRICSTORE.HOTNESS")``.
+            A dict with ``hot_reads``, ``cold_reads``, ``hot_read_pct``,
+            ``cold_reads_per_second`` and ``top_n``, as texts in bytes, and ``prefixes``: a
+            list with a dict for each prefix, with ``prefix``, ``hot``, ``cold`` and
+            ``cold_pct``. A prefix is the part of a key before its first ``:``.
 
         Example:
             >>> reads = client.ferricstore_hotness()
             >>> float(reads["hot_read_pct"]) >= 0
             True
         """
-        return _parse_kv_response(self.executor.execute_command("FERRICSTORE.HOTNESS", *args))
+        return _parse_hotness(self.executor.execute_command("FERRICSTORE.HOTNESS", *args))
 
     def ferricstore_metrics(self, *args: Any) -> Any:
         """Read the server's counters as numbers, to use in a program.
@@ -801,18 +805,18 @@ class _ClientManagementMixin(_ClientMixinBase):
             username: The user's name.
 
         Returns:
-            On ferricstore2 a dict with ``enabled``, ``passwords``, ``keys`` and
-            ``rules``, or ``None`` for a user that is not there. On the FerricStore server
-            a flat list of names and values, which is empty for a user that is not there.
+            A dict with ``enabled``, ``passwords``, ``keys`` and what else the server says:
+            ``rules`` on ferricstore2, ``flags``, ``commands`` and ``channels`` on the
+            FerricStore server. ``None`` for a user that is not there.
 
         Example:
-            On ferricstore2::
-
-                user = client.acl_get_user("mailer")
-                if user is None or not user["enabled"]:
-                    raise RuntimeError("the mail worker cannot sign in")
+            >>> user = client.acl_get_user("default")
+            >>> user["enabled"]
+            True
+            >>> client.acl_get_user("nobody") is None
+            True
         """
-        return _normalize_admin_response(self.executor.execute_command("ACL", "GETUSER", username))
+        return _parse_acl_user(self.executor.execute_command("ACL", "GETUSER", username))
 
     def acl_list_users(self) -> Any:
         """Read all users and their rules, one text per user.

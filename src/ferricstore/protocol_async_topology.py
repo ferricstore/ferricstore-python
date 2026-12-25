@@ -12,6 +12,8 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from ferricstore.batch_core import (
+    batch_results,
+    refused_batch_results,
     run_async_fanout,
 )
 from ferricstore.config_validation import (
@@ -810,7 +812,10 @@ class AsyncTopologyProtocolAdapterPool(
             return [await target.adapter.execute_command(*args) for args in raw_commands]
 
         async def execute_planned_group(group: Any) -> list[Any]:
-            return await execute_group(group.target, group.commands)
+            try:
+                return await execute_group(group.target, group.commands)
+            except FerricStoreError as error:
+                return refused_batch_results(error, len(group.commands))
 
         leases: list[EndpointAdapterLease[tuple[str, int]]] = []
         try:
@@ -824,7 +829,7 @@ class AsyncTopologyProtocolAdapterPool(
                 execute_planned_group,
                 concurrent=True,
             )
-            return plan.merge(group_values)
+            return batch_results(plan.merge(group_values))
         except Exception as exc:
             if _is_retryable_route_error(exc):
                 with contextlib.suppress(Exception):

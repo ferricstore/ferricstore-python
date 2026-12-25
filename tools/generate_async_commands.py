@@ -209,6 +209,7 @@ from ferricstore.command_helpers import (
     _set_args,
     _validate_mset_slots,
     _xread_args,
+    _zadd_conditions,
 )
 from ferricstore.config_validation import validate_bool, validate_positive_int
 

@@ -425,6 +425,9 @@ def test_max_active_ms_is_available_on_create_start_many_policy_and_children(
         partition_key="tenant",
         fencing_token=1,
         now_ms=1,
+        wait_state="waiting",
+        success="done",
+        failure="failed",
     )
     command = build_protocol_command(*executor.calls[-1])
     assert command.payload["children"][0]["max_active_ms"] == wire
@@ -643,8 +646,8 @@ def test_transition_many_requires_each_lease_token() -> None:
     with pytest.raises(ValueError, match="lease_token"):
         client.transition_many(
             "tenant",
-            from_state="queued",
-            to_state="running",
+            from_state="running",
+            to_state="done",
             items=[FencedItem("flow", 1)],
             now_ms=1,
         )

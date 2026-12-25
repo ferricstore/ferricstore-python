@@ -637,6 +637,12 @@ _FLOW_POLICY_FIELD_NAMES = {
     "REPLACE": "replace",
 }
 
+_FLOW_RETENTION_FIELD_NAMES = {
+    "HISTORY_MAX_EVENTS": "history_max_events",
+    "RETENTION_TTL": "ttl_ms",
+    "RETENTION_TTL_MS": "ttl_ms",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ProtocolCommand:
@@ -767,6 +773,7 @@ __all__ = [
     "_FLOW_POLICY_FIELD_NAMES",
     "_FLOW_RECORD_FIELD_KEYS",
     "_FLOW_RECORD_FIELD_KEYS_LEN",
+    "_FLOW_RETENTION_FIELD_NAMES",
     "_HEADER",
     "_I64_MIN",
     "_KNOWN_RESPONSE_STATUSES",

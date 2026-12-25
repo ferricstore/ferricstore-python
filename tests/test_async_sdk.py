@@ -658,7 +658,7 @@ def test_async_queue_worker_subscribes_to_protocol_wake_hints():
                     "states": None,
                     "partition_key": None,
                     "partition_keys": None,
-                    "priority": 0,
+                    "priority": None,
                     "limit": 10,
                 },
             )
@@ -3649,7 +3649,7 @@ def test_async_workflow_rejects_partial_independent_mutation_result():
                     [b"f2", b"p1", b"lease-2", 2],
                 ]
             if args[0] == "FLOW.COMPLETE_MANY":
-                return [b"OK", FerricStoreError("stale lease")]
+                return [b"OK", FerricStoreError("result too large")]
             return b"OK"
 
     async def run():
@@ -3664,7 +3664,7 @@ def test_async_workflow_rejects_partial_independent_mutation_result():
         async def queued(_job):
             return complete(result=b"done")
 
-        with pytest.raises(FerricStoreError, match="stale lease"):
+        with pytest.raises(FerricStoreError, match="result too large"):
             await workflow.run_once(state="queued")
 
     asyncio.run(run())
@@ -3686,9 +3686,9 @@ def test_async_workflow_pipelines_distinct_completion_results_in_one_batch():
                 for index in range(100)
             ]
 
-        async def complete_job_mutations(self, items):
-            self.mutation_batches.append(list(items))
-            return [b"OK"] * len(items)
+        async def apply_job_mutations(self, mutations):
+            self.mutation_batches.append(list(mutations))
+            return [b"OK"] * len(mutations)
 
     async def run():
         client = DistinctClient()
@@ -3707,7 +3707,7 @@ def test_async_workflow_pipelines_distinct_completion_results_in_one_batch():
 
         assert result.applied == 100
         assert len(client.mutation_batches) == 1
-        assert [options["result"] for _job, options in client.mutation_batches[0]] == [
+        assert [mutation.options["result"] for mutation in client.mutation_batches[0]] == [
             f"f{index}" for index in range(100)
         ]
 
@@ -4019,6 +4019,8 @@ def test_async_workflow_flow_commands_apply_context_defaults():
         await ctx.flow.spawn_children(
             [ChildSpec(id="child-2", type="child")],
             wait_state="children_done",
+            success="done",
+            failure="failed",
         )
         await ctx.flow.value_put(b"value")
         await ctx.flow.policy_get()
@@ -4040,7 +4042,7 @@ def test_async_workflow_flow_commands_apply_context_defaults():
                 ("parent-1",),
                 {
                     "lease_token": b"lease-1",
-                    "from_state": "running",
+                    "from_state": "queued",
                     "to_state": "done",
                     "fencing_token": 7,
                     "partition_key": "tenant-a",
@@ -4087,6 +4089,8 @@ def test_async_workflow_flow_commands_apply_context_defaults():
                     "lease_token": b"lease-1",
                     "fencing_token": 7,
                     "wait_state": "children_done",
+                    "success": "done",
+                    "failure": "failed",
                 },
             ),
             (

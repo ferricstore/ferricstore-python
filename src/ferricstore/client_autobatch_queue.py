@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 
 class QueuedBatchOp(Protocol):
+    kind: str
     future: Future[Any]
     queued: bool
     cancelled_while_queued: bool
@@ -15,6 +16,7 @@ class QueuedBatchOp(Protocol):
 class AutobatchQueueHost(Protocol):
     max_batch: int
     _cancelled_pending: int
+    _pending_flushes: int
     _condition: Any
     _pending: Any
 
@@ -27,6 +29,7 @@ def take_pending_locked(host: AutobatchQueueHost) -> list[Any]:
     cancelled_pending = host.__dict__.get("_cancelled_pending", 0)
     for op in ops:
         op.queued = False
+        host._pending_flushes -= op.kind == "flush"
         if op.cancelled_while_queued:
             cancelled_pending -= 1
     host._cancelled_pending = max(cancelled_pending, 0)

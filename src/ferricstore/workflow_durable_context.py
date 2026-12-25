@@ -72,7 +72,7 @@ class SyncDurableWorkflowContextMixin:
             to_state: The state that says how far you are. Give it a handler: after a crash
                 the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -146,7 +146,7 @@ class SyncDurableWorkflowContextMixin:
             to_state: The state that says that this step is done. Give it a handler: after
                 a crash the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -272,9 +272,9 @@ class SyncDurableWorkflowContextMixin:
             ... )
             >>> for worker in (first, second, first):
             ...     done = worker.run_once()
-            >>> photo = client.get("photo-1", partition_key="album")
-            >>> client.value_mget([photo.raw[b"result_ref"]])
-            [b'photo-large.jpg photo-small.jpg']
+            >>> photo = client.get("photo-1", partition_key="album", payload=True)
+            >>> photo.result
+            b'photo-large.jpg photo-small.jpg'
         """
 
         options = wait_for_children_options(
@@ -359,7 +359,7 @@ class AsyncDurableWorkflowContextMixin:
             to_state: The state that says how far you are. Give it a handler: after a crash
                 the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -433,7 +433,7 @@ class AsyncDurableWorkflowContextMixin:
             to_state: The state that says that this step is done. Give it a handler: after
                 a crash the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -561,9 +561,9 @@ class AsyncDurableWorkflowContextMixin:
             >>> order = (photos, resizes, photos)
             >>> for worker in order:
             ...     done = await worker.run_once()
-            >>> photo = await client.get("photo-1", partition_key="album")
-            >>> await client.value_mget([photo.raw[b"result_ref"]])
-            [b'photo-large.jpg photo-small.jpg']
+            >>> photo = await client.get("photo-1", partition_key="album", payload=True)
+            >>> photo.result
+            b'photo-large.jpg photo-small.jpg'
         """
 
         options = wait_for_children_options(

@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from ferricstore.client_core import FlowClient
-from ferricstore.mutation_core import MutationBatchPlan, MutationKind
 from ferricstore.types import ClaimedFlow, FlowRecord
-from ferricstore.worker_core import CloseDeadline, CloseTimeoutError, validate_many_result
+from ferricstore.worker_core import CloseDeadline, CloseTimeoutError, add_counts
 from ferricstore.worker_drain import HandledOutcomes, HeldJobs, release_held
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_settle import finish_queue_batch, run_steps
 from ferricstore.workflow_types import Release
 
 #: What a handler gets: a small claim row or a full record.
@@ -48,6 +47,7 @@ class SyncWorkerCompletionMixin:
         client: FlowClient
         complete_independent: bool
         on_error: str
+        worker: str
         _completion_clients: list[FlowClient]
         _completion_client_index: int
         _pending_completions: deque[Future[QueueFlowWorkerResult]]
@@ -57,18 +57,15 @@ class SyncWorkerCompletionMixin:
         handled: _HandledBatch,
         client: FlowClient,
     ) -> QueueFlowWorkerResult:
-        try:
-            completed = self._complete_successes(handled, client)
-            retried, failed = self._handle_failures(handled.failures or [], client)
-        except BaseException:
-            with contextlib.suppress(Exception):
-                release_held(client, handled.released or [])
-            raise
-        return QueueFlowWorkerResult(
-            completed=completed,
-            retried=retried,
-            failed=failed,
-            released=release_held(client, handled.released or []),
+        return run_steps(
+            finish_queue_batch(
+                client,
+                handled,
+                worker=self.worker,
+                on_error=self.on_error,
+                independent=self.complete_independent,
+                release=release_held,
+            )
         )
 
     def _next_completion_client(self) -> FlowClient:
@@ -88,7 +85,7 @@ class SyncWorkerCompletionMixin:
         if not self._pending_completions:
             return QueueFlowWorkerResult()
 
-        claimed = completed = retried = failed = claim_calls = released = 0
+        total = QueueFlowWorkerResult()
         if block:
             remaining = (
                 len(self._pending_completions)
@@ -109,12 +106,7 @@ class SyncWorkerCompletionMixin:
                     self._pending_completions.popleft()
                     raise
                 self._pending_completions.popleft()
-                claimed += value.claimed
-                completed += value.completed
-                retried += value.retried
-                failed += value.failed
-                claim_calls += value.claim_calls
-                released += value.released
+                total = add_counts(total, value)
         else:
             retained: deque[Future[QueueFlowWorkerResult]] = deque()
             count = 0
@@ -127,137 +119,18 @@ class SyncWorkerCompletionMixin:
                         retained.extend(self._pending_completions)
                         self._pending_completions = retained
                         raise
-                    claimed += value.claimed
-                    completed += value.completed
-                    retried += value.retried
-                    failed += value.failed
-                    claim_calls += value.claim_calls
-                    released += value.released
+                    total = add_counts(total, value)
                     count += 1
                 else:
                     retained.append(future)
             self._pending_completions = retained
-        return QueueFlowWorkerResult(
-            claimed=claimed,
-            completed=completed,
-            retried=retried,
-            failed=failed,
-            claim_calls=claim_calls,
-            released=released,
-        )
+        return total
 
     @staticmethod
     def _merge_results(
         left: QueueFlowWorkerResult, right: QueueFlowWorkerResult
     ) -> QueueFlowWorkerResult:
-        return QueueFlowWorkerResult(
-            claimed=left.claimed + right.claimed,
-            completed=left.completed + right.completed,
-            retried=left.retried + right.retried,
-            failed=left.failed + right.failed,
-            claim_calls=left.claim_calls + right.claim_calls,
-            released=left.released + right.released,
-        )
-
-    def _complete_successes(
-        self,
-        handled: _HandledBatch,
-        client: FlowClient,
-    ) -> int:
-        if not handled.jobs:
-            return 0
-
-        if handled.mixed_results is None:
-            response = client.complete_jobs(
-                cast(list[ClaimedFlow], handled.jobs),
-                result=handled.first_result,
-                independent=self.complete_independent,
-            )
-            validate_many_result(
-                response,
-                len(handled.jobs),
-                operation="FLOW.COMPLETE_MANY",
-            )
-            return len(handled.jobs)
-
-        complete_job_results = getattr(client, "complete_job_results", None)
-        if callable(complete_job_results):
-            response = complete_job_results(
-                cast(list[tuple[ClaimedFlow, Any]], handled.mixed_results)
-            )
-            validate_many_result(
-                response,
-                len(handled.mixed_results),
-                operation="FLOW.COMPLETE batch",
-            )
-        else:
-            for job, result in handled.mixed_results:
-                client.complete(
-                    job.id,
-                    lease_token=job.lease_token,
-                    fencing_token=job.fencing_token,
-                    partition_key=job.partition_key,
-                    result=result,
-                    return_record=False,
-                )
-        return len(handled.jobs)
-
-    def _handle_failures(
-        self,
-        failures: list[tuple[FlowJob, Exception]],
-        client: FlowClient,
-    ) -> tuple[int, int]:
-        if not failures:
-            return 0, 0
-
-        jobs = [job for job, _exc in failures]
-        if self.on_error == "raise":
-            raise failures[0][1]
-
-        grouped: dict[str, list[FlowJob]] = {}
-        for job, exc in failures:
-            grouped.setdefault(str(exc), []).append(job)
-
-        mutation_kind = MutationKind.FAIL if self.on_error == "fail" else MutationKind.RETRY
-        apply_job_mutations = getattr(client, "apply_job_mutations", None)
-        if len(grouped) > 1 and callable(apply_job_mutations):
-            plan = MutationBatchPlan.failures(failures, kind=mutation_kind)
-            response = apply_job_mutations(plan.mutations)
-            validate_many_result(
-                response,
-                len(plan),
-                operation="Flow failure mutation batch",
-            )
-            return (0, len(jobs)) if self.on_error == "fail" else (len(jobs), 0)
-
-        if self.on_error == "fail":
-            for message, group_jobs in grouped.items():
-                response = client.fail_many(
-                    None,
-                    cast(list[ClaimedFlow], group_jobs),
-                    error=message,
-                    independent=self.complete_independent,
-                )
-                validate_many_result(
-                    response,
-                    len(group_jobs),
-                    operation="FLOW.FAIL_MANY",
-                )
-            return 0, len(jobs)
-
-        for message, group_jobs in grouped.items():
-            response = client.retry_many(
-                None,
-                cast(list[ClaimedFlow], group_jobs),
-                error=message,
-                independent=self.complete_independent,
-            )
-            validate_many_result(
-                response,
-                len(group_jobs),
-                operation="FLOW.RETRY_MANY",
-            )
-        return len(jobs), 0
+        return add_counts(left, right)
 
 
 __all__ = ["FlowJob", "SyncWorkerCompletionMixin", "_HandledBatch"]

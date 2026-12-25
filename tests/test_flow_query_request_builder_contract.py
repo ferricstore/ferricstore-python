@@ -429,22 +429,31 @@ def test_builder_enforces_required_types_states_and_lineage_options() -> None:
     with pytest.raises(ValueError, match="concrete flow type"):
         build_flow_terminal_query("any", partition_key="tenant-a")
 
-    with pytest.raises(ValueError, match="terminal_only"):
+    with pytest.raises(ValueError, match="terminal state"):
         build_flow_lineage_query(
             "parent_flow_id",
             "parent-1",
             partition_key="tenant-a",
+            state="queued",
             terminal_only=True,
-        )
-    with pytest.raises(ValueError, match="attribute"):
-        build_flow_lineage_query(
-            "parent_flow_id",
-            "parent-1",
-            partition_key="tenant-a",
-            attributes={"tenant": "acme"},
         )
     with pytest.raises(ValueError, match="lineage id"):
         build_flow_lineage_query("parent_flow_id", "", partition_key="tenant-a")
+
+
+def test_a_lineage_can_be_narrowed_by_attributes_and_to_ended_flows() -> None:
+    query, params = build_flow_lineage_query(
+        "parent_flow_id",
+        "parent-1",
+        partition_key="tenant-a",
+        attributes={"tenant": "acme"},
+        terminal_only=True,
+    )
+
+    assert "parent_flow_id = @lineage_id" in query
+    assert "state IN (@terminal_0, @terminal_1, @terminal_2)" in query
+    assert "attribute['tenant'] = @attribute_0" in query
+    assert {"parent-1", "acme", "completed", "failed", "cancelled"} <= set(params.values())
 
 
 @pytest.mark.parametrize(

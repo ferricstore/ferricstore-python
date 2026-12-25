@@ -9,9 +9,9 @@ from typing import Any, cast
 
 from ferricstore.command_grammar import (
     flow_create_many_item_count,
-    parse_stream_read,
     split_flow_value_mget,
 )
+from ferricstore.command_waits import server_wait_s
 from ferricstore.protocol_common import (
     _coerce_bool,
     _command_name,
@@ -115,26 +115,15 @@ def _stateful_command_exec(command: ProtocolCommand) -> bool:
     return isinstance(name, str) and name.upper() in _STATEFUL_COMMAND_EXEC
 
 
-def _blocks_forever(args: Sequence[Any]) -> bool:
+def _command_wait_s(args: Sequence[Any]) -> float:
     if not args:
-        return False
+        return 0.0
     name = _command_name(args[0])
     values = args[1:]
     if name == "COMMAND_EXEC" and values:
         name = _command_name(values[0])
         values = values[1:]
-    candidate: Any = None
-    if name in {"BLPOP", "BRPOP", "BLMOVE", "BZPOPMIN", "BZPOPMAX"} and values:
-        candidate = values[-1]
-    elif name in {"BLMPOP", "BZMPOP"} and values:
-        candidate = values[0]
-    elif name in {"XREAD", "XREADGROUP"}:
-        parsed = parse_stream_read(values, read_group=name == "XREADGROUP")
-        candidate = parsed.block if parsed.valid else None
-    try:
-        return candidate is not None and float(candidate) == 0.0
-    except (TypeError, ValueError):
-        return False
+    return server_wait_s(name, values)
 
 
 def _expected_command_collection_items(args: Sequence[Any]) -> int | None:
@@ -627,7 +616,7 @@ def _compact_flow_history_pipeline_payload_from_raw(
 
         partition_arg: Any = None
         item_count = 100
-        item_include_cold = False
+        item_include_cold = True
         item_consistent_projection = True
         option_index = 2
         while option_index < len(command):
@@ -741,7 +730,7 @@ def _compact_mixed_pipeline_payload_from_raw(commands: list[tuple[Any, ...]]) ->
 __all__ = [
     "_CompactPayloadBudget",
     "_binary_wire_size",
-    "_blocks_forever",
+    "_command_wait_s",
     "_compact_flow_get_pipeline_payload",
     "_compact_flow_get_pipeline_payload_from_raw",
     "_compact_flow_history_pipeline_payload_from_raw",

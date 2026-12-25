@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import time
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any, cast
@@ -79,6 +80,15 @@ def _build_protocol_command(*args: Any) -> ProtocolCommand:
 
 
 _RawPipelineEncoder = Callable[..., bytes | None]
+
+
+def _batch_clock() -> int:
+    """Give the time for the commands of one compact request that bring none.
+
+    A command on its own leaves the time to the server. The compact layouts have no way to
+    leave it out, so the client's clock has to do there.
+    """
+    return time.time_ns() // 1_000_000
 
 
 _RAW_COMPACT_PIPELINE_SPECS: dict[str, tuple[int, _RawPipelineEncoder]] = {
@@ -338,6 +348,7 @@ def _compact_flow_signal_pipeline_payload_from_raw(
 
     if protocol_commands is not None and len(protocol_commands) != len(commands):
         return None
+    batch_now_ms = _batch_clock()
     for index, command in enumerate(commands):
         protocol_command = (
             protocol_commands[index]
@@ -388,7 +399,7 @@ def _compact_flow_signal_pipeline_payload_from_raw(
             pending_limit,
             budget=budget,
         )
-        now_ms = _compact_i64(payload.get("now_ms"))
+        now_ms = _compact_i64(payload.get("now_ms", batch_now_ms))
         if (
             flow_id is None
             or item_signal is None
@@ -477,6 +488,7 @@ def _compact_flow_create_many_payloads_from_raw(
 
     if protocol_commands is not None and len(protocol_commands) != len(commands):
         return None
+    batch_now_ms = _batch_clock()
     for index, command in enumerate(commands):
         protocol_command = (
             protocol_commands[index]
@@ -496,8 +508,8 @@ def _compact_flow_create_many_payloads_from_raw(
         flow_type = _maybe_bytes(payload.get("type"))
         state = _maybe_bytes(payload.get("state"))
         item_payload = _maybe_bytes(payload.get("payload"))
-        now_ms = payload.get("now_ms")
-        run_at_ms = payload.get("run_at_ms")
+        now_ms = payload.get("now_ms", batch_now_ms)
+        run_at_ms = payload.get("run_at_ms", now_ms)
         if (
             flow_id is None
             or flow_type is None
@@ -551,6 +563,7 @@ def _compact_flow_complete_many_payloads_from_raw(
 
     if protocol_commands is not None and len(protocol_commands) != len(commands):
         return None
+    batch_now_ms = _batch_clock()
     for index, command in enumerate(commands):
         protocol_command = (
             protocol_commands[index]
@@ -572,7 +585,7 @@ def _compact_flow_complete_many_payloads_from_raw(
         lease_token = _maybe_bytes(payload.get("lease_token"))
         partition_key = _optional_bytes(payload.get("partition_key"))
         fencing_token = payload.get("fencing_token")
-        now_ms = payload.get("now_ms")
+        now_ms = payload.get("now_ms", batch_now_ms)
         if (
             flow_id is None
             or lease_token is None
@@ -628,8 +641,9 @@ def _compact_flow_step_continue_payloads_from_raw(
     current_key: tuple[bytes, bytes, int, bytes | None] | None = None
     current_items: list[tuple[bytes, bytes | None, bytes, int, int]] = []
 
+    batch_now_ms = _batch_clock()
     for command in commands:
-        parsed = _parse_compact_flow_step_continue_raw(command)
+        parsed = _parse_compact_flow_step_continue_raw(command, batch_now_ms)
         if parsed is None:
             return None
 
@@ -681,8 +695,9 @@ def _compact_flow_step_continue_payloads_from_raw(
 
 def _parse_compact_flow_step_continue_raw(
     command: tuple[Any, ...],
+    batch_now_ms: int | None = None,
 ) -> tuple[bytes, bytes, bytes, bytes, bytes | None, int, int, int, bytes | None] | None:
-    if len(command) < 11 or len(command) % 2 != 1:
+    if len(command) < 9 or len(command) % 2 != 1:
         return None
     if command[0] != "FLOW.STEP_CONTINUE" and _command_name(command[0]) != "FLOW.STEP_CONTINUE":
         return None
@@ -694,7 +709,7 @@ def _parse_compact_flow_step_continue_raw(
     partition_key: bytes | bool | None = None
     fencing_token: int | None = None
     lease_ms: int | None = None
-    now_ms: int | None = None
+    now_ms: int | None = batch_now_ms
     return_mode: bytes | None = None
 
     for idx in range(5, len(command), 2):
@@ -754,8 +769,9 @@ def _compact_flow_start_and_claim_payloads_from_raw(
     current_key: tuple[bytes, bytes, bytes, int, bool] | None = None
     current_items: list[tuple[bytes, bytes | None, bytes | None, int]] = []
 
+    batch_now_ms = _batch_clock()
     for command in commands:
-        parsed = _parse_compact_flow_start_and_claim_raw(command)
+        parsed = _parse_compact_flow_start_and_claim_raw(command, batch_now_ms)
         if parsed is None:
             return None
 
@@ -818,8 +834,9 @@ def _compact_flow_start_and_claim_payloads_from_raw(
 
 def _parse_compact_flow_start_and_claim_raw(
     command: tuple[Any, ...],
+    batch_now_ms: int | None = None,
 ) -> tuple[bytes, bytes, bytes, bytes, bytes | None, bytes | None, int, int, bool] | None:
-    if len(command) < 12 or len(command) % 2 != 0:
+    if len(command) < 10 or len(command) % 2 != 0:
         return None
     if command[0] != "FLOW.START_AND_CLAIM" and _command_name(command[0]) != "FLOW.START_AND_CLAIM":
         return None
@@ -829,7 +846,7 @@ def _parse_compact_flow_start_and_claim_raw(
     partition_key: bytes | bool | None = None
     item_payload: bytes | bool | None = None
     lease_ms: int | None = None
-    now_ms: int | None = None
+    now_ms: int | None = batch_now_ms
     jobs_compact = False
 
     for idx in range(2, len(command), 2):
@@ -900,8 +917,9 @@ def _compact_flow_value_put_payloads_from_raw(
         current_items = []
         return True
 
+    batch_now_ms = _batch_clock()
     for command in commands:
-        parsed = _parse_compact_flow_value_put_raw(command)
+        parsed = _parse_compact_flow_value_put_raw(command, batch_now_ms)
         if parsed is None:
             return None
         mode, item = parsed
@@ -921,8 +939,9 @@ def _compact_flow_value_put_payloads_from_raw(
 
 def _parse_compact_flow_value_put_raw(
     command: tuple[Any, ...],
+    batch_now_ms: int | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
-    if len(command) < 4 or len(command) % 2 != 0:
+    if len(command) < 2 or len(command) % 2 != 0:
         return None
     if command[0] != "FLOW.VALUE.PUT" and _command_name(command[0]) != "FLOW.VALUE.PUT":
         return None
@@ -931,7 +950,7 @@ def _parse_compact_flow_value_put_raw(
     owner_flow_id: bytes | None = None
     name_value: bytes | None = None
     partition_key: bytes | bool | None = None
-    now_ms: int | None = None
+    now_ms: int | None = batch_now_ms
     return_mode: Any = None
 
     for idx in range(2, len(command), 2):

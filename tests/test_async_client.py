@@ -395,7 +395,7 @@ def test_async_complete_and_claim_uses_single_batch_round_trip():
             "FLOW.COMPLETE_MANY",
             "FLOW.CLAIM_DUE",
         ]
-        assert claimed == [ClaimedFlow("next", b"next-lease", 8, partition_key="p1")]
+        assert claimed == [ClaimedFlow("next", b"next-lease", 8, partition_key="p1", type="order")]
 
     asyncio.run(run())
 
@@ -432,7 +432,7 @@ def test_async_subscribe_flow_wake_delegates_to_protocol_executor():
                     "states": None,
                     "partition_key": "p1",
                     "partition_keys": None,
-                    "priority": 0,
+                    "priority": None,
                     "limit": 10,
                 },
             )
@@ -1232,6 +1232,7 @@ def test_async_claim_flows_and_complete_jobs_use_hot_compact_paths():
                 lease_token=b"lease",
                 fencing_token=7,
                 attributes={"tenant": "acme"},
+                type="order",
             )
         ]
         assert result == [b"OK"]
@@ -1250,8 +1251,6 @@ def test_async_claim_flows_and_complete_jobs_use_hot_compact_paths():
             100,
             "PARTITION",
             "tenant:1",
-            "PRIORITY",
-            0,
             "RETURN",
             "JOBS_COMPACT_ATTRS",
         )
@@ -1430,6 +1429,7 @@ def test_async_claim_flows_can_request_compact_state_items():
                 fencing_token=7,
                 run_state="ready",
                 attributes={"tenant": "acme"},
+                type="order",
             )
         ]
         assert executor.calls[0] == (
@@ -1443,8 +1443,6 @@ def test_async_claim_flows_can_request_compact_state_items():
             10,
             "PARTITION",
             "tenant:1",
-            "PRIORITY",
-            0,
             "RETURN",
             "JOBS_COMPACT_STATE_ATTRS",
             "BLOCK",
@@ -1900,6 +1898,9 @@ def test_async_extended_many_items_preserve_explicit_empty_partition_keys():
                 ChildSpec("c2", "audit", b"p2", partition_key="tenant:2"),
             ],
             now_ms=100,
+            wait_state="waiting",
+            success="done",
+            failure="failed",
         )
         spawn_call = executor.calls[-1]
         spawn_items = spawn_call.index("ITEMS_EXT") + 2
@@ -2168,6 +2169,9 @@ def test_async_spawn_children_sends_child_attributes_as_item_maps():
             ],
             partition_key="parent-p",
             now_ms=100,
+            wait_state="waiting",
+            success="done",
+            failure="failed",
         )
 
         call = executor.calls[0]

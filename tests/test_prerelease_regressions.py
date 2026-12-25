@@ -52,6 +52,7 @@ from ferricstore.protocol_push import (
 from ferricstore.protocol_push_async import async_open_push_subscription
 from ferricstore.worker import QueueFlowWorker
 from ferricstore.worker_drain import WorkerDrain
+from ferricstore.worker_recovery import Settlement
 from ferricstore.workflow import complete
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_execution import apply_taken_batch as sync_apply_taken_batch
@@ -1149,9 +1150,9 @@ def test_apply_taken_batch_checks_applied_step_error_and_records_totals() -> Non
             self.completed: list[str] = []
             self.released: list[str] = []
 
-        def complete(self, id: str, **_kwargs: Any) -> bytes:
-            self.completed.append(id)
-            return b"OK"
+        def complete_many(self, _pk: Any, jobs: Any, **_kwargs: Any) -> list[bytes]:
+            self.completed.extend(j.id for j in jobs)
+            return [b"OK"] * len(jobs)
 
         def release_many(self, _pk: Any, jobs: Any, **_kwargs: Any) -> list[bytes]:
             self.released.extend(j.id for j in jobs)
@@ -1173,7 +1174,12 @@ def test_apply_taken_batch_checks_applied_step_error_and_records_totals() -> Non
 
     recorded: list[tuple[int, int]] = []
     with pytest.raises(RuntimeError, match="post-step-boom"):
-        sync_apply_taken_batch(workflow, held, record=lambda a, r: recorded.append((a, r)))
+        sync_apply_taken_batch(
+            workflow,
+            held,
+            Settlement("w"),
+            lambda done: recorded.append((done.applied, done.released)),
+        )
 
     assert recorded == [(1, 1)]
     assert client.completed == ["ok"]
@@ -1677,7 +1683,10 @@ def test_async_apply_taken_batch_records_true_applied_count_on_step_error() -> N
         recorded: list[tuple[int, int]] = []
         with pytest.raises(RuntimeError, match="async-post-step"):
             await async_apply_taken_batch(
-                workflow, held, record=lambda a, r: recorded.append((a, r))
+                workflow,
+                held,
+                Settlement("w"),
+                lambda done: recorded.append((done.applied, done.released)),
             )
 
         assert recorded == [(2, 1)]

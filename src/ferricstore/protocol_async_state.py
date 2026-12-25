@@ -58,6 +58,7 @@ from ferricstore.protocol_push_async import (
     async_push_registry,
 )
 from ferricstore.protocol_tls import ProtocolTLSContextMixin
+from ferricstore.protocol_waiting_lanes import WaitingLanes
 
 _StateAdapter = TypeVar("_StateAdapter", bound="_AsyncProtocolStateMixin")
 
@@ -190,6 +191,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._write_lock = asyncio.Lock()
         self._request_id = 0
         self._lane_cursor = 0
+        self._waiting_lanes = WaitingLanes()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._connection_ready = False
@@ -211,6 +213,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._auth_required = False
         self._authenticated = False
         self._negotiated_capabilities: Any = None
+        self._compact_pipeline = True
         self._compact_pubsub_publish = self._compact_stream_xadd = False
         self._claim_preference = False
         self._events: deque[Any] = deque()

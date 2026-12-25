@@ -117,6 +117,7 @@ _OPTIONAL_NONNEGATIVE_FIELDS = (
     "apply_async_depth",
 )
 _OPTIONAL_BOOLEAN_FIELDS = (
+    "lease_renewal",
     "reclaim_expired",
     "complete_independent",
     "protocol_wake_hints",
@@ -139,8 +140,7 @@ class WorkerConfig:
     An argument of ``worker(...)`` wins over them. ``None`` leaves the worker's own
     default. Not every worker uses every setting, and one it does not use is ignored
     without a word; the table in the configuration guide says which. For example the
-    lease of a workflow state is set at the state, and async queues always use 30
-    seconds.
+    lease of a sync workflow's state is set at the state.
 
     Attributes:
         workers: How many claim loops to run. Async workers only.
@@ -148,10 +148,11 @@ class WorkerConfig:
         command_connections: How many connections to use for everything but claims.
         claim_connections: How many connections to use for claims.
         batch_size: How many Flows to claim at once. 10 when left out.
-        lease_ms: How long the worker holds a claimed Flow, in milliseconds. Sync
-            queues only.
-        priority: Take only Flows of this priority, 0 to 2. 0 when left out. To take all,
-            give ``priority=None`` to ``worker()``.
+        lease_ms: How long the worker holds a claimed Flow, in milliseconds. 30 seconds
+            when left out. A sync workflow's state can set its own.
+        lease_renewal: ``False`` does not renew the leases while handlers run.
+        priority: Take only Flows of this priority, 0 to 2. All, highest first, when left
+            out.
         reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
             worker. Sync workers only.
         reclaim_ratio: How much of a claim goes to those first, in percent.
@@ -180,7 +181,8 @@ class WorkerConfig:
         complete_async_depth: Finish up to this many batches in the background, while
             the next handlers run. ``0`` waits for each.
         fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
-            request, when no payloads and named values are loaded.
+            request. It needs ``claim_payload=False`` and no ``claim_values``, and in sync
+            workers ``claim_drain_batches`` of 2 or more.
         apply_async_depth: The same as ``complete_async_depth``, for workflows.
         server_shards: Into how many groups to divide the partitions the server
             chose, 1 to 1,024. Async workers only.
@@ -231,6 +233,7 @@ class WorkerConfig:
     producer_loop_thread: bool | None = None
     empty_claim_cooldown_s: float | None = None
     partial_claim_cooldown_s: float | None = None
+    lease_renewal: bool | None = None
 
     def __post_init__(self) -> None:
         """Refuse values that could not work, before anything is sent."""

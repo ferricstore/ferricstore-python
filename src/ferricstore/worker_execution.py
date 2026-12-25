@@ -19,6 +19,7 @@ from ferricstore.worker_core import (
     WorkerTerminalState,
 )
 from ferricstore.worker_drain import DrainProgress, HeldJobs, WorkerDrain
+from ferricstore.worker_lease import LeaseKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 _DRAIN_TIMED_OUT: Final = "worker drain timed out"
@@ -27,6 +28,7 @@ _DRAIN_TIMED_OUT: Final = "worker drain timed out"
 class QueueWorkerRunLifecycleHost(Protocol):
     """Run-state coordination required while stopping a worker."""
 
+    _drain: WorkerDrain
     _running: bool
     _stop_event: threading.Event
     _thread: threading.Thread | None
@@ -102,6 +104,7 @@ class QueueWorkerClaimPlanHost(Protocol):
         claim_partition_keys: list[str | bytes] | None,
         limit: int,
         block_ms: int | None,
+        ahead: Future[list[FlowJob]] | None = None,
     ) -> list[FlowJob]: ...
 
     def _complete_and_claim_flows(
@@ -112,7 +115,7 @@ class QueueWorkerClaimPlanHost(Protocol):
         claim_partition_keys: list[str | bytes] | None,
         limit: int,
         block_ms: int | None,
-    ) -> list[FlowJob]: ...
+    ) -> tuple[list[FlowJob], QueueFlowWorkerResult]: ...
 
     def _run_batch_handler(
         self,
@@ -206,6 +209,8 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
     except BaseException as exc:
         if error is None:
             error = exc
+    if isinstance(self._drain.keeper, LeaseKeeper):
+        self._drain.keeper.close()
     for attribute in ("_executor", "_completion_executor"):
         executor = cast(ThreadPoolExecutor | None, getattr(self, attribute))
         if executor is None:
@@ -257,7 +262,6 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
 class QueueWorkerDrainHost(QueueWorkerRunLifecycleHost, Protocol):
     """Run state and completions required to drain a worker."""
 
-    _drain: WorkerDrain
     _pending_claims: list[_PendingClaim]
     _pending_completions: deque[Future[QueueFlowWorkerResult]]
     _totals: QueueFlowWorkerResult
@@ -384,28 +388,24 @@ def drain_claim_plan(
         and (pending_claim_future is not None or self._can_claim_more())
     ):
         limit = min(self.batch_size, remaining_credit)
-        if pending_claim_future is not None:
-            jobs = pending_claim_future.result()
-            pending_claim_future = None
-        elif pending_complete is None:
+        if pending_complete is None:
             jobs = self._claim_flows(
                 claim_partition_key=claim_partition_key,
                 claim_partition_keys=claim_partition_keys,
                 limit=limit,
                 block_ms=block_ms,
+                ahead=pending_claim_future,
             )
+            pending_claim_future = None
         else:
-            jobs = self._complete_and_claim_flows(
+            jobs, finished = self._complete_and_claim_flows(
                 pending_complete,
                 claim_partition_key=claim_partition_key,
                 claim_partition_keys=claim_partition_keys,
                 limit=limit,
                 block_ms=block_ms,
             )
-            result = self._merge_results(
-                result,
-                QueueFlowWorkerResult(completed=len(pending_complete.jobs)),
-            )
+            result = self._merge_results(result, finished)
             pending_complete = None
         result = self._merge_results(result, QueueFlowWorkerResult(claim_calls=1))
         if not jobs:

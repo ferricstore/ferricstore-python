@@ -647,9 +647,12 @@ def validate_limit_spend(
     *,
     shard_id: object,
     amount: object,
+    ttl_ms: object | None,
     now_ms: object | None,
 ) -> None:
     _validate_limit_common(scope, shard_id=shard_id, amount=amount, now_ms=now_ms)
+    if ttl_ms is not None:
+        _validate_exact_positive_int(ttl_ms, name="ttl_ms")
 
 
 def validate_limit_reservation_ids(value: object) -> tuple[str, ...]:

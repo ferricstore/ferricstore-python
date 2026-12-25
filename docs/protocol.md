@@ -122,7 +122,8 @@ with client.transaction(key="account:{42}", watch=["account:{42}"]) as tx:
     tx.command("SET", "account:{42}", b"updated")
 ```
 
-`WATCH` is sent before `MULTI` on the same reserved connection. Direct
+`WATCH` is sent before `MULTI` on the same reserved connection; `multi=False` leaves the
+`MULTI` to you, after you read what you watch. Direct
 `MULTI`, `EXEC`, `DISCARD`, `WATCH`, and `UNWATCH` calls are rejected on shared
 root executors, including a direct native adapter; only an explicitly acquired
 session may carry raw transaction state. A topology router also validates the

@@ -54,6 +54,7 @@ from ferricstore.protocol_constants import (
     _STATUS_OK,
     ProtocolResponse,
 )
+from ferricstore.protocol_flow_compact_responses import ClaimJobColumns, decode_jobs_of_any_layout
 from ferricstore.protocol_flow_compact_responses import (
     decode_fast_complete_and_claim as _decode_fast_complete_and_claim,
 )
@@ -76,7 +77,7 @@ from ferricstore.protocol_response_collections import (
 from ferricstore.protocol_response_contracts import (
     require_compact_collection_count as _require_compact_collection_count,
 )
-from ferricstore.protocol_response_contracts import validate_response_cardinality
+from ferricstore.protocol_response_contracts import uniform_ok, validate_response_cardinality
 from ferricstore.protocol_response_primitives import (
     _read_compact_binary,
     _read_compact_optional_binary,
@@ -276,7 +277,7 @@ def _try_fast_complete_and_claim(
         data,
         offset,
         budget,
-        lambda d, o, c, w, b: _try_decode_custom_claim_jobs_width(d, o, c, w, budget=b),
+        _try_decode_custom_claim_jobs_columns,
     )
 
 
@@ -287,7 +288,7 @@ def _try_fast_push_batch(
         data,
         offset,
         budget,
-        lambda d, o, c, w, b: _try_decode_custom_claim_jobs_width(d, o, c, w, budget=b),
+        _try_decode_custom_claim_jobs_columns,
     )
 
 
@@ -385,28 +386,9 @@ def _try_decode_custom_claim_jobs(
         offset += 1
         count = _read_u32(data, offset)
         offset += 4
-        budget.consume(count)
-        checkpoint = budget.checkpoint()
-        limit_error: DecodedCollectionLimitError | None = None
-        for width in (6, 5, 4):
-            budget.restore(checkpoint)
-            try:
-                decoded = _try_decode_custom_claim_jobs_width(
-                    data,
-                    offset,
-                    count,
-                    width,
-                    budget=budget,
-                )
-            except DecodedCollectionLimitError as exc:
-                if limit_error is None:
-                    limit_error = exc
-                continue
-            if decoded is not None:
-                return decoded
-        if limit_error is not None:
-            raise limit_error
-        return None
+        return decode_jobs_of_any_layout(
+            data, offset, count, budget, _try_decode_custom_claim_jobs_columns
+        )
     except DecodedCollectionLimitError:
         raise
     except DuplicateProtocolMapKeyError:
@@ -415,18 +397,17 @@ def _try_decode_custom_claim_jobs(
         return None
 
 
-def _try_decode_custom_claim_jobs_width(
+def _try_decode_custom_claim_jobs_columns(
     data: bytes,
     offset: int,
     count: int,
-    width: int,
-    *,
+    columns: ClaimJobColumns,
     budget: DecodeBudget,
 ) -> list[list[Any]] | None:
     try:
         items: list[list[Any] | None] = [None] * count
         for index in range(count):
-            budget.consume(width)
+            budget.consume(4 + len(columns))
             id_value, offset = _read_compact_binary(data, offset)
             partition, offset = _read_compact_optional_binary(data, offset)
             lease, offset = _read_compact_binary(data, offset)
@@ -434,17 +415,14 @@ def _try_decode_custom_claim_jobs_width(
             fencing = struct.unpack_from(">q", data, offset)[0]
             offset += 8
             row: list[Any] = [id_value, partition, lease, fencing]
-            if width == 5:
+            if "state" in columns:
+                run_state, offset = _read_compact_optional_binary(data, offset)
+                row.append(run_state)
+            if "attributes" in columns:
                 attrs, offset = _decode_value_at(data, offset, budget=budget)
                 if not isinstance(attrs, dict):
                     return None
                 row.append(attrs)
-            elif width == 6:
-                run_state, offset = _read_compact_optional_binary(data, offset)
-                attrs, offset = _decode_value_at(data, offset, budget=budget)
-                if not isinstance(attrs, dict):
-                    return None
-                row.extend([run_state, attrs])
             items[index] = row
         if offset != len(data):
             return None
@@ -924,6 +902,7 @@ def _decode_protocol_response(
         }
     if status == _STATUS_OK:
         validate_response_cardinality(opcode, value, expected_collection_items)
+        value = uniform_ok(opcode, value)
 
     return ProtocolResponse(
         lane_id=lane_id,
@@ -981,7 +960,7 @@ __all__ = [
     "_try_decode_custom_binary_list_list",
     "_try_decode_custom_binary_map_list",
     "_try_decode_custom_claim_jobs",
-    "_try_decode_custom_claim_jobs_width",
+    "_try_decode_custom_claim_jobs_columns",
     "_try_decode_custom_flow_record",
     "_try_decode_custom_flow_record_list",
     "_try_decode_custom_integer_list",

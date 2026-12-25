@@ -43,7 +43,7 @@ class SyncProtocolSubscriptionMixin:
         states: list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> Any:
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
@@ -61,7 +61,7 @@ class SyncProtocolSubscriptionMixin:
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
@@ -114,7 +114,7 @@ class SyncProtocolSubscriptionMixin:
         states: list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> None:
         """Remember what to ask for the next time a connection opens, without asking now.
@@ -128,7 +128,7 @@ class SyncProtocolSubscriptionMixin:
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
@@ -181,7 +181,7 @@ class AsyncProtocolSubscriptionMixin:
         states: list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> Any:
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
@@ -199,7 +199,7 @@ class AsyncProtocolSubscriptionMixin:
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 
@@ -252,7 +252,7 @@ class AsyncProtocolSubscriptionMixin:
         states: list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> None:
         """Remember what to ask for the next time a connection opens, without asking now.
@@ -266,7 +266,7 @@ class AsyncProtocolSubscriptionMixin:
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 

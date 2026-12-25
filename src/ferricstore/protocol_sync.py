@@ -35,7 +35,7 @@ from ferricstore.protocol_mset import (
 )
 from ferricstore.protocol_negotiation import mark_authenticated
 from ferricstore.protocol_pipeline_codec import (
-    _blocks_forever,
+    _command_wait_s,
     _compact_kv_keys_payload,
     _compact_kv_set_keys_value_payload,
     _expected_command_collection_items,
@@ -389,7 +389,7 @@ class ProtocolAdapter(
                 payload,
                 flags,
                 expected_collection_items=_expected_command_collection_items(args),
-                _expire_at_adapter_timeout=not _blocks_forever(args),
+                wait_s=_command_wait_s(args),
             )
             return self._value_future(response_future)
         return self.submit_prepared_command(self._prepare_protocol_command(args))
@@ -429,7 +429,7 @@ class ProtocolAdapter(
                 payload,
                 flags,
                 expected_collection_items=_expected_command_collection_items(args),
-                _expire_at_adapter_timeout=not _blocks_forever(args),
+                wait_s=_command_wait_s(args),
             )
             return self._value_future(response_future)
         return self.submit_prepared_command_on_lane(self._prepare_protocol_command(args), lane_id)
@@ -937,12 +937,13 @@ class ProtocolAdapter(
     def _attach_client_trace(
         self, response: ProtocolResponse, client_trace: dict[str, Any] | None
     ) -> ProtocolResponse:
-        if not client_trace:
+        if client_trace is None:
             return response
         trace = dict(response.trace or {})
-        client = dict(trace.get("client") or {})
-        client.update(client_trace)
-        trace["client"] = client
+        for name, value in (trace.get("client") or {}).items():
+            client_trace.setdefault(name, value)
+        # The same dict: an answer can come before the sender has noted its own times.
+        trace["client"] = client_trace
         return replace(response, trace=trace)
 
     def _batch_item_value(self, item: Any) -> Any:

@@ -16,6 +16,7 @@ from ferricstore.command_helpers import (
     _set_args,
     _validate_mset_slots,
     _xread_args,
+    _zadd_conditions,
 )
 from ferricstore.config_validation import validate_bool, validate_positive_int
 
@@ -2246,7 +2247,17 @@ class AsyncDataCommandsMixin:
         """
         return await self.command("SSCAN", key, cursor, *args)
 
-    async def zadd(self, key: str, mapping: dict[Any, float]) -> int:
+    async def zadd(
+        self,
+        key: str,
+        mapping: dict[Any, float],
+        *,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+        ch: bool = False,
+    ) -> int:
         """Add members with a score to a sorted set, or change their score.
 
         A sorted set keeps its members in the order of a number: points, prices, times.
@@ -2255,20 +2266,35 @@ class AsyncDataCommandsMixin:
             key: The sorted set. It is created when it does not exist.
             mapping: Members and their scores. Members are sent as they are, without the
                 client's codec.
+            nx: Only add new members; leave the scores of the others.
+            xx: Only change members that are there; add none.
+            gt: Change a score only to a higher one. New members are added all the same.
+            lt: Change a score only to a lower one. New members are added all the same.
+            ch: Count the changed scores as well as the new members.
 
         Returns:
-            How many members are new. Changed scores do not count.
+            How many members are new. With ``ch``, also those whose score changed.
 
-        This method has no conditions such as "only when higher". Send those as
-        ``client.command("COMMAND_EXEC", "ZADD", key, "GT", score, member)``.
+        Raises:
+            ValueError: Conditions that exclude each other were given together: ``nx`` with
+                ``xx``, ``gt`` or ``lt``, or ``gt`` with ``lt``.
 
         Example:
             >>> await client.zadd("leaderboard", {"ada": 120, "bob": 95})
             2
+
+            Keep each player's best score:
+
+            >>> await client.zadd("leaderboard", {"ada": 80, "bob": 140}, gt=True, ch=True)
+            1
             >>> await client.zrevrange("leaderboard", 0, 0)
-            [b'ada']
+            [b'bob']
         """
-        args: builtins.list[Any] = ["ZADD", key]
+        args: builtins.list[Any] = [
+            "ZADD",
+            key,
+            *_zadd_conditions(nx=nx, xx=xx, gt=gt, lt=lt, ch=ch),
+        ]
         for member, score in mapping.items():
             args.extend([score, member])
         return int(await self.command(*args))
@@ -3314,9 +3340,8 @@ class AsyncDataCommandsMixin:
         requests may use different connections. Use ``client.transaction()``, which keeps
         one connection for the whole transaction.
 
-        Inside a transaction every command answers ``QUEUED``. Send commands with
-        ``tx.command(...)``: methods that return a number, such as ``tx.incr``, raise
-        ``ValueError`` there.
+        Inside a transaction every method answers ``QUEUED``. The real answers come from
+        ``session.execute()``, and are in ``session.results`` after the block.
 
         Example:
             >>> session = client.transaction("{acct}:ada")

@@ -80,11 +80,9 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             correlation_id: An id of your own that ties it to a request or a trace.
             run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
                 Now when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
-            priority: 0, 1 or 2. Higher is claimed first. 0 when left out. Queue and
-                workflow workers take only priority 0 unless they are made with
-                ``priority=None``.
+            priority: 0, 1 or 2. Higher is claimed first. 0 when left out.
             idempotent: ``True`` accepts a second call with the same content, so your
                 own retry is safe. The same id with other content is still refused.
             retention_ttl_ms: How long to keep the Flow after it ends, in milliseconds.
@@ -122,8 +120,8 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             >>> (await client.get("order-1042")).state
             'queued'
         """
-        now_ms = now_ms if now_ms is not None else _now_ms()
-        args: builtins.list[Any] = ["FLOW.CREATE", id, "TYPE", type, "STATE", state, "NOW", now_ms]
+        args: builtins.list[Any] = ["FLOW.CREATE", id, "TYPE", type, "STATE", state]
+        _append(args, "NOW", now_ms)
         _append(args, "PARTITION", partition_key)
         _append_encoded(args, "PAYLOAD", self.codec, payload)
         _append(args, "PARENT_FLOW_ID", parent_flow_id)
@@ -150,6 +148,9 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
         payload: Any = None,
         state: str = "queued",
         partition_key: str | bytes | None = None,
+        parent_flow_id: str | None = None,
+        root_flow_id: str | None = None,
+        correlation_id: str | None = None,
         run_at_ms: int | None = None,
         now_ms: int | None = None,
         priority: int | None = 0,
@@ -162,7 +163,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
         value_refs: dict[str, str] | None = None,
         return_record: bool = False,
     ) -> FlowRecord | bytes:
-        """Add one job to a queue: ``create`` without the options about families.
+        """Add one job to a queue: ``create`` that starts in ``queued``.
 
         Use it for plain background jobs, where every Flow of a type goes through the
         one state ``queued``.
@@ -175,12 +176,15 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             state: The state it starts in.
             partition_key: The group it belongs to, such as a tenant. Give the same one
                 in every later call about this job.
+            parent_flow_id: A note of which Flow it came from.
+            root_flow_id: A note of the first Flow of the family. Its own id when left
+                out.
+            correlation_id: An id of your own that ties it to a request or a trace.
             run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
                 Now when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
-            priority: 0, 1 or 2. Higher is claimed first. Queue and workflow workers
-                take only priority 0 unless they are made with ``priority=None``.
+            priority: 0, 1 or 2. Higher is claimed first.
             idempotent: ``True`` accepts a second call with the same content.
             retention_ttl_ms: How long to keep the Flow after it ends, in milliseconds.
                 The type's policy decides when left out, else 7 days.
@@ -217,6 +221,9 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             state=state,
             payload=payload,
             partition_key=partition_key,
+            parent_flow_id=parent_flow_id,
+            root_flow_id=root_flow_id,
+            correlation_id=correlation_id,
             run_at_ms=run_at_ms,
             now_ms=now_ms,
             priority=priority,
@@ -270,7 +277,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             parent_flow_id: A note of which Flow it came from.
             root_flow_id: A note of the first Flow of the family.
             correlation_id: An id of your own that ties it to a request or a trace.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             priority: 0, 1 or 2, for when another worker has to claim it.
             retention_ttl_ms: How long to keep the Flow after it ends, in milliseconds.
@@ -307,7 +314,6 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             ... )
             b'OK'
         """
-        now_ms = now_ms if now_ms is not None else _now_ms()
         args: builtins.list[Any] = [
             "FLOW.START_AND_CLAIM",
             id,
@@ -319,9 +325,8 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             worker,
             "LEASE_MS",
             lease_ms,
-            "NOW",
-            now_ms,
         ]
+        _append(args, "NOW", now_ms)
         _append(args, "PARTITION", partition_key)
         _append_encoded(args, "PAYLOAD", self.codec, payload)
         _append(args, "PARENT_FLOW_ID", parent_flow_id)
@@ -365,7 +370,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             steps: How many steps, up to 1,000, named ``step_1``, ``step_2`` and so on.
             worker: The name to record as the worker.
             lease_ms: The lease to record, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             payload: The input to store with every Flow, run through the client's codec.
             result: The result to store with every Flow, run through the client's codec.
@@ -457,7 +462,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             state_meta: Facts about the state they start in, for all of them.
 
         Returns:
-            A list in the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error",
+            A list in the order of ``items``: ``b"OK"``, or ``[b"error",
             reason]`` for a job that was refused. Look for those: a refused job does not
             raise. ``[]`` when ``items`` is empty.
 
@@ -580,7 +585,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -600,7 +605,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             ...     type="email",
             ...     independent=True,
             ... )
-            [b'ok', [b'error', b'ERR flow already exists']]
+            [b'OK', [b'error', b'ERR flow already exists']]
         """
         if not items:
             return []
@@ -653,7 +658,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             override: ``True`` replaces a value that is there under that name.
             ttl_ms: Remove a shared value after this many milliseconds. It is kept when
                 left out. Not for a named value, which goes when its Flow goes.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -682,9 +687,8 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
         args: builtins.list[Any] = [
             "FLOW.VALUE.PUT",
             self.codec.encode(value),
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
         ]
+        _append(args, "NOW", now_ms)
         _append(args, "PARTITION", partition_key)
         _append(args, "OWNER_FLOW_ID", owner_flow_id)
         _append(args, "NAME", name)
@@ -773,7 +777,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             transition_to: Move it to this state. Needs ``if_state``.
             run_at_ms: With a move: not to be claimed before this time, in milliseconds
                 since 1970.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             priority: With a move: the new priority, 0, 1 or 2.
             values: Named values to leave with the Flow, run through the client's codec.
@@ -818,7 +822,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             _append(args, "IF_STATE", if_state)
         _append(args, "TRANSITION_TO", transition_to)
         _append(args, "RUN_AT", run_at_ms)
-        _append(args, "NOW", now_ms if now_ms is not None else _now_ms())
+        _append(args, "NOW", now_ms)
         _append_priority(args, priority)
         _append_named_values(
             args,

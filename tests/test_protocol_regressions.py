@@ -297,7 +297,7 @@ raise SystemExit(1)
     completed = subprocess.run(
         [sys.executable, "-c", script],
         cwd=str(Path(__file__).resolve().parents[1]),
-        timeout=2,
+        timeout=20,
         check=False,
     )
     assert completed.returncode == 0

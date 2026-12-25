@@ -397,19 +397,25 @@ class _ClientCoreMixin(_ClientMixinBase):
         key: str | bytes | None = None,
         *,
         watch: Sequence[str] | None = None,
+        multi: bool = True,
     ) -> TransactionSession:
         """Run several key-value commands as one unit: all of them, or none.
 
-        The block sends its commands when it ends. Inside it every command answers
-        ``b"QUEUED"``, so methods that turn the answer into a number, such as ``incr``, fail
-        there: use ``command``. All keys must share a slot; see ``cluster_keyslot``.
+        The server does the commands when the block ends. Inside it every method answers
+        ``b"QUEUED"``; the real answers are in ``results`` of the session afterwards. All keys
+        must share a slot; see ``cluster_keyslot``.
+
+        To decide by what a key holds, watch it, read it, and call ``multi`` when you start to
+        write, as in the second example.
 
         Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
         Args:
             key: One of the keys you will use, so that the right connection is chosen.
-            watch: Keys that must not change before the block is sent. If one did, nothing
-                is done.
+            watch: Keys that must not change before the block ends. If one did, nothing is
+                done, and the block raises ``TransactionAbortedError``.
+            multi: ``False`` lets you read first: commands are done at once until you call
+                ``tx.multi()``.
 
         Returns:
             A :class:`TransactionSession`.
@@ -422,8 +428,19 @@ class _ClientCoreMixin(_ClientMixinBase):
             ...     queued = tx.command("INCRBY", "{acme}:to", 30)
             >>> client.kv_get("{acme}:to")
             b'30'
+
+            Sell one when there is one, even when others sell at the same time:
+
+            >>> client.incrby("stock", 3)
+            3
+            >>> with client.transaction(watch=["stock"], multi=False) as tx:
+            ...     if int(tx.kv_get("stock")) > 0:
+            ...         started = tx.multi()
+            ...         queued = tx.decr("stock")
+            >>> client.kv_get("stock")
+            b'2'
         """
-        return TransactionSession(cast(FlowClient, self), key=key, watch=watch)
+        return TransactionSession(cast(FlowClient, self), key=key, watch=watch, multi=multi)
 
     def pubsub_session(self) -> PubSubSession:
         """Open a session that receives messages others ``publish``.
@@ -521,7 +538,7 @@ class _ClientCoreMixin(_ClientMixinBase):
         states: builtins.list[str] | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
-        priority: int | None = 0,
+        priority: int | None = None,
         limit: int | None = None,
     ) -> Any:
         """Ask the server to tell you when Flows become ready, instead of asking again and again.
@@ -538,7 +555,7 @@ class _ClientCoreMixin(_ClientMixinBase):
             states: Only these states. Give this or ``state``.
             partition_key: Only this partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
-            priority: Only this priority; ``None`` for every one.
+            priority: Only this priority, 0 to 2. Every one when left out.
             limit: How many ready Flows you can take. The server stops telling you after
                 that many, until you subscribe again.
 

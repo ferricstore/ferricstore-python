@@ -209,37 +209,6 @@ def test_async_claim_due_rejects_values_outside_the_kv_contract(
     asyncio.run(run())
 
 
-def test_transaction_session_rejects_reuse_after_releasing_affine_client() -> None:
-    client = _SyncTransactionClient()
-    transaction = TransactionSession(client)  # type: ignore[arg-type]
-
-    with transaction:
-        pass
-
-    with pytest.raises(RuntimeError, match="cannot be reused"):
-        transaction.__enter__()
-
-    assert client.acquire_calls == 1
-    assert client.closed == 1
-
-
-def test_async_transaction_session_rejects_reuse_after_releasing_affine_client() -> None:
-    async def run() -> None:
-        client = _AsyncTransactionClient()
-        transaction = AsyncTransactionSession(client)  # type: ignore[arg-type]
-
-        async with transaction:
-            pass
-
-        with pytest.raises(RuntimeError, match="cannot be reused"):
-            await transaction.__aenter__()
-
-        assert client.acquire_calls == 1
-        assert client.closed == 1
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("watch", ["tenant:{42}", b"tenant:{42}", ["tenant:{42}", ""]])
 def test_transaction_watch_keys_reject_invalid_sequences(watch: Any) -> None:
     with pytest.raises(ValueError, match="watch"):

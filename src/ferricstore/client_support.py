@@ -4,22 +4,21 @@ from __future__ import annotations
 
 import builtins
 import time
+from collections.abc import Sequence
 from typing import Any, cast
 
 from ferricstore.client_helpers import (
     _append_claimed_items_args,
     _append_fenced_items_args,
     _append_read_options,
-    _split_flow_state_policy,
+    _flow_record,
 )
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.errors import FerricStoreError, OverloadedError
-from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     ClaimedFlow,
     FencedItem,
     FlowRecord,
-    FlowStatePolicyLike,
 )
 
 _ZERO_RETRY_DELAY_SECONDS = 0.0
@@ -35,7 +34,7 @@ class _ClientSupportMixin(_ClientMixinBase):
         self,
         args: builtins.list[Any],
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         command: str,
     ) -> builtins.list[Any]:
         return _append_claimed_items_args(args, partition_key, items, command)
@@ -48,6 +47,7 @@ class _ClientSupportMixin(_ClientMixinBase):
         command: str,
         *,
         include_lease: bool = False,
+        lease_needed: bool = True,
     ) -> builtins.list[Any]:
         return _append_fenced_items_args(
             args,
@@ -55,43 +55,11 @@ class _ClientSupportMixin(_ClientMixinBase):
             items,
             command,
             include_lease=include_lease,
+            lease_needed=lease_needed,
         )
-
-    def _append_retry_policy(self, args: builtins.list[Any], policy: RetryPolicy) -> None:
-        args.extend(
-            [
-                "MAX_RETRIES",
-                policy.max_retries,
-                "BACKOFF",
-                policy.backoff,
-                "BASE_MS",
-                policy.base_ms,
-                "MAX_MS",
-                policy.max_ms,
-                "JITTER_PCT",
-                policy.jitter_pct,
-                "EXHAUSTED_TO",
-                policy.exhausted_to,
-            ]
-        )
-
-    def _append_state_policy(self, args: builtins.list[Any], policy: FlowStatePolicyLike) -> None:
-        mode, retry = _split_flow_state_policy(policy)
-        if mode is not None:
-            args.extend(["MODE", mode.upper()])
-        if retry is not None:
-            self._append_retry_policy(args, retry)
 
     def _record(self, value: dict[Any, Any]) -> FlowRecord:
-        raw_payload = value.get("payload") if "payload" in value else value.get(b"payload")
-        raw_values = value.get("values") if "values" in value else value.get(b"values")
-        values = None
-        if isinstance(raw_values, dict):
-            values = {
-                (key.decode() if isinstance(key, bytes) else str(key)): self.codec.decode(item)
-                for key, item in raw_values.items()
-            }
-        return FlowRecord.from_resp(value, payload=self.codec.decode(raw_payload), values=values)
+        return _flow_record(self.codec, value)
 
     def _record_or_get(
         self,

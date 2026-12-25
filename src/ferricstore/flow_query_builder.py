@@ -262,10 +262,6 @@ def build_flow_lineage_query(
 ) -> tuple[str, dict[str, Any]]:
     if selector not in _LINEAGE_SELECTORS:
         raise ValueError("lineage selector must be parent_flow_id, root_flow_id, or correlation_id")
-    if terminal_only not in {None, False}:
-        raise ValueError("terminal_only cannot be combined with a lineage query")
-    if attributes:
-        raise ValueError("FLOW.QUERY lineage does not support attribute predicates")
     builder = _builder(
         partition_key,
         count=count,
@@ -274,7 +270,9 @@ def build_flow_lineage_query(
         consistent_projection=consistent_projection,
     )
     builder.equality(selector, "lineage_id", _required_text(identifier, "lineage id"))
-    if state not in {None, "any"}:
+    if _optional_bool(terminal_only, "terminal_only"):
+        _add_terminal_state(builder, state)
+    elif state not in {None, "any"}:
         builder.equality("state", "state", _required_text(state, "state"))
     builder.metadata("attribute", attributes or {})
     builder.window(from_ms, to_ms)

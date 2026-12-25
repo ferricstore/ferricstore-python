@@ -27,6 +27,7 @@ from ferricstore.protocol_pipeline_codec import (
     _compact_kv_set_pairs_payload,
 )
 
+_ZADD_OPTIONS = frozenset({"NX", "XX", "GT", "LT", "CH", "INCR"})
 _BasicCommandBuilder = Callable[[str, tuple[Any, ...], int], ProtocolCommand]
 
 
@@ -47,7 +48,7 @@ def _build_control_protocol_command(
     if name == "OPTIONS":
         return ProtocolCommand(opcode, {}, 0)
     if name == "ROUTE":
-        return ProtocolCommand(opcode, {"key": _require_arg(args, 0, name)}, 0)
+        return ProtocolCommand(opcode, {"key": _text_arg(args, 0, name)}, 0)
     if name == "ROUTE_BATCH":
         return ProtocolCommand(opcode, {"keys": list(args)}, 0)
     if name == "SHARDS":
@@ -63,31 +64,35 @@ def _build_control_protocol_command(
 
 def _build_kv_protocol_command(name: str, args: tuple[Any, ...], opcode: int) -> ProtocolCommand:
     if name == "GET":
-        return ProtocolCommand(opcode, {"key": _require_arg(args, 0, name)})
+        return ProtocolCommand(opcode, {"key": _text_arg(args, 0, name)})
     if name == "SET":
-        payload = {"key": _require_arg(args, 0, name), "value": _require_arg(args, 1, name)}
+        payload: dict[str, Any] = {
+            "key": _text_arg(args, 0, name),
+            "value": _text_arg(args, 1, name),
+        }
         payload.update(_kv_set_options(args[2:]))
         return ProtocolCommand(opcode, payload)
     if name == "DEL":
-        return ProtocolCommand(opcode, {"keys": list(args)})
+        return ProtocolCommand(opcode, {"keys": _text_args(args, 0, name)})
     if name == "MGET":
         compact = _compact_kv_keys_payload(args, 2)
         if compact is not None:
             return ProtocolCommand(opcode, compact, flags=_FLAG_CUSTOM_PAYLOAD)
-        return ProtocolCommand(opcode, {"keys": list(args)})
+        return ProtocolCommand(opcode, {"keys": _text_args(args, 0, name)})
     if name == "MSET":
         if not args or len(args) % 2 != 0:
             raise InvalidCommandError("MSET requires key/value pairs")
         compact = _compact_kv_set_pairs_payload(args)
         if compact is not None:
             return ProtocolCommand(opcode, compact, flags=_FLAG_CUSTOM_PAYLOAD)
-        pairs = [[args[idx], args[idx + 1]] for idx in range(0, len(args), 2)]
+        texts = _text_args(args, 0, name)
+        pairs = [texts[idx : idx + 2] for idx in range(0, len(texts), 2)]
         return ProtocolCommand(opcode, {"pairs": pairs})
     if name == "CAS":
         payload = {
-            "key": _require_arg(args, 0, name),
-            "expected": _require_arg(args, 1, name),
-            "value": _require_arg(args, 2, name),
+            "key": _text_arg(args, 0, name),
+            "expected": _text_arg(args, 1, name),
+            "value": _text_arg(args, 2, name),
         }
         idx = 3
         expiry_seen = False
@@ -121,19 +126,19 @@ def _build_coordination_protocol_command(
         return ProtocolCommand(
             opcode,
             {
-                "key": _require_arg(args, 0, name),
-                "owner": _require_arg(args, 1, name),
+                "key": _text_arg(args, 0, name),
+                "owner": _text_arg(args, 1, name),
                 "ttl_ms": _require_arg(args, 2, name),
             },
         )
     if name == "UNLOCK":
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "owner": _require_arg(args, 1, name)},
+            {"key": _text_arg(args, 0, name), "owner": _text_arg(args, 1, name)},
         )
     if name == "RATELIMIT.ADD":
         payload = {
-            "key": _require_arg(args, 0, name),
+            "key": _text_arg(args, 0, name),
             "window_ms": _require_arg(args, 1, name),
             "max": _require_arg(args, 2, name),
         }
@@ -141,7 +146,7 @@ def _build_coordination_protocol_command(
             payload["count"] = _require_arg(args, 3, name)
         return ProtocolCommand(opcode, payload)
     if name == "FETCH_OR_COMPUTE":
-        payload = {"key": _require_arg(args, 0, name), "ttl_ms": _require_arg(args, 1, name)}
+        payload = {"key": _text_arg(args, 0, name), "ttl_ms": _require_arg(args, 1, name)}
         if len(args) > 2:
             payload["hint"] = _require_arg(args, 2, name)
         return ProtocolCommand(opcode, payload)
@@ -149,9 +154,9 @@ def _build_coordination_protocol_command(
         return ProtocolCommand(
             opcode,
             {
-                "key": _require_arg(args, 0, name),
+                "key": _text_arg(args, 0, name),
                 "token": _require_arg(args, 1, name),
-                "value": _require_arg(args, 2, name),
+                "value": _text_arg(args, 2, name),
                 "ttl_ms": _require_arg(args, 3, name),
             },
         )
@@ -159,7 +164,7 @@ def _build_coordination_protocol_command(
         return ProtocolCommand(
             opcode,
             {
-                "key": _require_arg(args, 0, name),
+                "key": _text_arg(args, 0, name),
                 "token": _require_arg(args, 1, name),
                 "message": _require_arg(args, 2, name),
             },
@@ -172,21 +177,21 @@ def _build_hash_protocol_command(name: str, args: tuple[Any, ...], opcode: int) 
     if name == "HSET":
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "fields": _field_value_map(name, args[1:])},
+            {"key": _text_arg(args, 0, name), "fields": _field_value_map(name, args[1:])},
         )
     if name == "HGET":
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "field": _require_arg(args, 1, name)},
+            {"key": _text_arg(args, 0, name), "field": _text_arg(args, 1, name)},
         )
     if name == "HMGET":
         _require_values(name, args, 1)
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "fields": list(args[1:])},
+            {"key": _text_arg(args, 0, name), "fields": _text_args(args, 1, name)},
         )
     if name == "HGETALL":
-        return ProtocolCommand(opcode, {"key": _require_arg(args, 0, name)})
+        return ProtocolCommand(opcode, {"key": _text_arg(args, 0, name)})
 
     raise InvalidCommandError(f"unsupported hash protocol command {name}")
 
@@ -196,10 +201,10 @@ def _build_list_protocol_command(name: str, args: tuple[Any, ...], opcode: int) 
         _require_values(name, args, 1)
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "values": list(args[1:])},
+            {"key": _text_arg(args, 0, name), "values": _text_args(args, 1, name)},
         )
     if name in {"LPOP", "RPOP"}:
-        payload = {"key": _require_arg(args, 0, name)}
+        payload: dict[str, Any] = {"key": _text_arg(args, 0, name)}
         if len(args) > 1:
             payload["count"] = _int_arg(args[1], name)
         return ProtocolCommand(opcode, payload)
@@ -207,7 +212,7 @@ def _build_list_protocol_command(name: str, args: tuple[Any, ...], opcode: int) 
         return ProtocolCommand(
             opcode,
             {
-                "key": _require_arg(args, 0, name),
+                "key": _text_arg(args, 0, name),
                 "start": _int_arg(_require_arg(args, 1, name), name),
                 "stop": _int_arg(_require_arg(args, 2, name), name),
             },
@@ -221,14 +226,14 @@ def _build_set_protocol_command(name: str, args: tuple[Any, ...], opcode: int) -
         _require_values(name, args, 1)
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "members": list(args[1:])},
+            {"key": _text_arg(args, 0, name), "members": _text_args(args, 1, name)},
         )
     if name == "SMEMBERS":
-        return ProtocolCommand(opcode, {"key": _require_arg(args, 0, name)})
+        return ProtocolCommand(opcode, {"key": _text_arg(args, 0, name)})
     if name == "SISMEMBER":
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "member": _require_arg(args, 1, name)},
+            {"key": _text_arg(args, 0, name), "member": _text_arg(args, 1, name)},
         )
 
     raise InvalidCommandError(f"unsupported set protocol command {name}")
@@ -238,22 +243,24 @@ def _build_sorted_set_protocol_command(
     name: str, args: tuple[Any, ...], opcode: int
 ) -> ProtocolCommand:
     if name == "ZADD":
+        if len(args) > 1 and _command_token(args[1]) in _ZADD_OPTIONS:
+            return _command_exec_protocol_command(name, args)
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "items": _zadd_items(args[1:])},
+            {"key": _text_arg(args, 0, name), "items": _zadd_items(args[1:])},
         )
     if name == "ZREM":
         _require_values(name, args, 1)
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "members": list(args[1:])},
+            {"key": _text_arg(args, 0, name), "members": _text_args(args, 1, name)},
         )
     if name == "ZRANGE":
         return ProtocolCommand(opcode, _zrange_payload(args))
     if name == "ZSCORE":
         return ProtocolCommand(
             opcode,
-            {"key": _require_arg(args, 0, name), "member": _require_arg(args, 1, name)},
+            {"key": _text_arg(args, 0, name), "member": _text_arg(args, 1, name)},
         )
 
     raise InvalidCommandError(f"unsupported sorted-set protocol command {name}")
@@ -261,7 +268,7 @@ def _build_sorted_set_protocol_command(
 
 def _build_admin_protocol_command(name: str, args: tuple[Any, ...], opcode: int) -> ProtocolCommand:
     if name in {"CLUSTER.KEYSLOT", "FERRICSTORE.KEY_INFO"}:
-        key = _require_arg(args, 0, name)
+        key = _text_arg(args, 0, name)
         return ProtocolCommand(opcode, {"key": key, "args": [key]})
     return ProtocolCommand(opcode, {"args": list(args)})
 
@@ -401,9 +408,26 @@ def _kv_set_options(args: tuple[Any, ...]) -> dict[str, Any]:
 def _field_value_map(command: str, args: tuple[Any, ...]) -> dict[Any, Any]:
     if not args or len(args) % 2 != 0:
         raise InvalidCommandError(f"{command} requires field/value pairs")
-    if any(not isinstance(args[idx], (str, bytes)) for idx in range(0, len(args), 2)):
-        raise InvalidCommandError(f"{command} fields must be strings or bytes")
-    return {args[idx]: args[idx + 1] for idx in range(0, len(args), 2)}
+    return {_text_arg(args, idx, command): args[idx + 1] for idx in range(0, len(args), 2)}
+
+
+def _text_arg(args: tuple[Any, ...], index: int, command: str) -> str | bytes | bytearray:
+    """Take one key, value or member. A number becomes the text the server stores."""
+    value = _require_arg(args, index, command)
+    if isinstance(value, (str, bytes, bytearray)):
+        return value
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    raise InvalidCommandError(
+        f"{command} takes str, bytes or a number, not {type(value).__name__}; "
+        "encode the value first, or use the client's typed method"
+    )
+
+
+def _text_args(args: tuple[Any, ...], start: int, command: str) -> list[Any]:
+    return [_text_arg(args, index, command) for index in range(start, len(args))]
 
 
 def _require_values(command: str, args: tuple[Any, ...], start: int) -> None:
@@ -441,13 +465,13 @@ def _zadd_items(args: tuple[Any, ...]) -> list[list[Any]]:
             raise InvalidCommandError("ZADD score must be numeric") from exc
         if not math.isfinite(score):
             raise InvalidCommandError("ZADD score must be finite")
-        items.append([score, args[idx + 1]])
+        items.append([score, _text_arg(args, idx + 1, "ZADD")])
     return items
 
 
 def _zrange_payload(args: tuple[Any, ...]) -> dict[str, Any]:
     payload = {
-        "key": _require_arg(args, 0, "ZRANGE"),
+        "key": _text_arg(args, 0, "ZRANGE"),
         "start": _int_arg(_require_arg(args, 1, "ZRANGE"), "ZRANGE"),
         "stop": _int_arg(_require_arg(args, 2, "ZRANGE"), "ZRANGE"),
     }

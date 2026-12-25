@@ -66,8 +66,7 @@ of 30 euro
 
 `claim_values` loads the value together with the Flow. `ctx.value` fetches others with
 a request of its own, each time you ask; `ctx.value(name, local_cache=True)` keeps it
-for the rest of the handler. In an async workflow name every value in `claim_values`,
-because its claims are smaller: `ctx.value` returns `None` for the others.
+for the rest of the handler.
 
 You can also give values when you start a Flow, with a [signal](signals.md), or on their
 own:
@@ -174,9 +173,7 @@ print(len(whole))
 200000
 ```
 
-In a handler you need none of this for the payload, and none for a value that is named in
-`claim_values`: they come whole. For other values, ferricstore2 answers `ctx.value` with
-the same small dict, so name the large ones.
+In a handler you need none of this: the payload and `ctx.value` come whole.
 
 `value_max_bytes`, which many calls and `ValueConfig` take, is meant to leave out large
 named values. No server release acts on it yet, so do not count on it to protect a
@@ -184,15 +181,16 @@ worker's memory. `payload_max_bytes` does work for payloads.
 
 ## Results
 
-What a handler returns at the end is the result. Read it by its reference:
+What a handler returns at the end is the result. `get` leaves it out, because it can be
+large; ask for it with `payload=True`:
 
 ```python
-flow = client.get("invoice-7")
-print(flow.state, client.value_mget([flow.raw[b"result_ref"]]))
+flow = client.get("invoice-7", payload=True)
+print(flow.state, flow.result)
 ```
 
 ```text
-completed [{'sent': True}]
+completed {'sent': True}
 ```
 
 A parent gets the results of its [children](children.md) in one call,

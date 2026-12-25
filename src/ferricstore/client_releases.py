@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ferricstore.client_helpers import _flow_return
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.flow_release import release_command_args, release_many_args
-from ferricstore.types import ClaimedFlow, FlowRecord
+from ferricstore.types import ClaimedFlow, FencedItem, FlowRecord
 
 
 class _ClientReleasesMixin(_ClientMixinBase):
@@ -47,7 +47,7 @@ class _ClientReleasesMixin(_ClientMixinBase):
             run_at_ms: Not to be claimed before this time, in milliseconds since 1970.
                 At once when left out.
             reason: Why, in 1 to 64 bytes of text. Kept in the history.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
                 read on most servers.
@@ -95,7 +95,7 @@ class _ClientReleasesMixin(_ClientMixinBase):
     def release_many(
         self,
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         *,
         run_at_ms: int | None = None,
         reason: str | None = None,
@@ -120,7 +120,7 @@ class _ClientReleasesMixin(_ClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 

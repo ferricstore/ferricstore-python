@@ -13,10 +13,6 @@ from ferricstore.client_helpers import (
 )
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.config_validation import (
-    normalize_optional_max_active_ms,
-    validate_bool,
-    validate_optional_max_releases,
-    validate_optional_policy_generation,
     validate_string_sequence,
 )
 from ferricstore.governance_validation import (
@@ -37,6 +33,7 @@ from ferricstore.governance_validation import (
     validate_nonempty_string,
     validate_retention_cleanup,
 )
+from ferricstore.policy_args import install_policy_args
 from ferricstore.policy_types import PolicySnapshot
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -61,6 +58,9 @@ class _ClientGovernanceMixin(_ClientMixinBase):
         *,
         retry: RetryPolicy | None = None,
         states: dict[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -80,6 +80,12 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             states: Policies for single states: a :class:`FlowStatePolicy`, or a
                 :class:`RetryPolicy`. ``FlowStatePolicy.fifo()`` works one Flow at a time
                 in each partition, oldest first.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: The name of one fact in ``state_meta``, kept and shown
                 with the policy. ``search`` and ``query`` filter by any fact without it.
             max_active_ms: Give up on a Flow this many milliseconds after it was
@@ -114,23 +120,19 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             >>> policy.generation, policy.retry["max_retries"]
             (1, 5)
         """
-        validate_nonempty_string(type, name="type")
-        replace = validate_bool(replace, name="replace")
-        expected_generation = validate_optional_policy_generation(expected_generation)
-        if indexed_state_meta is not None:
-            validate_nonempty_string(indexed_state_meta, name="indexed_state_meta")
-        args: builtins.list[Any] = ["FLOW.POLICY.SET", type]
-        _append(args, "EXPECTED_GENERATION", expected_generation)
-        _append_bool(args, "REPLACE", replace)
-        _append(args, "MAX_ACTIVE_MS", normalize_optional_max_active_ms(max_active_ms))
-        _append(args, "MAX_RELEASES", validate_optional_max_releases(max_releases))
-        _append(args, "INDEXED_STATE_META", indexed_state_meta)
-        if retry is not None:
-            self._append_retry_policy(args, retry)
-        for state, policy in (states or {}).items():
-            validate_nonempty_string(state, name="state")
-            args.extend(["STATE", state])
-            self._append_state_policy(args, policy)
+        args = install_policy_args(
+            type,
+            retry=retry,
+            states=states,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
+            indexed_state_meta=indexed_state_meta,
+            max_active_ms=max_active_ms,
+            max_releases=max_releases,
+            replace=replace,
+            expected_generation=expected_generation,
+        )
         return PolicySnapshot.from_resp(self.executor.execute_command(*args))
 
     def policy_get(self, type: str, *, state: str | None = None) -> PolicySnapshot:
@@ -245,7 +247,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             timeout_ms: Too late to answer after this many milliseconds.
             expires_at_ms: Too late to answer after this time, in milliseconds since
                 1970. ``timeout_ms`` wins over it. Never when both are left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -311,7 +313,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             id: The approval's id.
             approver: Who decided.
             reason: Why.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -343,7 +345,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             id: The approval's id.
             approver: Who decided.
             reason: Why.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -526,7 +528,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
                 ``open_ms``. 1 when left out.
             half_open_success_threshold: How many of them must work before you close it.
                 1 when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -573,7 +575,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Args:
             scope: The service.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -640,7 +642,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             window_ms: How long a window is, in milliseconds. Needed the first time.
             reservation_id: Your name for this reservation. The same one again reserves
                 nothing more, so a retry is safe. Made up when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -694,7 +696,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             reservation_id: The reservation.
             actual_amount: What it cost. It may be more than was reserved, and 0.
             usage: Notes of your own, such as the model.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -736,7 +738,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
         Args:
             scope: The budget.
             reservation_id: The reservation.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -841,7 +843,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             amount: How many credits, 1 to 1,000.
             ttl_ms: How long they are yours unless you ask again, in milliseconds.
             limit: How many there are in all. Needed the first time.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -875,6 +877,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
         *,
         shard_id: int,
         amount: int,
+        ttl_ms: int | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         """Use credits that this process leased, for something it starts now.
@@ -883,7 +886,9 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             scope: The limit.
             shard_id: The number the credits were leased with.
             amount: How many to use, 1 to 1,000.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            ttl_ms: Keep all credits of this lease for at least this many milliseconds from
+                now. Their time stays as it is when left out, and never gets shorter.
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -900,10 +905,11 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             >>> spent["lease"]["available"], len(spent["reservation_ids"])
             (0, 1)
         """
-        validate_limit_spend(scope, shard_id=shard_id, amount=amount, now_ms=now_ms)
+        validate_limit_spend(scope, shard_id=shard_id, amount=amount, ttl_ms=ttl_ms, now_ms=now_ms)
         args: builtins.list[Any] = ["FLOW.LIMIT.SPEND", scope]
         _append(args, "SHARD_ID", shard_id)
         _append(args, "AMOUNT", amount)
+        _append(args, "TTL_MS", ttl_ms)
         _append(args, "NOW", now_ms)
         return cast(dict[str, Any], _normalize_admin_response(self.executor.execute_command(*args)))
 
@@ -921,7 +927,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             scope: The limit.
             shard_id: The number the credits were leased with.
             reservation_ids: The ids ``limit_spend`` returned.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -954,7 +960,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Args:
             scope: The limit.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -991,7 +997,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
             partition_key: Stands in for ``scope`` when that is left out: the server lists
                 the entries whose scope is this key.
             limit: At most this many, up to 1,000. 100 when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -1031,7 +1037,7 @@ class _ClientGovernanceMixin(_ClientMixinBase):
 
         Args:
             limit: At most this many Flows. 100 when left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:

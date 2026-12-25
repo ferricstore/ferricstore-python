@@ -18,6 +18,67 @@ The project is currently public alpha. APIs may change before `1.0`.
   a state without a handler, for a signal for example, stopped the worker with
   `ValueError`; the worker now asks for its own states only. The `lease_ms` of the
   states was ignored, and is used now.
+- Workers renew the lease of every Flow they hold until its handler is done, in
+  queue and workflow workers, sync and async. A handler may now take longer than
+  `lease_ms`, which says only how long the work of a crashed worker waits for
+  another one. `lease_renewal=False` turns it off.
+- Workers go on after trouble that used to end them: a Flow that another worker
+  took is counted in the new `lost` of the result, and after a lost connection the
+  worker asks again until the server is back. A worker ends when the server refuses
+  its password or rights, when it never reached the server, and with
+  `exception_policy="raise"`. An async worker can be started again after it ended.
+- Fixed Flows that ran twice or got stuck when one Flow of a batch was refused. The
+  others keep their results, and a refused batch raises its first error with all
+  answers in `error.results` (`complete_job_results`, `apply_job_mutations`,
+  `submit_commands`, pipelines and autobatch included).
+- A handler that returns something the codec cannot store ends its Flow as `failed`
+  with a clear error. It used to end the worker after the work was done.
+- **Changed:** workers, `claim_flows`, `complete_flows_and_claim_flows` and
+  `subscribe_flow_wake` take Flows of every priority, highest first, unless you name
+  one. The default was priority 0 only, so urgent Flows were never taken.
+- Workers of a type with a running limit ask for fewer Flows when the limit is near,
+  and wait when it is reached. They used to be refused for ever.
+- The server's clock counts for single commands and claims. The SDK no longer sends
+  this machine's time unless you set `now_ms`, so a wrong clock no longer delays new
+  work or shortens leases.
+- Commands that wait at the server (`block_ms`, `blpop`, `xread` with `block`) no
+  longer hold up other calls on the same connection, and get their waiting time on
+  top of the client's `timeout`. They used to raise `RequestOutcomeUnknownError`,
+  and the item that was taken could be lost.
+- `WorkerConfig(lease_ms=...)` reaches async queues and all workflow workers, and
+  `AsyncQueue.worker()` takes `priority`.
+- `ctx.value(...)` loads a value that did not come with the claim, whatever the
+  worker's settings, and a value over 64 KiB comes whole.
+- `client.get(id, payload=True)` returns the payload, the result and the error of a
+  Flow. `FlowRecord` has `attempts`, `created_at_ms`, `updated_at_ms`,
+  `next_run_at_ms`, `result_ref`, `error_ref` and the sizes as properties.
+- `install_policy` takes `indexed_attributes`, `retention_ttl_ms` and
+  `history_max_events` on every client, and `FlowStatePolicy` takes
+  `retention_ttl_ms`, `history_max_events` and `max_running`.
+- New error classes: `GovernanceError` with a `reason`, `LockNotOwnedError` and
+  `TransactionAbortedError`. A missing sketch or ACL user is no longer a
+  `FlowNotFoundError`, and an existing consumer group no `OverloadedError`.
+- Governance refusals of FerricStore 0.12.26 and older no longer end the connection.
+- Transactions: typed methods work inside the block (they answer `QUEUED`),
+  `client.transaction(watch=[...], multi=False)` lets you read before you call
+  `multi()`, and a block whose watched key changed raises `TransactionAbortedError`.
+- Fixed calls that always failed: `open_push_subscription(include_state=True)`,
+  `Workflow.start` with `parent_flow_id`, `root_flow_id` or `correlation_id`,
+  `step_continue` without `from_state`, `spawn_children(wait="none")` without
+  `success` and `failure`, `transition_many` for Flows that wait, `by_parent`,
+  `by_root` and `by_correlation` with `attributes` or `terminal_only`, and batches of
+  `FLOW.GET` or `FLOW.HISTORY` on ferricstore2.
+- `Queue.enqueue_many` takes ids and tuples as the async one does, `limit_spend` takes
+  `ttl_ms`, `zadd` takes `nx`, `xx`, `gt`, `lt` and `ch`, and numbers can be keys,
+  values and members in every command.
+- **Changed:** every `ok` of a many command is `b"OK"`, `acl_get_user` returns the same
+  dict on both servers and `None` for an unknown user, `ferricstore_hotness` lists all
+  `prefixes`, and claimed Flows know their `type`.
+- Types: `Queue` and `QueueClient` are no longer `Any`, handlers that are methods pass
+  a type check, `complete_many` and its siblings take `FencedItem`, and `JobMutation`
+  and `MutationKind` are exported.
+- Clearer messages for numbers the protocol cannot carry, and for a caller that waited
+  too long in `fetch_or_compute`.
 - Documented the whole SDK. Every public class, method, function and field now has
   a comment that says what it is for, with an example, and the guides in `docs/`
   cover every feature, from the quickstart to production and troubleshooting. The

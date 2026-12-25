@@ -91,7 +91,9 @@ client.create_many(
     type="email",
 )
 
-claims = client.claim_flows("email", worker="worker-1", partition_key="shop-7", limit=100)
+claims = client.claim_flows(
+    "email", worker="worker-1", partition_key="shop-7", limit=100, block_ms=1_000
+)
 print(len(claims))
 print(client.complete_jobs(claims, result="sent", return_ok_on_success=True))
 ```

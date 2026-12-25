@@ -28,6 +28,7 @@ class SyncPreparedCommandMixin(ABC):
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse: ...
 
     @abstractmethod
@@ -40,6 +41,7 @@ class SyncPreparedCommandMixin(ABC):
         *,
         timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse: ...
 
     @abstractmethod
@@ -52,6 +54,7 @@ class SyncPreparedCommandMixin(ABC):
         *,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
         _deadline: float | None = None,
         _expire_at_adapter_timeout: bool = True,
     ) -> tuple[int, Future[ProtocolResponse]]: ...
@@ -65,7 +68,7 @@ class SyncPreparedCommandMixin(ABC):
         flags: int = 0,
         *,
         expected_collection_items: int | None = None,
-        _expire_at_adapter_timeout: bool = True,
+        wait_s: float = 0.0,
     ) -> tuple[int, Future[ProtocolResponse]]: ...
 
     @abstractmethod
@@ -106,7 +109,7 @@ class SyncPreparedCommandMixin(ABC):
             command.lane_id,
             command.payload,
             command.flags,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return self._response_value(response)
@@ -148,7 +151,7 @@ class SyncPreparedCommandMixin(ABC):
             lane_id,
             command.payload,
             command.flags,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return self._response_value(response)
@@ -192,7 +195,7 @@ class SyncPreparedCommandMixin(ABC):
             command.lane_id,
             command.payload,
             command.flags | _FLAG_TRACE,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return {"value": self._response_value(response), "trace": response.trace or {}}
@@ -238,7 +241,7 @@ class SyncPreparedCommandMixin(ABC):
             lane_id,
             command.payload,
             command.flags | _FLAG_TRACE,
-            timeout=None if prepared.blocks_forever else _USE_ADAPTER_TIMEOUT,
+            wait_s=prepared.wait_s,
             expected_collection_items=prepared.expected_collection_items,
         )
         return {"value": self._response_value(response), "trace": response.trace or {}}
@@ -275,7 +278,7 @@ class SyncPreparedCommandMixin(ABC):
             command.payload,
             command.flags,
             expected_collection_items=prepared.expected_collection_items,
-            _expire_at_adapter_timeout=not prepared.blocks_forever,
+            wait_s=prepared.wait_s,
         )
         return self._value_future(response_future)
 
@@ -313,7 +316,7 @@ class SyncPreparedCommandMixin(ABC):
             command.payload,
             command.flags,
             expected_collection_items=prepared.expected_collection_items,
-            _expire_at_adapter_timeout=not prepared.blocks_forever,
+            wait_s=prepared.wait_s,
         )
         return self._value_future(response_future)
 

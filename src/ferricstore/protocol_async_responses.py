@@ -219,12 +219,13 @@ class AsyncProtocolResponseMixin:
     def _attach_client_trace(
         self, response: ProtocolResponse, client_trace: dict[str, Any] | None
     ) -> ProtocolResponse:
-        if not client_trace:
+        if client_trace is None:
             return response
         trace = dict(response.trace or {})
-        client = dict(trace.get("client") or {})
-        client.update(client_trace)
-        trace["client"] = client
+        for name, value in (trace.get("client") or {}).items():
+            client_trace.setdefault(name, value)
+        # The same dict: an answer can come before the sender has noted its own times.
+        trace["client"] = client_trace
         return replace(response, trace=trace)
 
 

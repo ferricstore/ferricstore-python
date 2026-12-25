@@ -301,8 +301,29 @@ running 1 of 5
   enough credits: once a process was refused, the process that holds them can no longer
   spend (`ERR flow limit record is corrupt`).
 
-The server can also cap how many Flows of one type run at once, by itself. That is part of
-the type's policy (`FLOW.POLICY.SET` with `governance`), and this SDK cannot set it.
+The server can also cap how many Flows of one state run at once, by itself. You then need no
+credits, and the workers need no change: they claim fewer Flows when the cap is near.
+
+```python
+from ferricstore import FlowStatePolicy
+
+client.install_policy("migration", states={"queued": FlowStatePolicy(max_running=2)})
+for number in range(5):
+    client.create(f"table-{number}", type="migration", partition_key="old-db")
+
+held = client.claim_flows(
+    "migration", worker="w1", partition_key="old-db", limit=2, lease_ms=60_000, block_ms=1_000
+)
+print("running", len(held))
+```
+
+```text
+running 2
+```
+
+A claim that asks for more than are free is refused as a whole with a `GovernanceError`. The
+SDK's workers then ask for fewer by themselves. This needs ferricstore2, or a FerricStore
+newer than 0.12.26.
 
 **How many per minute** is another question. For Flows, a budget with `window_ms=60_000`
 and an amount of 1 does it. On FerricStore there is also
@@ -362,17 +383,17 @@ rules of your own that are kept with the circuit, so that all workers read the s
 
 ## When the answer is no
 
-A refusal raises an error. On ferricstore2 it says why:
+A refusal raises a `GovernanceError`, and `error.reason` says why:
 
-| `error.raw[b"code"]` | It means |
+| `error.reason` | It means |
 | --- | --- |
-| `b"GOVERNANCE_CONFLICT"` | It was decided otherwise before: another digest, or an answer that is final. |
-| `b"GOVERNANCE_BUDGET_EXHAUSTED"` | The budget has not that much left. `error.raw[b"retry_after_ms"]` says when it starts anew. |
-| `b"GOVERNANCE_LIMIT_EXCEEDED"` | No credits are left. |
-| `b"GOVERNANCE_EFFECT_DENIED"` | A policy does not allow this effect. |
+| `"budget_exhausted"` | The budget has not that much left. `error.retry_after_ms` says when it starts anew. |
+| `"limit_exhausted"` | No credits are left, or as many Flows run as the policy allows. |
+| `"effect_denied"` | A policy does not allow this effect. |
 
-FerricStore 0.12.26 ends the connection in place of a refusal. You then get a
-`RequestOutcomeUnknownError` without a code, and the client connects again at its next call.
+Two refusals have no reason, because no rule is behind them. An effect that was reserved with
+another digest raises `FlowAlreadyExistsError`, and a second answer to an approval a plain
+`FerricStoreError`.
 Both are a `FerricStoreError`, so catch that and read the budget, approval or effect to see
 what is the matter, as the examples on this page do. Other calls that were on the way on the
 same connection fail too, so with FerricStore look before you ask where you can.

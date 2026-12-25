@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -170,6 +171,9 @@ def build_install_policy_kwargs(
     default_retry: Any = None,
     states: Any = None,
     include_states: bool = False,
+    retention_ttl_ms: int | None = None,
+    history_max_events: int | None = None,
+    indexed_attributes: Sequence[str] | None = None,
     indexed_state_meta: str | None = None,
     max_active_ms: int | float | str | None = None,
     max_releases: int | None = None,
@@ -189,12 +193,15 @@ def build_install_policy_kwargs(
     }
     if include_states:
         kwargs["states"] = states
-    if indexed_state_meta is not None:
-        kwargs["indexed_state_meta"] = indexed_state_meta
-    if max_active_ms is not None:
-        kwargs["max_active_ms"] = max_active_ms
-    if max_releases is not None:
-        kwargs["max_releases"] = max_releases
+    optional = {
+        "retention_ttl_ms": retention_ttl_ms,
+        "history_max_events": history_max_events,
+        "indexed_attributes": indexed_attributes,
+        "indexed_state_meta": indexed_state_meta,
+        "max_active_ms": max_active_ms,
+        "max_releases": max_releases,
+    }
+    kwargs.update({name: value for name, value in optional.items() if value is not None})
     return kwargs
 
 
