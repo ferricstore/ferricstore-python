@@ -1,3 +1,5 @@
+"""Async connections to every node of a group, with each command sent to the right one."""
+
 from __future__ import annotations
 
 import asyncio
@@ -82,7 +84,39 @@ class AsyncTopologyProtocolAdapterPool(
     AsyncTopologyRetryMixin,
     AsyncTopologyEndpointMixin,
 ):
-    """Async topology-aware native pool backed by the server SHARDS slot table."""
+    """Connections to every node of a group, with each command sent to the node responsible.
+
+    It asks the server which node leads which part of the keys, and sends a command straight
+    there: one hop less than through a node that passes it on. ``FlowClient.from_url`` with
+    ``ha_routing=True`` makes one for you.
+
+    The addresses the server gives must be reachable from where the program runs. When they
+    are names inside a cluster only, use a plain adapter.
+
+    Attributes:
+        client: The pool itself. It lets the SDK treat all adapters alike.
+        topology: Which node leads what: a :class:`RoutingTopology`.
+        seed_urls: The addresses you gave.
+        endpoint_policy: Which learned addresses it trusts.
+        endpoint_validator: Your own check of an address, or ``None``.
+        warm_connections: Whether it connects to every node as soon as it knows them.
+        max_batch_items: The most commands in one batch.
+        requires_explicit_session: Always ``True``: commands that belong to one connection,
+            such as ``WATCH``, need ``acquire_session_for_key``.
+        supports_concurrent_fanout: Always ``True``: it may be used for several requests at
+            once.
+
+    Example:
+        >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+        >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+        >>> await adapter.execute_command(
+        ...     "FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued"
+        ... )
+        b'OK'
+        >>> len(adapter.topology.slots)
+        1024
+        >>> await adapter.close()
+    """
 
     client: AsyncTopologyProtocolAdapterPool
     requires_explicit_session = True
@@ -99,6 +133,27 @@ class AsyncTopologyProtocolAdapterPool(
         warm_connections: bool = False,
         **kwargs: Any,
     ) -> None:
+        """Describe a group of nodes. The first command asks who leads what.
+
+        Args:
+            urls: The addresses of some nodes. One that answers is enough: it names the others.
+            endpoint_policy: Which addresses to trust that the server names, because the
+                password goes there. ``"seed_hosts"`` is the default: the nodes in ``urls`` and
+                ``trusted_hosts``. ``"none"``: only the nodes in ``urls``. ``("allow_hosts",
+                [...])``: these host names. ``"any"``: all; for tests only.
+            trusted_hosts: More host names to trust.
+            endpoint_validator: Your own check. It gets the address as a dict; ``False`` refuses
+                it.
+            warm_connections: ``True`` connects to every node at once instead of at the first
+                command for it.
+            **kwargs: ``max_connections`` for each node, 1 when left out, and every option of
+                ``AsyncProtocolAdapter``.
+
+        Raises:
+            ValueError: ``urls`` is empty or not valid, or two of them name one node with
+                different passwords.
+            TypeError: An option has the wrong type.
+        """
         if not urls:
             raise ValueError("AsyncTopologyProtocolAdapterPool requires at least one seed URL")
         validate_topology_configuration(urls, endpoint_policy)
@@ -160,6 +215,7 @@ class AsyncTopologyProtocolAdapterPool(
 
     @property
     def events(self) -> list[Any]:
+        """The events that arrived and that no ``wait_event`` has taken yet, oldest first."""
         events: list[Any] = []
         for adapter in list(self._adapters.values()):
             events.extend(getattr(adapter, "events", []))
@@ -167,9 +223,32 @@ class AsyncTopologyProtocolAdapterPool(
 
     @property
     def backpressure_scope(self) -> Any:
+        """What names the server and user, so that clients of the same one slow down together."""
         return ("async-topology-protocol", tuple(sorted(self.seed_urls)))
 
     async def wait_event(self, timeout: float | None = None) -> Any | None:
+        """Wait for the next message the server sent by itself, such as a wake-up for ready Flows.
+
+        Args:
+            timeout: Wait at most this many seconds. ``0`` only looks, and ``None`` waits for
+                ever.
+
+        Returns:
+            The event, a dict with ``b"event"`` and ``b"payload"``, or ``None`` when none came in
+            time.
+
+        Raises:
+            FerricStoreError: The connection was lost or closed, or more events came than
+                ``max_event_queue_size``. Subscribe again, and look for work yourself once: you
+                may have missed some.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> print(await adapter.wait_event(timeout=0.01))
+            None
+            >>> await adapter.close()
+        """
         timeout = validate_optional_thread_wait_seconds(
             timeout,
             name="wait_event timeout",
@@ -233,6 +312,15 @@ class AsyncTopologyProtocolAdapterPool(
                 self._release_adapter_lease(lease)
 
     async def close(self) -> None:
+        """Close every connection for good. A second call does nothing.
+
+        Requests still under way end in an error. Finish your work first.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> await adapter.close()
+        """
         coordinator = getattr(self, "_close_coordinator", None)
         if coordinator is None:
             coordinator = AsyncCloseCoordinator()
@@ -295,6 +383,26 @@ class AsyncTopologyProtocolAdapterPool(
             raise error
 
     async def acquire_session(self) -> Any:
+        """Open another connection for you alone, to any node.
+
+        For commands that belong to one connection and name no key, such as ``SUBSCRIBE``. For a
+        transaction use ``acquire_session_for_keys``.
+
+        Returns:
+            A session with the methods of ``AsyncProtocolAdapter``. Close it when you are done.
+
+        Raises:
+            FerricStoreError: The pool is closed, or no node answered.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> session = await adapter.acquire_session()
+            >>> await session.execute_command("PING")
+            b'PONG'
+            >>> await session.close()
+            >>> await adapter.close()
+        """
         if self._closed:
             raise FerricStoreError("protocol topology pool is closed")
         adapter = self._control_adapter()
@@ -307,9 +415,53 @@ class AsyncTopologyProtocolAdapterPool(
         return session
 
     async def acquire_session_for_key(self, key: str | bytes) -> Any:
+        """Open another connection for you alone, to the node that leads a key.
+
+        Args:
+            key: The key, or a Flow's partition.
+
+        Returns:
+            A session with the methods of ``AsyncProtocolAdapter``. Close it when you are done.
+
+        Raises:
+            FerricStoreError: The pool is closed, or the node did not answer.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> session = await adapter.acquire_session_for_key("shop")
+            >>> await session.execute_command("PING")
+            b'PONG'
+            >>> await session.close()
+            >>> await adapter.close()
+        """
         return await self.acquire_session_for_keys((key,))
 
     async def acquire_session_for_keys(self, keys: Sequence[str | bytes]) -> Any:
+        """Open another connection for you alone, to the node that leads all of some keys.
+
+        Use it for a transaction over several keys.
+
+        Args:
+            keys: The keys. Give them the same part in braces, such as ``"{ann}:cart"``, so that
+                one node leads them all. An empty list means any node.
+
+        Returns:
+            A session with the methods of ``AsyncProtocolAdapter``. Close it when you are done.
+
+        Raises:
+            InvalidCommandError: The keys are on different shards.
+            FerricStoreError: The pool is closed, or the node did not answer.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> session = await adapter.acquire_session_for_keys(["{ann}:cart", "{ann}:orders"])
+            >>> await session.execute_command("PING")
+            b'PONG'
+            >>> await session.close()
+            >>> await adapter.close()
+        """
         key = validate_single_slot(keys, slot_for_key=RoutingTopology.slot_for_key)
         if key is None:
             return await self.acquire_session()
@@ -341,11 +493,57 @@ class AsyncTopologyProtocolAdapterPool(
                 self._release_adapter_lease(lease)
 
     def pipeline(self, transaction: bool = False) -> AsyncProtocolPipeline:
+        """Collect commands and send them in one go.
+
+        ``execute_batch`` does the same with a list you made yourself.
+
+        Args:
+            transaction: Only ``False``. For all or nothing use ``FlowClient.transaction``, on a
+                FerricStore server.
+
+        Returns:
+            An :class:`AsyncProtocolPipeline`.
+
+        Raises:
+            InvalidCommandError: ``transaction`` is ``True``.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> pipeline = adapter.pipeline()
+            >>> for number in range(2):
+            ...     mail = f"mail-{number}"
+            ...     queued = pipeline.execute_command(
+            ...         "FLOW.CREATE", mail, "TYPE", "mail", "STATE", "queued"
+            ...     )
+            >>> await pipeline.execute()
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         if transaction:
             raise InvalidCommandError("protocol pipeline does not support transaction mode")
         return AsyncProtocolPipeline(self)
 
     async def refresh_topology(self) -> RoutingTopology:
+        """Ask the servers again which node leads what.
+
+        The pool does this by itself after an error that says the layout has changed. Calls at the
+        same time share one request.
+
+        Returns:
+            The new :class:`RoutingTopology`.
+
+        Raises:
+            FerricStoreError: The pool is closed, or no node answered.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> layout = await adapter.refresh_topology()
+            >>> len(layout.slots)
+            1024
+            >>> await adapter.close()
+        """
         singleflight = getattr(self, "_refresh_singleflight", None)
         if singleflight is None:
             singleflight = AsyncSingleFlight[RoutingTopology]()
@@ -381,6 +579,29 @@ class AsyncTopologyProtocolAdapterPool(
         raise FerricStoreError("no FerricStore topology endpoint reachable", raw=last_error)
 
     async def route(self, key: str | bytes) -> dict[str, Any]:
+        """Tell which node leads a key.
+
+        Use it to find out why commands for one key are slow, or which node to look at.
+
+        Args:
+            key: The key, or a Flow's partition.
+
+        Returns:
+            A dict with ``slot``, ``shard``, ``lane_id``, ``leader_node`` and ``endpoint``, a dict
+            with the ``host`` and ``native_port``.
+
+        Raises:
+            FerricStoreError: The pool is closed, no node answered, or the node's address is not
+                trusted.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> route = await adapter.route("shop")
+            >>> route["endpoint"]["host"]
+            '127.0.0.1'
+            >>> await adapter.close()
+        """
         if self._closed:
             raise FerricStoreError("protocol topology pool is closed")
         if not self.topology.endpoints:
@@ -390,6 +611,36 @@ class AsyncTopologyProtocolAdapterPool(
         return route
 
     async def execute_command_with_trace(self, *args: Any) -> dict[str, Any]:
+        """Send one command and learn where its time went.
+
+        Use it when a command is slower than you expect: the trace tells waiting for the
+        connection, sending and waiting for the server apart.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
+        Args:
+            *args: The command's name, then its arguments.
+
+        Returns:
+            A dict with the answer as ``value`` and the times as ``trace``.
+            ``trace["client"]`` holds microseconds: ``encode_us`` and ``socket_write_us``.
+            Read them with ``get``: one is missing when the answer came before the client
+            had noted it.
+
+        Raises:
+            FerricStoreError: The server refused the command, or does not allow traces.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> answer = await adapter.execute_command_with_trace("PING")
+            >>> answer["value"], answer["trace"]["client"].get("encode_us", 0) >= 0
+            (b'PONG', True)
+            >>> await adapter.close()
+        """
         route_data = await self._route_data(args)
         if route_data is None:
             return cast(
@@ -445,9 +696,69 @@ class AsyncTopologyProtocolAdapterPool(
                 self._release_adapter_lease(lease)
 
     async def execute_batch(self, commands: list[tuple[Any, ...]]) -> list[Any]:
+        """Send many commands in one go, each to the node that is responsible for its key.
+
+        The pool splits the list by node and sends the parts at the same time, so commands for
+        different keys may be carried out in another order. The commands are not one
+        transaction: when one fails, others are carried out all the same.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+
+        Returns:
+            The answers, in the order of ``commands``. ``[]`` when there are none.
+
+        Raises:
+            FerricStoreError: A command failed, or the list is longer than
+                ``max_batch_items``, and then nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> await adapter.execute_batch(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CREATE", "mail-2", "TYPE", "mail", "STATE", "queued"),
+            ...     ]
+            ... )
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(commands, ordered=False)
 
     async def execute_batch_ordered(self, commands: list[tuple[Any, ...]]) -> list[Any]:
+        """Send many commands in one go, to be carried out one after the other.
+
+        Use it when a later command needs what an earlier one wrote. ``execute_batch`` may put
+        commands of one kind together. The commands are still not one transaction.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+
+        Returns:
+            The answers, in the same order. ``[]`` when there are no commands.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is longer than
+                ``max_batch_items``, and then nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncTopologyProtocolAdapterPool
+            >>> adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+            >>> answers = await adapter.execute_batch_ordered(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CANCEL", "mail-1", "FENCING", 0),
+            ...     ]
+            ... )
+            >>> answers
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(commands, ordered=True)
 
     async def _execute_batch(
@@ -524,6 +835,36 @@ class AsyncTopologyProtocolAdapterPool(
                 self._release_adapter_lease(lease)
 
     async def subscribe_flow_wake(self, *args: Any, **kwargs: Any) -> Any:
+        """Ask the server to say when Flows are ready, and read that with ``wait_event``.
+
+        An event is only a hint: claim afterwards. ``FlowClient.subscribe_flow_wake`` is the same.
+        Needs the FerricStore (Elixir) server; with ferricstore2 use ``block_ms`` on a claim, or
+        a push subscription.
+
+        One adapter has one such request: a new call replaces the old one. After a lost
+        connection it is made again by itself.
+
+        Args:
+            *args: The type of Flow.
+            **kwargs: What to narrow it to: ``state`` or ``states``, ``partition_key`` or
+                ``partition_keys``, ``priority`` (0 when left out, ``None`` for every one) and
+                ``limit``, how many ready Flows you can take.
+
+        Returns:
+            What the server subscribed. With several connections a list, one answer for each.
+
+        Raises:
+            FerricStoreError: The server does not know wake-ups, or the connection is closed.
+
+        Example:
+            Be told as soon as an order waits::
+
+                from ferricstore import AsyncTopologyProtocolAdapterPool
+
+                adapter = AsyncTopologyProtocolAdapterPool(["ferric://127.0.0.1:6388"])
+                await adapter.subscribe_flow_wake("order", state="queued", limit=10)
+                event = await adapter.wait_event(timeout=30)
+        """
         update_lock = getattr(self, "_subscription_update_lock", None)
         if update_lock is None:
             update_lock = asyncio.Lock()

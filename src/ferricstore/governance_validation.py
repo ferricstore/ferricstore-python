@@ -1,3 +1,5 @@
+"""Checks the options of schedules, budgets, limits, circuits and approvals."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

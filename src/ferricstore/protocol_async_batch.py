@@ -1,3 +1,5 @@
+"""Batches and pipelines on the ``async`` native connections."""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -41,7 +43,8 @@ class AsyncProtocolBatchMixin:
         max_batch_items: int | None
         max_pending_request_bytes: int | None
 
-        async def execute_command(self, *args: Any) -> Any: ...
+        async def execute_command(self, *args: Any) -> Any:
+            """Given by the adapter this is mixed into."""
 
         async def _request(
             self,
@@ -119,6 +122,35 @@ class AsyncProtocolBatchMixin:
             raise FerricStoreError(str(exc)) from exc
 
     async def execute_batch(self, commands: list[tuple[Any, ...]]) -> list[Any]:
+        """Send many commands in one go and wait for all the answers.
+
+        It saves a round trip for each command. The commands are not one transaction: when one
+        fails, the others are carried out all the same. ``pipeline`` does the same step by step.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+
+        Returns:
+            The answers, in the same order. ``[]`` when there are no commands.
+
+        Raises:
+            FerricStoreError: The first command that failed, after all were carried out, or the
+                list is longer than ``max_batch_items``, and then nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.execute_batch(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CREATE", "mail-2", "TYPE", "mail", "STATE", "queued"),
+            ...     ]
+            ... )
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(
             commands,
             routed_lane=None,
@@ -126,6 +158,36 @@ class AsyncProtocolBatchMixin:
         )
 
     async def execute_batch_ordered(self, commands: list[tuple[Any, ...]]) -> list[Any]:
+        """Send many commands in one go, to be carried out one after the other.
+
+        Use it when a later command needs what an earlier one wrote. ``execute_batch`` may put
+        commands of one kind together. The commands are still not one transaction.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+
+        Returns:
+            The answers, in the same order. ``[]`` when there are no commands.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is longer than
+                ``max_batch_items``, and then nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> answers = await adapter.execute_batch_ordered(
+            ...     [
+            ...         ("FLOW.CREATE", "mail-1", "TYPE", "mail", "STATE", "queued"),
+            ...         ("FLOW.CANCEL", "mail-1", "FENCING", 0),
+            ...     ]
+            ... )
+            >>> answers
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(
             commands,
             routed_lane=None,
@@ -137,6 +199,32 @@ class AsyncProtocolBatchMixin:
         commands: list[tuple[Any, ...]],
         lane_id: int,
     ) -> list[Any]:
+        """Send many commands on a lane you choose and wait for all the answers.
+
+        A lane is one of the queues that share a connection: the server works through one lane
+        in order, and through different lanes at the same time.
+        The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            The answers, in the same order.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is longer than
+                ``max_batch_items``.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.execute_batch_on_lane([("PING",), ("PING",)], 1)
+            [b'PONG', b'PONG']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(
             commands,
             routed_lane=lane_id,
@@ -148,6 +236,32 @@ class AsyncProtocolBatchMixin:
         commands: list[tuple[Any, ...]],
         lane_id: int,
     ) -> list[Any]:
+        """Send many commands on a lane you choose, to be carried out one after the other.
+
+        A lane is one of the queues that share a connection: the server works through one lane
+        in order, and through different lanes at the same time.
+        The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
+
+        Args:
+            commands: The commands, each a tuple of its name and arguments.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            The answers, in the same order.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is longer than
+                ``max_batch_items``.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.execute_batch_ordered_on_lane([("PING",), ("PING",)], 1)
+            [b'PONG', b'PONG']
+            >>> await adapter.close()
+        """
         return await self._execute_batch(
             commands,
             routed_lane=lane_id,
@@ -161,6 +275,34 @@ class AsyncProtocolBatchMixin:
         *,
         ordered: bool = False,
     ) -> list[Any]:
+        """Send commands the SDK has already read on a lane you choose, and wait for the answers.
+
+        The SDK reads a command once and then uses it several times, for example to route it
+        and to send it. In a program ``execute_command`` is enough.
+
+        Args:
+            prepared_commands: The commands as ``prepare_protocol_command`` returns them.
+            lane_id: The lane, from ``route`` of a topology pool.
+            ordered: ``True`` has them carried out one after the other.
+
+        Returns:
+            The answers, in the same order.
+
+        Raises:
+            FerricStoreError: The first command that failed, or the list is longer than
+                ``max_batch_items``.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> from ferricstore.protocol_planning import prepare_protocol_command
+            >>> ping = prepare_protocol_command(("PING",))
+            >>> await adapter.execute_prepared_batch_on_lane([ping, ping], 1)
+            [b'PONG', b'PONG']
+            >>> await adapter.close()
+        """
         self._check_batch_item_count(len(prepared_commands))
         return await self._execute_batch(
             [prepared.args for prepared in prepared_commands],

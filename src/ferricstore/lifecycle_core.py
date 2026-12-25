@@ -1,3 +1,5 @@
+"""Closing things once, also when many threads or tasks ask for it."""
+
 from __future__ import annotations
 
 import contextlib

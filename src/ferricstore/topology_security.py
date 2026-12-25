@@ -1,3 +1,5 @@
+"""Which server addresses a cluster pool may follow with its password."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -15,7 +17,9 @@ from ferricstore.protocol_common import (
 )
 from ferricstore.protocol_constants import _TLS_SCHEMES
 
+#: Which addresses a cluster pool may follow: a named policy, or one with a list of hosts.
 EndpointPolicy = str | tuple[str, Sequence[str]]
+#: A function that gets an address the server named and says whether to follow it.
 EndpointValidator = Callable[[Mapping[str, Any]], bool | None]
 
 

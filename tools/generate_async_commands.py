@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import doctest
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,10 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parents[1]
 SOURCE = REPOSITORY / "src" / "ferricstore" / "commands.py"
 TARGET = REPOSITORY / "src" / "ferricstore" / "async_commands.py"
+
+# Names used in the examples of commands.py, and the calls on them that are not awaited.
+_EXAMPLE_CLIENTS = {"client", "session", "tx"}
+_SYNC_EXAMPLE_CALLS = {"pipeline", "pubsub_session", "transaction"}
 
 
 def _sync_class_source() -> str:
@@ -49,6 +54,68 @@ class _CommandCallCollector(ast.NodeVisitor):
         ):
             self.calls.append(node)
         self.generic_visit(node)
+
+
+class _ExampleTransformer(ast.NodeVisitor):
+    """Collect the edits that turn one sync example into its async form."""
+
+    def __init__(self, source: str) -> None:
+        self.lines = source.splitlines(keepends=True)
+        self.offsets: list[int] = []
+        offset = 0
+        for line in self.lines:
+            self.offsets.append(offset)
+            offset += len(line)
+        self.edits: list[tuple[int, int, str]] = []
+        self.parents: dict[ast.AST, ast.AST] = {}
+
+    def _offset(self, lineno: int, col: int) -> int:
+        return _source_offset(self.lines, self.offsets, lineno, col)
+
+    def visit(self, node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            self.parents[child] = node
+        super().visit(node)
+
+    def visit_With(self, node: ast.With) -> None:
+        start = self._offset(node.lineno, node.col_offset)
+        self.edits.append((start, start, "async "))
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        function = node.func
+        if (
+            isinstance(function, ast.Attribute)
+            and isinstance(function.value, ast.Name)
+            and function.value.id in _EXAMPLE_CLIENTS
+            and function.attr not in _SYNC_EXAMPLE_CALLS
+        ):
+            start = self._offset(node.lineno, node.col_offset)
+            end = self._offset(node.end_lineno or node.lineno, node.end_col_offset or 0)
+            if isinstance(self.parents.get(node), (ast.Attribute, ast.Subscript)):
+                self.edits.extend([(start, start, "(await "), (end, end, ")")])
+            else:
+                self.edits.append((start, start, "await "))
+        self.generic_visit(node)
+
+
+def _async_example(source: str) -> str:
+    transformer = _ExampleTransformer(source)
+    transformer.visit(ast.parse(source))
+    for start, end, replacement in sorted(transformer.edits, reverse=True):
+        source = source[:start] + replacement + source[end:]
+    return source
+
+
+def _async_docstring(text: str) -> str:
+    """Return a docstring for the async twin: its examples await every client call."""
+
+    lines = text.replace("``FlowClient``", "``AsyncFlowClient``").split("\n")
+    for example in doctest.DocTestParser().get_examples(text):
+        for number, line in enumerate(_async_example(example.source).splitlines()):
+            prompt = "... " if number else ">>> "
+            lines[example.lineno + number] = " " * example.indent + prompt + line
+    return "\n".join(lines)
 
 
 def _source_offset(
@@ -99,23 +166,22 @@ def _async_class_source(source: str) -> str:
             call_start = _source_offset(lines, line_offsets, call.lineno, call.col_offset)
             replacements.append((call_start, call_start, "await "))
 
-    docstring = ast.get_docstring(class_node, clean=False)
-    if docstring is not None and class_node.body:
-        expression = class_node.body[0]
-        if isinstance(expression, ast.Expr) and isinstance(expression.value, ast.Constant):
-            old_text = "Convenience methods for FerricStore data-structure commands."
-            new_text = "Async convenience methods for FerricStore data-structure commands."
-            value = expression.value
-            value_start = _source_offset(lines, line_offsets, value.lineno, value.col_offset)
-            value_end = _source_offset(
-                lines,
-                line_offsets,
-                value.end_lineno or value.lineno,
-                value.end_col_offset or value.col_offset,
-            )
-            text_start = source.find(old_text, value_start, value_end)
-            if text_start >= 0:
-                replacements.append((text_start, text_start + len(old_text), new_text))
+    for documented in (class_node, *class_node.body):
+        if not isinstance(documented, (ast.ClassDef, ast.FunctionDef)):
+            continue
+        if ast.get_docstring(documented, clean=False) is None:
+            continue
+        expression = documented.body[0]
+        start = _source_offset(lines, line_offsets, expression.lineno, expression.col_offset)
+        end = _source_offset(
+            lines,
+            line_offsets,
+            expression.end_lineno or expression.lineno,
+            expression.end_col_offset or expression.col_offset,
+        )
+        start = source.index('"""', start) + 3
+        end -= 3
+        replacements.append((start, end, _async_docstring(source[start:end])))
 
     generated = source
     for start, end, replacement in sorted(replacements, reverse=True):
@@ -126,7 +192,11 @@ def _async_class_source(source: str) -> str:
 
 def render() -> str:
     class_source = _async_class_source(_sync_class_source())
+    module_docstring = _async_docstring(ast.get_docstring(ast.parse(SOURCE.read_text())) or "")
     generated = f"""# Generated by tools/generate_async_commands.py; do not edit directly.
+\"\"\"{module_docstring}
+\"\"\"
+
 from __future__ import annotations
 
 import builtins

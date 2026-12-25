@@ -1,3 +1,5 @@
+"""Turns a command and its arguments into a native request."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -42,6 +44,25 @@ from ferricstore.protocol_flow_commands import _build_flow_protocol_command
 
 
 def build_protocol_command(*args: Any) -> ProtocolCommand:
+    """Turn a command into what goes over the wire, without sending it.
+
+    For adapters you write yourself, and for tests that check what a call sends.
+
+    Args:
+        *args: The command's name, then its arguments.
+
+    Returns:
+        A :class:`ProtocolCommand`.
+
+    Raises:
+        InvalidCommandError: There is no name, an argument is missing, or the keys of an
+            ``MSET`` are on different shards.
+
+    Example:
+        >>> from ferricstore.protocol import build_protocol_command
+        >>> build_protocol_command("FLOW.GET", "order-1").payload
+        {'id': 'order-1'}
+    """
     try:
         if not args:
             raise InvalidCommandError("protocol command requires command name")
@@ -85,6 +106,27 @@ def _build_transport_protocol_command(
 
 
 def encode_frame(opcode: int, lane_id: int, request_id: int, value: Any, flags: int = 0) -> bytes:
+    """Write one request the way it goes over the wire: 24 bytes of header, then the body.
+
+    For tests and for programs that speak the protocol themselves.
+
+    Args:
+        opcode: The number of the command.
+        lane_id: The lane.
+        request_id: A number of your choice. The answer carries it.
+        value: The body: a dict of plain values.
+        flags: The flags of the header.
+
+    Returns:
+        The bytes to send.
+
+    Example:
+        >>> from ferricstore.protocol import build_protocol_command, encode_frame
+        >>> ping = build_protocol_command("PING")
+        >>> frame = encode_frame(ping.opcode, ping.lane_id, 1, ping.payload)
+        >>> frame[:4], len(frame)
+        (b'FSNP', 29)
+    """
     body = encode_value(value)
     return (
         _HEADER.pack(_MAGIC, _REQUEST_VERSION, flags, lane_id, opcode, request_id, len(body)) + body

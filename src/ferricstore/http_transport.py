@@ -1,3 +1,5 @@
+"""Sends HTTP requests: connections, redirects, size limits and time limits."""
+
 from __future__ import annotations
 
 import importlib
@@ -26,7 +28,9 @@ from ferricstore.errors import HttpError, OverloadedError
 from ferricstore.http_compact_codec import MessagePackCodec
 from ferricstore.http_connection_pool import _ConnectionKey, _KeepAlivePool
 
+#: The largest HTTP answer read by default, in bytes: 16 MiB.
 DEFAULT_MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+#: The largest HTTP request sent by default, in bytes: 1 MiB.
 DEFAULT_MAX_HTTP_REQUEST_BYTES = 1024 * 1024
 
 

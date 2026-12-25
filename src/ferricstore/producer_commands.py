@@ -1,3 +1,5 @@
+"""Builds the arguments of ``FLOW.CREATE_MANY``."""
+
 from __future__ import annotations
 
 import builtins

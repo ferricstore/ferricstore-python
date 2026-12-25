@@ -1,3 +1,5 @@
+"""Keeps a cluster pool's connections until nobody uses them."""
+
 from __future__ import annotations
 
 import asyncio

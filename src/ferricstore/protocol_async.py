@@ -1,3 +1,5 @@
+"""One async connection to a server over the native protocol."""
+
 from __future__ import annotations
 
 import asyncio
@@ -73,7 +75,53 @@ class AsyncProtocolAdapter(
     AsyncProtocolSubscriptionMixin,
     _AsyncProtocolStateMixin,
 ):
-    """FerricStore protocol TCP adapter for the async SDK."""
+    """One connection to a server over the native protocol, ``ferric://`` or ``ferrics://``.
+
+    :class:`AsyncFlowClient` makes one for you. Make it yourself to send commands the client has
+    no method for, to try something out, or to give several clients the same connection.
+    Many requests can be under way on it at once.
+
+    It connects at the first command. When the connection is lost, the next command opens a
+    new one.
+
+    Attributes:
+        client: The adapter itself. It lets the SDK treat all adapters alike.
+        host: The server's host name.
+        port: The server's port.
+        username: The user it signs in as.
+        password: The password, or ``None`` to go without signing in.
+        tls: Whether the connection is encrypted.
+        ssl_context: The TLS settings, or ``None`` for the system's.
+        timeout: How long it waits for an answer, in seconds, or ``None`` for ever.
+        client_name: The name the server shows for this connection.
+        compression: ``"none"`` or ``"zlib"``.
+        lanes: How many queues share the connection.
+        write_drain_bytes: How many bytes it writes before it waits for the network.
+        heartbeat_interval: The seconds between checks that the connection still lives.
+        heartbeat_timeout: How long the answer to such a check may take, in seconds.
+        max_response_bytes: The largest answer it accepts.
+        max_response_chunks: The most pieces one answer may come in.
+        max_decompressed_response_bytes: The largest answer after decompression.
+        max_event_queue_size: How many events it keeps for ``wait_event``.
+        max_decoded_collection_items: The most list and map items in one answer.
+        max_inflight_requests: The most requests under way at once.
+        max_pending_request_bytes: The most bytes under way at once.
+        max_batch_items: The most commands in one batch.
+        requires_explicit_session: Whether commands that belong to one connection, such as
+            ``WATCH``, need ``acquire_session``.
+        supports_concurrent_fanout: Whether it may be used for several requests at once.
+
+    Example:
+        >>> from ferricstore import AsyncProtocolAdapter
+        >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+        >>> await adapter.execute_command("PING")
+        b'PONG'
+        >>> from ferricstore import AsyncFlowClient
+        >>> flows = AsyncFlowClient(adapter)
+        >>> await flows.create("order-1", type="order")
+        b'OK'
+        >>> await adapter.close()
+    """
 
     client: AsyncProtocolAdapter
     requires_explicit_session = True
@@ -101,17 +149,123 @@ class AsyncProtocolAdapter(
 
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> AsyncProtocolAdapter:
+        """Describe a connection to the server at an address. It opens at the first command.
+
+        Args:
+            url: ``ferric://host:port``, or ``ferrics://host:port`` for TLS. A user and password
+                may stand in it: ``ferrics://user:password@host:port``. Port 6388 for
+                ``ferric`` and 6389 for ``ferrics`` when you leave it out.
+            **kwargs: Every option of ``AsyncProtocolAdapter``. ``socket_timeout`` works as another
+                name for ``timeout``, and ``health_check_interval`` for
+                ``heartbeat_interval``.
+
+        Returns:
+            The adapter.
+
+        Raises:
+            ValueError: The address is not one of these.
+            TypeError: There is no such option.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388", timeout=5)
+            >>> adapter.host, adapter.timeout
+            ('127.0.0.1', 5.0)
+            >>> await adapter.close()
+        """
         return adapter_from_url(cls, url, kwargs)
 
     def pipeline(self, transaction: bool = False) -> AsyncProtocolPipeline:
+        """Collect commands and send them in one go.
+
+        ``execute_batch`` does the same with a list you made yourself.
+
+        Args:
+            transaction: Only ``False``. For all or nothing use ``FlowClient.transaction``, on a
+                FerricStore server.
+
+        Returns:
+            An :class:`AsyncProtocolPipeline`.
+
+        Raises:
+            InvalidCommandError: ``transaction`` is ``True``.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> pipeline = adapter.pipeline()
+            >>> for number in range(2):
+            ...     mail = f"mail-{number}"
+            ...     queued = pipeline.execute_command(
+            ...         "FLOW.CREATE", mail, "TYPE", "mail", "STATE", "queued"
+            ...     )
+            >>> await pipeline.execute()
+            [b'OK', b'OK']
+            >>> await adapter.close()
+        """
         if transaction:
             raise InvalidCommandError("protocol pipeline does not support transaction mode")
         return AsyncProtocolPipeline(self)
 
     async def execute_command(self, *args: Any) -> Any:
+        """Send one command and wait for its answer.
+
+        Use it for a command the client has no method for. The arguments are those of the
+        server's command reference, in the same order.
+
+        Args:
+            *args: The command's name, then its arguments, as texts, bytes or numbers.
+
+        Returns:
+            The answer as the server sent it: texts and the keys of maps are ``bytes``.
+
+        Raises:
+            FerricStoreError: The server refused the command, or the connection is closed.
+                ``FlowNotFoundError``, ``StaleLeaseError`` and others say more.
+            InvalidCommandError: The SDK could not read the command. Nothing was sent.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.execute_command(
+            ...     "FLOW.CREATE", "order-1", "TYPE", "order", "STATE", "queued"
+            ... )
+            b'OK'
+            >>> flow = await adapter.execute_command("FLOW.GET", "order-1")
+            >>> flow[b"state"]
+            b'queued'
+            >>> await adapter.close()
+        """
         return await self.execute_prepared_command(self._prepare_protocol_command(args))
 
     async def execute_prepared_command(self, prepared: PreparedCommand) -> Any:
+        """Send a command the SDK has already read, and wait for its answer.
+
+        The SDK reads a command once and then uses it several times, for example to route it
+        and to send it. In a program ``execute_command`` is enough.
+
+        Args:
+            prepared: The command as ``prepare_protocol_command`` returns it.
+
+        Returns:
+            The answer as the server sent it.
+
+        Raises:
+            FerricStoreError: The server refused the command, or the connection is closed.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> from ferricstore.protocol_planning import prepare_protocol_command
+            >>> ping = prepare_protocol_command(("PING",))
+            >>> await adapter.execute_prepared_command(ping)
+            b'PONG'
+            >>> await adapter.close()
+        """
         command = prepared.command
         response = await self._request(
             command.opcode,
@@ -124,7 +278,31 @@ class AsyncProtocolAdapter(
         return self._response_value(response)
 
     async def execute_command_on_lane(self, args: tuple[Any, ...], lane_id: int) -> Any:
-        """Execute a routed command on the exact topology lane."""
+        """Send one command on a lane you choose, and wait for its answer.
+
+        A lane is one of the queues that share a connection: the server works through one lane
+        in order, and through different lanes at the same time.
+        The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
+
+        Args:
+            args: The command and its arguments, as one tuple.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            The answer as the server sent it.
+
+        Raises:
+            FerricStoreError: The server refused the command, or the connection is closed.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> await adapter.execute_command_on_lane(("PING",), 1)
+            b'PONG'
+            >>> await adapter.close()
+        """
         return await self.execute_prepared_command_on_lane(
             self._prepare_protocol_command(args),
             lane_id,
@@ -135,6 +313,32 @@ class AsyncProtocolAdapter(
         prepared: PreparedCommand,
         lane_id: int,
     ) -> Any:
+        """Send a command the SDK has already read on a lane you choose, and wait for its answer.
+
+        The SDK reads a command once and then uses it several times, for example to route it
+        and to send it. In a program ``execute_command`` is enough.
+
+        Args:
+            prepared: The command as ``prepare_protocol_command`` returns it.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            The answer as the server sent it.
+
+        Raises:
+            FerricStoreError: The server refused the command, or the connection is closed.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> from ferricstore.protocol_planning import prepare_protocol_command
+            >>> ping = prepare_protocol_command(("PING",))
+            >>> await adapter.execute_prepared_command_on_lane(ping, 1)
+            b'PONG'
+            >>> await adapter.close()
+        """
         command = prepared.command
         response = await self._request_on_lane(
             command.opcode,
@@ -147,12 +351,71 @@ class AsyncProtocolAdapter(
         return self._response_value(response)
 
     async def execute_command_with_trace(self, *args: Any) -> dict[str, Any]:
+        """Send one command and learn where its time went.
+
+        Use it when a command is slower than you expect: the trace tells waiting for the
+        connection, sending and waiting for the server apart.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
+        Args:
+            *args: The command's name, then its arguments.
+
+        Returns:
+            A dict with the answer as ``value`` and the times as ``trace``.
+            ``trace["client"]`` holds microseconds: ``encode_us`` and ``socket_write_us``.
+            Read them with ``get``: one is missing when the answer came before the client
+            had noted it.
+
+        Raises:
+            FerricStoreError: The server refused the command, or does not allow traces.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> answer = await adapter.execute_command_with_trace("PING")
+            >>> answer["value"], answer["trace"]["client"].get("encode_us", 0) >= 0
+            (b'PONG', True)
+            >>> await adapter.close()
+        """
         return await self.execute_prepared_command_with_trace(self._prepare_protocol_command(args))
 
     async def execute_prepared_command_with_trace(
         self,
         prepared: PreparedCommand,
     ) -> dict[str, Any]:
+        """Send a command the SDK has already read, and learn where its time went.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
+        The SDK reads a command once and then uses it several times, for example to route it
+        and to send it. In a program ``execute_command`` is enough.
+
+        Args:
+            prepared: The command as ``prepare_protocol_command`` returns it.
+
+        Returns:
+            A dict with the answer as ``value`` and the times as ``trace``.
+
+        Raises:
+            FerricStoreError: The server refused the command, or does not allow traces.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> from ferricstore.protocol_planning import prepare_protocol_command
+            >>> ping = prepare_protocol_command(("PING",))
+            >>> answer = await adapter.execute_prepared_command_with_trace(ping)
+            >>> answer["value"]
+            b'PONG'
+            >>> await adapter.close()
+        """
         command = prepared.command
         response = await self._request(
             command.opcode,
@@ -169,6 +432,35 @@ class AsyncProtocolAdapter(
         args: tuple[Any, ...],
         lane_id: int,
     ) -> dict[str, Any]:
+        """Send one command on a lane you choose, and learn where its time went.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
+        A lane is one of the queues that share a connection: the server works through one lane
+        in order, and through different lanes at the same time.
+        The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
+
+        Args:
+            args: The command and its arguments, as one tuple.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            A dict with the answer as ``value`` and the times as ``trace``.
+
+        Raises:
+            FerricStoreError: The server refused the command, or does not allow traces.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> answer = await adapter.execute_command_with_trace_on_lane(("PING",), 1)
+            >>> answer["value"]
+            b'PONG'
+            >>> await adapter.close()
+        """
         return await self.execute_prepared_command_with_trace_on_lane(
             self._prepare_protocol_command(args),
             lane_id,
@@ -179,6 +471,36 @@ class AsyncProtocolAdapter(
         prepared: PreparedCommand,
         lane_id: int,
     ) -> dict[str, Any]:
+        """Send a command the SDK has already read on a lane, and learn where its time went.
+
+        Needs ferricstore2, or a FerricStore server
+        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
+
+        The SDK reads a command once and then uses it several times, for example to route it
+        and to send it. In a program ``execute_command`` is enough.
+
+        Args:
+            prepared: The command as ``prepare_protocol_command`` returns it.
+            lane_id: The lane, from ``route`` of a topology pool.
+
+        Returns:
+            A dict with the answer as ``value`` and the times as ``trace``.
+
+        Raises:
+            FerricStoreError: The server refused the command, or does not allow traces.
+            RequestOutcomeUnknownError: The connection was lost, or ``timeout`` passed, after the
+                command was sent. It may have been carried out: look before you send it again.
+
+        Example:
+            >>> from ferricstore import AsyncProtocolAdapter
+            >>> adapter = AsyncProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+            >>> from ferricstore.protocol_planning import prepare_protocol_command
+            >>> ping = prepare_protocol_command(("PING",))
+            >>> answer = await adapter.execute_prepared_command_with_trace_on_lane(ping, 1)
+            >>> answer["value"]
+            b'PONG'
+            >>> await adapter.close()
+        """
         command = prepared.command
         response = await self._request_on_lane(
             command.opcode,

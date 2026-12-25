@@ -1,3 +1,5 @@
+"""Shared by all workers: waiting while idle, counting calls, stopping, reading batch answers."""
+
 from __future__ import annotations
 
 import inspect
@@ -22,7 +24,19 @@ _SyncResult = TypeVar("_SyncResult")
 
 
 class CloseTimeoutError(TimeoutError):
-    """A shutdown deadline expired before cleanup completed."""
+    """A worker did not end in the time ``close`` or ``drain`` got, because handlers run.
+
+    The worker is still stopping: call ``close`` again to wait longer.
+
+    Example:
+        ::
+
+            try:
+                worker.close(timeout=10)
+            except CloseTimeoutError:
+                log.warning("a handler takes longer than 10 seconds")
+                worker.close(timeout=None)
+    """
 
 
 def _status_text(value: Any) -> str | None:

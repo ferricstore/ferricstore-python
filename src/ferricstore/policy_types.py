@@ -1,3 +1,5 @@
+"""The rules of a Flow type, as the server returns them."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,7 +20,34 @@ from ferricstore.types import FlowStateMode
 
 @dataclass(frozen=True, slots=True)
 class PolicySnapshot(_MappingResult):
-    """Typed, mapping-compatible snapshot returned by Flow policy commands."""
+    """The rules of a Flow type. Returned by ``install_policy`` and ``policy_get``.
+
+    It reads like an object (``result.status``) and like the dict the server sent
+    (``result["status"]``).
+
+    Attributes:
+        type: The type the rules are for.
+        generation: How often the policy was changed. Give it to ``install_policy`` as
+            ``expected_generation`` to change only what you read.
+        state: The state, when you asked for one.
+        mode: How that state hands out its Flows, when you asked for one.
+        version: Your own version of the policy, when one was given.
+        max_active_ms: Give up on a Flow this long after it was created.
+        max_releases: How often in a row a Flow may be released.
+        retry: The retry rules: ``max_retries``, ``backoff`` and ``exhausted_to``.
+        retention: How long ended Flows and their history are kept.
+        indexed_attributes: The attributes that ``attributes`` and ``stats`` can count.
+        indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
+        governance: The rules for effects, when there are any.
+        states: The rules of single states, by state.
+        raw: The server's whole answer.
+
+    Example:
+        >>> from ferricstore import RetryPolicy
+        >>> policy = client.install_policy("order", retry=RetryPolicy(max_retries=5))
+        >>> policy.retry["max_retries"], policy.retention["ttl_ms"]
+        (5, 604800000)
+    """
 
     type: str
     generation: int
@@ -37,6 +66,19 @@ class PolicySnapshot(_MappingResult):
 
     @classmethod
     def from_resp(cls, value: Any) -> PolicySnapshot:
+        """Build a snapshot from the server's answer. The client does this; only tests need it.
+
+        Args:
+            value: The answer.
+
+        Raises:
+            FerricStoreError: The answer is not a policy.
+
+        Example:
+            >>> from ferricstore import PolicySnapshot
+            >>> PolicySnapshot.from_resp({"type": "order", "generation": 2}).generation
+            2
+        """
         if not isinstance(value, dict):
             raise FerricStoreError("FLOW.POLICY returned an invalid snapshot", raw=value)
 
@@ -134,6 +176,7 @@ def build_install_policy_kwargs(
     replace: bool = False,
     expected_generation: int | None = None,
 ) -> dict[str, Any]:
+    """Gather the policy arguments that the queue and workflow helpers share."""
     if retry_policy is not None and retry is not None:
         raise ValueError("retry_policy and retry are mutually exclusive")
     resolved_retry = (

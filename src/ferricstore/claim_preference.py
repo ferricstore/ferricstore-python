@@ -21,6 +21,7 @@ from ferricstore.config_validation import (
 MAX_CLAIM_FOOTPRINT = 64
 
 _PageSize = TypeVar("_PageSize", int, int | None)
+#: Partitions to take Flows from first: a list, or a function asked before every claim.
 PreferredPartitions = Sequence[str | bytes] | Callable[[], Sequence[str | bytes]]
 
 

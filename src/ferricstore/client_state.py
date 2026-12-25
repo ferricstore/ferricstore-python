@@ -1,3 +1,5 @@
+"""What every part of the client needs from the whole."""
+
 from __future__ import annotations
 
 from ferricstore.adapters import FlowQueryCommandExecutor

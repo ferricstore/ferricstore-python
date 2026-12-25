@@ -1,144 +1,321 @@
-# Worker
+# Queue Workers
 
-`Worker` is a small polling loop around one workflow.
+A queue is for work that is done in one go: send an e-mail, resize a picture,
+index a document. One program puts the work in, and workers, on as many machines
+as you like, take it out and do it. A worker that crashes loses nothing: its work
+goes to another one.
+
+This page is about putting work in and running the workers. For work of several
+steps see [Workflows](workflow.md). For asyncio programs see
+[Async APIs](async.md): the names are the same.
+
+## Put work in
 
 ```python
-from ferricstore import Worker
+import time
 
-worker = Worker(
-    workflow,
-    worker="worker-1",
-    states=["created", "charged"],
-    partition_key=None,
-    limit=10,
-    idle_sleep_s=0.1,
+from ferricstore import CreateItem, JsonCodec, QueueClient
+
+client = QueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+emails = client.queue(type="email")
+
+emails.enqueue("welcome-ann", payload={"to": "ann@example.com"})
+emails.enqueue_many(
+    [
+        CreateItem("news-ben", payload={"to": "ben@example.com"}),
+        CreateItem("news-cy", payload={"to": "cy@example.com"}),
+    ]
 )
 
-worker.run_forever()
+tomorrow = int(time.time() * 1000) + 24 * 60 * 60 * 1000
+emails.enqueue("reminder-ann", payload={"to": "ann@example.com"}, run_at_ms=tomorrow)
 ```
 
-## `run_once`
+The first argument is the Flow's id. Choose one that names the work. The same id a
+second time raises `FlowAlreadyExistsError`, so a web request that is sent twice
+does not send two e-mails. With `idempotent=True` a repeat with the same content is
+accepted without an error, which suits a producer that retries.
 
-For tests, cron jobs, or custom schedulers:
+| Option of `enqueue` | What it is for |
+| --- | --- |
+| `payload` | The input of the handler. |
+| `run_at_ms` | Do not start before this time, in milliseconds since 1970. |
+| `partition_key` | The tenant, customer or conversation it belongs to. |
+| `values` | Large inputs with names, loaded only by the workers that ask for them. |
+| `attributes` | Facts to find or count Flows by, such as `{"campaign": "summer"}`. |
+| `priority` | 0, 1 or 2. See [Priorities](#priorities). |
+| `max_active_ms` | Give up on it this long from now. |
+| `idempotent` | Accept the same content a second time. |
+
+## Take work out
+
+A handler is a function that gets one Flow, here called the job:
 
 ```python
-processed = worker.run_once()
+def send_email(job):
+    print("sending", job.id, "to", job.payload["to"])
+
+
+worker = emails.worker(concurrency=10, batch_size=50, block_ms=1_000)
+result = worker.run_once(send_email)
+print("done:", result.completed)
 ```
 
-Returns number of jobs handled.
+```text
+sending ...
+sending ...
+sending ...
+done: 3
+```
 
-## Polling Strategy
+`run_once` takes one batch and returns. Use it in tests and scripts. A worker
+program calls one of these:
 
-FerricFlow uses pull-based workers:
+| Call | What it does |
+| --- | --- |
+| `worker.run(handler)` | Works until `stop()` or `drain()` is called. |
+| `worker.start(handler)` | The same in a thread of its own, and returns at once. |
 
-* no required PubSub
-* no hidden background lease recovery
-* workers decide polling cadence
-* `claim_due(reclaim_expired=True)` can reclaim expired leases when desired
+What the handler does decides what happens to the Flow:
 
-Use `block_ms` for production workers so idle queues wait server-side instead of
-polling:
+| The handler | The Flow |
+| --- | --- |
+| returns something, or nothing | is `completed`, and keeps what was returned as its result |
+| raises an error | is tried again after a wait, 3 times unless a policy says otherwise |
+| returns `retry(...)`, `fail(...)` or `release(...)` | does what it says; see [Retries and errors](retry.md) |
+| never comes back, because the machine died | is given to another worker when the lease runs out |
+
+## The settings that matter
 
 ```python
-worker = queue.worker(
-    state="queued",
-    concurrency=200,
-    batch_size=1000,
+worker = emails.worker(
+    concurrency=20,
+    batch_size=40,
+    lease_ms=60_000,
     block_ms=5_000,
 )
 ```
 
-Long timers do not require a different worker. FerricStore may hibernate
-far-future `run_at_ms` flows out of hot memory; normal workers promote and claim
-them when due.
+| Setting | Default | How to choose |
+| --- | --- | --- |
+| `concurrency` | 1 | How many handlers run at once, each in a thread. For work that waits for other services take 10 to 100. For work that uses the processor run more processes instead. |
+| `batch_size` | 10 | How many Flows one claim takes. One to three times `concurrency` keeps the threads busy. |
+| `lease_ms` | 30,000 | How long the worker holds what it claimed. Take more than a whole batch needs, not one handler: the last Flow of a batch waits for a free thread first. |
+| `block_ms` | off | With nothing to do, let the server hold the request this long and answer the moment there is work. 5,000 is a good value: less delay and fewer requests than asking again and again. |
+| `state`, `states` | the queue's state | Which states to take work from. |
+| `partition_key` | none | See [Partitions](#partitions). |
+| `priority` | 0 | See [Priorities](#priorities). |
+| `claim_values` | none | Names of the [named values](data.md) to load with each Flow. |
+| `claim_payload` | `True` | `False` leaves the payload on the server, for handlers that need only the id. |
+| `exception_policy` | `"retry"` | What to do when the handler raises. See [Retries and errors](retry.md#when-the-handler-raises). |
 
-## Shutting Down
+## Long work
 
-`drain()` stops a worker and hands back what it does not finish, so another
-worker takes it at once instead of after the lease:
+A short lease finds a crash quickly, but a film takes an hour to encode. Keep the
+lease short and extend it while you work. From then on, another worker gets the
+film only when this one has been silent for a minute:
 
 ```python
-import signal
-import threading
+films = client.queue(type="encode")
+films.enqueue("film-1", payload={"minutes": 3})
 
-stopping = threading.Event()
-signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 
-worker.start(handler)
-stopping.wait()
-worker.drain(timeout=25, reason="deploy")
-worker.close()
+def encode(job):
+    for minute in range(job.payload["minutes"]):
+        client.extend_lease(
+            job.id,
+            job.lease_token,
+            fencing_token=job.fencing_token,
+            partition_key=job.partition_key,
+            lease_ms=60_000,
+        )
+        print("encoding minute", minute + 1)
+
+
+films.worker(lease_ms=60_000, block_ms=1_000).run_once(encode)
 ```
 
-* No more Flows are claimed.
-* Claimed Flows whose handler has not started are released at once.
-* Running handlers may finish until `timeout` (25 seconds by default, under the
-  30 that Kubernetes gives).
-* After that, finished Flows are settled and the others are released. An async
-  handler is cancelled. Python cannot stop a thread, so a sync handler runs on,
-  but nothing it still sends for its Flow is taken.
+```text
+encoding minute 1
+encoding minute 2
+encoding minute 3
+```
 
-A release spends no attempt. `drain()` returns the worker's totals, with the
-Flows handed back in `released`, and the worker can be started again.
-`queue.worker()` and `workflow.worker()` have it, and so do the async queue and
-workflow, where it is awaited. The `Worker` loop above only has `stop()`.
+`extend_lease` raises `StaleLeaseError` when the lease was already lost. Let that
+error out of the handler: another worker has the film.
 
-It needs ferricstore2 0.2.11 or newer. Another server refuses the release:
-`drain()` then raises after it settled what was finished, and the other Flows
-wait for their lease to end.
+## Partitions
 
-A handler hands its own Flow back with `return release(reason="spot")`, see
-[Retry and Errors](retry.md#handing-a-flow-back).
+A worker sees the Flows that were made without a partition. When you give your
+Flows a `partition_key`, say so in the worker too:
 
-## Preferring Partitions
+```python
+emails.enqueue("invoice-7", payload={"to": "dee@example.com"}, partition_key="acme")
 
-A worker that is quicker with some work than with other, such as a GPU worker
-with a model loaded, can take that work first (ferricstore2 0.2.12 or newer):
+print(emails.worker().run_once(send_email).claimed)
+print(emails.worker(partition_key="ANY", block_ms=1_000).run_once(send_email).claimed)
+```
+
+```text
+0
+sending invoice-7 to dee@example.com
+1
+```
+
+`partition_key="acme"` takes the work of one partition, `partition_keys=[...]` of
+several, and `"ANY"` of all, the Flows without a partition included.
+
+### Take some partitions first
+
+A GPU worker that has a model loaded is quicker with work for that model. It can
+take that work first, and other work when there is none. This needs ferricstore2
+0.2.12 or newer:
 
 ```python
 loaded = ["model:llama"]
+pictures = client.queue(type="render")
 
-worker = queue.worker(
+worker = pictures.worker(
     partition_key="ANY",
     prefer_partitions=lambda: loaded,
     prefer_window_ms=60_000,
 )
 ```
 
-`prefer_partitions` is a list, best first, or a function the worker calls before
-each claim. A claim that is already waiting on the server keeps the list it was
-sent with. When the preferred partitions have no due Flow, the worker takes the
-oldest of the others; no Flow is passed over for one that fell due
-`prefer_window_ms` or more after it.
+`prefer_partitions` is a list of up to 16, best first, or a function that the worker
+calls before each claim. `prefer_window_ms` keeps other work from waiting without
+end: a Flow is not passed over for one that fell due so much later. The worker must
+be allowed to claim the partitions it prefers, so use `"ANY"` or name them in
+`partition_keys`.
 
-The worker has to claim from the partitions it prefers: use
-`partition_key="ANY"` or put them in `partition_keys`. It then claims from all
-its `partition_keys` at once, whatever `claim_partition_batch_size` says;
-`run_batch_once_for_partition_keys` prefers only among the ones you give it. Queue
-and workflow workers take both options, and so do `AsyncQueueFlowWorker` and
-`AsyncWorkflow`.
+### One at a time, in order
 
-## Production Notes
+The messages of one conversation must be handled in the order they came. Put the
+conversation in the partition and make the state `fifo`:
 
-Use multiple worker processes for parallelism. Partition keys decide ordering:
+```python
+from ferricstore import FlowStatePolicy
 
-* same partition key: ordered on same shard
-* different partition keys: parallel work
+messages = client.queue(type="message")
+client.install_policy("message", states={"queued": FlowStatePolicy.fifo()})
 
-Keep handlers idempotent. Worker crash can cause a later reclaim.
+for number, text in enumerate(["hi", "are you there?", "never mind"]):
+    messages.enqueue(f"chat-7:{number}", payload=text, partition_key="chat-7")
 
-Production checklist:
+worker = messages.worker(partition_key="ANY", concurrency=10, block_ms=1_000)
+while worker.run_once(lambda job: print(job.payload)).claimed:
+    pass
+```
 
-| Concern | Recommendation |
-| --- | --- |
-| Lease duration | Set `lease_ms` above handler p99 plus margin. |
-| Long handlers | Call `extend_lease` or split work into states. |
-| Handler exceptions | Use `exception_policy=ExceptionPolicy.RETRY` for transient failures and `exception_policy=ExceptionPolicy.FAIL` for permanent failures. |
-| Hot queues | Prefer `QueueClient.queue(...).worker(...)` over manual claim/complete loops. |
-| Idle queues | Set `block_ms=1000-5000` instead of aggressive local polling. |
-| Many partitions | Start with `claim_partition_batch_size=16`; increase if claim batches are underfilled. |
-| Payloads | Use `claim_values` and `value_max_bytes` instead of hydrating everything. |
-| Shutdown | Call `drain()`, then `close()`. Before ferricstore2 0.2.11: `stop()`, `join()`, then `close()`. |
-| Metrics | Count claimed, completed, retried, failed, empty claims, and handler latency. |
+```text
+hi
+are you there?
+never mind
+```
 
-For the full production checklist, see [Production Readiness](production.md).
+The next message of a conversation waits until the one before is done, its retries
+included. Other conversations go on at the same time. Flows in a `fifo` state need
+a partition and cannot have a priority.
+
+## Priorities
+
+`priority` is 0, 1 or 2. Workers take the Flows with the higher number first, but
+only when you ask them to look at all of them:
+
+```python
+emails.enqueue("news-dee", payload={"to": "dee@example.com"})
+emails.enqueue("password-ann", payload={"to": "ann@example.com"}, priority=2)
+
+worker = emails.worker(priority=None, batch_size=1, block_ms=1_000)
+while worker.run_once(send_email).claimed:
+    pass
+```
+
+```text
+sending password-ann to ann@example.com
+sending news-dee to dee@example.com
+```
+
+Without `priority=None` a worker takes only priority 0, and the password mail stays
+where it is. The async queue's `worker()` has no such option; use
+`AsyncQueueFlowWorker(client, type="email", priority=None)` there.
+
+## Many Flows at once
+
+When the work itself is cheaper in one go, such as rows for a database, take the
+whole batch in one call of the handler:
+
+```python
+clicks = client.queue(type="click")
+clicks.enqueue_many([CreateItem(f"click-{n}", payload={"page": n}) for n in range(500)])
+
+
+def store(jobs):
+    print("storing", len(jobs), "rows")
+
+
+clicks.worker(batch_size=500, block_ms=1_000).run_batch_once(store)
+```
+
+```text
+storing 500 rows
+```
+
+`run_batch_forever(handler)` goes on until it is stopped. An error makes the whole
+batch try again, so the handler must be able to see the same row twice.
+
+## Stop a worker
+
+`drain()` ends a worker without losing time. It claims no more, lets running
+handlers finish for up to 25 seconds, and hands the rest back, so another worker
+takes it at once and not after the lease:
+
+```python
+worker = emails.worker(concurrency=10, block_ms=1_000)
+worker.start(send_email)
+
+result = worker.drain(timeout=25, reason="deploy")
+worker.close()
+print("handed back:", result.released)
+```
+
+```text
+handed back: 0
+```
+
+In a program, call it when the system asks the process to stop:
+
+<!-- not run: works until the process is told to stop -->
+```python
+import signal
+
+worker = emails.worker(concurrency=10, block_ms=5_000)
+signal.signal(signal.SIGTERM, lambda *_: worker.drain(timeout=25))
+worker.run(send_email)
+worker.close()
+```
+
+A Flow that is handed back uses up no attempt. A sync handler that is still running
+when the time is up cannot be stopped, because Python cannot stop a thread, but
+nothing it still sends for its Flow is taken.
+
+Handing back needs ferricstore2 0.2.11 or newer. With another server `drain()`
+finishes what is done and then raises, and the rest waits for its lease to run out.
+
+| Call | Flows that run | Flows claimed but not started |
+| --- | --- | --- |
+| `drain()` | finish, or are handed back when the time is up | are handed back |
+| `stop()` | finish | are done as well |
+| `close()` | finish within 5 seconds, or it raises `CloseTimeoutError` | are done as well |
+
+## The older `Worker` class
+
+`Worker` runs the handlers of one [workflow](workflow.md) in a small loop.
+`workflow.worker()` does the same and also has `drain()`, so use that in new code.
+
+## Next
+
+- [Retries and errors](retry.md): how often to try again, and what to do in the end.
+- [Payloads and values](data.md): inputs that are large, or that only some workers need.
+- [Push subscriptions](push.md): have the server send the work, for the least delay.
+- [Production](production.md): what to set and to watch before you rely on it.

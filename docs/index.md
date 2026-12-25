@@ -1,126 +1,80 @@
-# FerricStore Python SDK Documentation
+# FerricStore Python SDK: all guides
 
-This is the documentation hub for the Python SDK.
+FerricStore keeps work that must not get lost: orders, mails, uploads, the turns of an agent.
+Your program creates a *Flow* for each piece of work, and workers of yours do it, step by
+step. If a worker dies, another goes on. These pages show how to do that in Python.
 
-FerricStore provides durable storage plus FerricFlow workflow state. The Python
-SDK gives typed helpers, queue workers, workflow/state-machine helpers, async
-APIs, and access to normal FerricStore commands.
+New here? Read them in this order: [Quickstart](quickstart.md), [Concepts](concepts.md), then
+[Queue workers](worker.md) or [Workflows](workflow.md), and [Production](production.md) before
+you deploy.
 
-## Start here
+## Begin
 
-| If you want to... | Read |
+| Page | What it is for |
 | --- | --- |
-| Understand project maturity | [Project Status](status.md) |
-| Run locally from a fresh checkout | [Local Development](local-development.md) |
-| Build your first queue or workflow | [Quickstart](quickstart.md) |
-| Choose between queue, workflow, and low-level commands | [SDK Guide](sdk.md) |
-| Deploy a real service | [Production Readiness](production.md) |
-| Configure auth/TLS/security-sensitive settings | [Security](security.md) |
-| See complete production-style examples | [Use Case Examples](use-cases.md) |
-| Configure retries, workers, values, and pools | [Configuration](configuration.md) |
-| Store payloads, named values, and value refs correctly | [Data in Workflows](data.md) |
-| Add budgets, approvals, effects, limits, and circuits | [Governance](governance.md) |
-| Use FastAPI, serverless, or a separate worker service | [Web and Serverless Usage](web.md) |
-| Copy production patterns | [Patterns and Recipes](patterns.md) |
-| Debug common problems | [Troubleshooting](troubleshooting.md) |
-| Understand Flow concepts | [Concepts](concepts.md) |
+| [Quickstart](quickstart.md) | Start a server, and run a queue and a workflow. Ten minutes. |
+| [Concepts](concepts.md) | The words: Flow, state, claim, lease, partition, attempt. |
+| [Which API to use](sdk.md) | Queue, workflow or low-level client, and what they share. |
+| [If you know Celery, Temporal or DBOS](compare.md) | What the things you know are called here. |
 
-## API docs
+## Do work
 
-| Area | Docs |
+| Page | What it is for |
 | --- | --- |
-| Low-level Flow, schedule, governance, and admin commands | [Client API](client.md) |
-| Governance concepts and examples | [Governance](governance.md) |
-| Queue and workflow APIs | [Workflow and Queue APIs](workflow.md) |
-| Worker loops | [Worker](worker.md) |
-| Payload codecs | [Payload Codecs](codecs.md) |
-| Command executors | [Command Executors](adapters.md) |
-| Async APIs | [Async APIs](async.md) |
-| LangGraph and LangChain checkpoint persistence | [LangGraph and LangChain Persistence](langgraph.md) |
-| Children and fanout | [Children and Fanout](children.md) |
-| Retry and errors | [Retry and Errors](retry.md) |
-| Celery, Temporal, DBOS comparisons | [If You Know Celery, Temporal, or DBOS](compare.md) |
-| Sagas, IoT, AI orchestration, human approval | [Use Case Examples](use-cases.md) |
-| Testing | [Testing](testing.md) |
-| Benchmarks | [Benchmark Example](benchmark.md) |
-| Project status and release posture | [Project Status](status.md) |
-| Local development setup | [Local Development](local-development.md) |
-| Security | [Security](security.md) |
+| [Queue workers](worker.md) | Work that is done in one go: batches, priorities, order, long work, shutdown. |
+| [Workflows](workflow.md) | Work with several steps, waits and decisions. |
+| [Retries and errors](retry.md) | How often to try again, how long between, and what then. |
+| [Payloads and values](data.md) | What a Flow carries, large files, results, attributes. |
+| [Children](children.md) | Split work into parts, and go on when all are done. |
+| [Signals](signals.md) | Wait for a payment, a webhook or a person. |
+| [Schedules](schedules.md) | Make a Flow every night at two, or once next Tuesday. |
+| [Governance](governance.md) | Calls that must not happen twice, approvals, budgets, limits, circuits. |
+| [Push](push.md) | Let the server send the work, for the least delay. |
+| [Whole examples](use-cases.md) | An order that can be undone, many devices, an agent with a review, documents, webhooks. |
 
-## Recommended first production shape
+## Look at work
 
-For queue-like work:
+| Page | What it is for |
+| --- | --- |
+| [Find Flows](queries.md) | What failed, what waits, how many. Queries of your own. |
+| [History](history.md) | What happened to one Flow. Go back, or try another way with copies. |
+| [Troubleshooting](troubleshooting.md) | By what you see, and by error message. |
+
+## Connect and run
+
+| Page | What it is for |
+| --- | --- |
+| [Connect to a server](transports.md) | Addresses, users, TLS, HTTP, timeouts, several servers. |
+| [An embedded node](embedded.md) | A server that your program or test starts by itself. |
+| [Web servers and serverless functions](web.md) | Create work in a request, do it elsewhere. |
+| [Async APIs](async.md) | The same in asyncio programs. |
+| [Configuration](configuration.md) | Every setting and its default. |
+| [Production](production.md) | Shutdown, repeated work, monitoring, a checklist. |
+| [Security](security.md) | Users, rights, networks, sensitive data. |
+| [Testing](testing.md) | Test handlers, and workers with a real server. |
+
+## More
+
+| Page | What it is for |
+| --- | --- |
+| [LangGraph and LangChain](langgraph.md) | Threads and memory of agents, kept by the server. FerricStore server only. |
+| [Key-value stores](key-value.md) | Values, counters, locks, caches, streams. FerricStore server only. |
+| [The client, call by call](client.md) | A worker loop of your own, and a list of all methods. |
+| [Payload codecs](codecs.md) | JSON, bytes, or a format of your own. |
+| [Patterns](patterns.md) | Which part of the SDK solves which problem. |
+| [Transports of your own](adapters.md) | HTTP in detail, and your own connection. |
+| [Protocol](protocol.md) | The native connection: limits, routing, requests under way. |
+
+## About the project
+
+[Status](status.md), [local development](local-development.md), [release](release.md),
+[benchmarks](benchmark.md), [older protocol benchmarks](protocol-benchmark-history.md) and the
+[changelog](../CHANGELOG.md).
+
+Every class and method has a comment that says what it is for, with an example:
 
 ```python
 from ferricstore import QueueClient
 
-client = QueueClient.from_url(
-    "ferric://127.0.0.1:6388",
-    timeout=10,
-)
-
-emails = client.queue(type="email")
-emails.worker(lease_ms=60_000).run(lambda job: send_email(job.id))
+help(QueueClient.queue)
 ```
-
-For explicit state machines:
-
-```python
-from ferricstore import WorkflowClient, complete, transition
-
-client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-order = client.workflow(
-    type="order",
-    initial_state="created",
-    partition_by=("tenant_id", "order_id"),
-)
-
-
-@order.state("created")
-def created(job):
-    charge(job.payload)
-    return transition("charged")
-
-
-@order.state("charged")
-def charged(job):
-    return complete(result=b"ok")
-
-
-order.start("order-1", tenant_id="tenant-a", order_id="order-1", payload=b"...")
-```
-
-## Mental model
-
-FerricFlow is not deterministic replay. It is an explicit durable state pipeline:
-
-```text
-create -> claim -> handler -> transition/complete/retry/fail
-```
-
-That means:
-
-- every durable boundary is visible
-- workers can be scaled horizontally
-- handlers must be idempotent
-- payload hydration is opt-in
-- successful workflow commands are accepted through quorum and written to disk
-- normal FerricStore commands remain available
-
-## Production minimum
-
-Before using the SDK in production:
-
-- Set FerricStore connect and command timeouts.
-- Size connection pools for producers and workers.
-- Use explicit worker `state` or `states`.
-- Make handlers idempotent.
-- Set `lease_ms` above handler p99 with margin.
-- Cap large value hydration with `value_max_bytes`.
-- Wire graceful shutdown.
-- Export claimed/completed/retried/failed/empty-claim metrics.
-- Test crash plus reclaim behavior.
-
-See [Production Readiness](production.md) for the full checklist.
-
-- [FerricStore protocol transport](protocol.md)

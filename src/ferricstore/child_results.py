@@ -1,4 +1,4 @@
-"""Typed reads of a parent Flow's child group."""
+"""What the children of a Flow returned."""
 
 from __future__ import annotations
 
@@ -17,7 +17,23 @@ _GROUP_RESOLUTIONS = frozenset({"success", "failure"})
 
 @dataclass(frozen=True, slots=True)
 class ChildResult:
-    """One child of a group: its status and, once terminal, its result or error."""
+    """One child of a group: how it ended, and its result or error.
+
+    Attributes:
+        id: The child's id.
+        status: ``"running"``, ``"completed"``, ``"failed"`` or ``"cancelled"``.
+        partition_key: The child's partition.
+        result: What it was completed with, run through the client's codec.
+        error: What it failed with, run through the client's codec.
+
+    Example:
+        Collect what went wrong::
+
+            group = client.child_results("order-1", partition_key="shop", group_id="parcels")
+            problems = {
+                child.id: child.error for child in group.children if child.status == "failed"
+            }
+    """
 
     id: str
     status: str
@@ -28,6 +44,21 @@ class ChildResult:
 
 @dataclass(frozen=True, slots=True)
 class ChildGroupSummary:
+    """How many children of a group ended how.
+
+    Attributes:
+        total: All children.
+        completed: Those that worked.
+        failed: Those that failed.
+        cancelled: Those that were cancelled.
+
+    Example:
+        Show how far a video is::
+
+            done = group.summary
+            print(f"{done.completed} of {done.total} scenes encoded")
+    """
+
     total: int
     completed: int
     failed: int
@@ -36,10 +67,21 @@ class ChildGroupSummary:
 
 @dataclass(frozen=True, slots=True)
 class ChildGroupResults:
-    """A parent's child group, with children ordered by id.
+    """The children one Flow waited for. Returned by ``child_results``.
 
-    ``resolved`` is ``"success"`` or ``"failure"`` once the group resolved and
-    the parent moved to the matching state, and ``None`` before.
+    Attributes:
+        group_id: The group's name.
+        wait: What the parent waited for: ``"all"``, ``"any"`` or ``"none"``.
+        resolved: ``"success"`` or ``"failure"`` once the parent moved on, ``None``
+            before.
+        summary: How many children ended how.
+        children: The children, in the order of their ids.
+
+    Example:
+        Add up the weight of all parcels in the step after packing::
+
+            group = ctx.flow.child_results("parcels")
+            total = sum(child.result["kg"] for child in group.children)
     """
 
     group_id: str
@@ -51,13 +93,24 @@ class ChildGroupResults:
 
 @dataclass(frozen=True, slots=True)
 class ChildGroupRead:
-    """A decoded child group whose result and error values still need one value read."""
+    """A group whose results are not fetched yet. For adapters: ``child_results`` does both.
+
+    Attributes:
+        group: The group without results and errors.
+        refs: The references to fetch with ``value_mget``.
+        targets: For each reference, the child and the field it belongs to.
+    """
 
     group: ChildGroupResults
     refs: builtins.list[str]
     targets: builtins.list[tuple[int, str]]
 
     def with_values(self, values: Sequence[Any]) -> ChildGroupResults:
+        """Put the fetched values into the group.
+
+        Args:
+            values: The answer of ``value_mget`` for ``refs``.
+        """
         if len(values) != len(self.refs):
             raise FerricStoreError("FLOW.VALUE.MGET returned a different number of child values")
         children = list(self.group.children)
@@ -68,6 +121,7 @@ class ChildGroupRead:
 
 
 def child_group_get_args(parent_id: str, partition_key: str | bytes | None) -> builtins.list[Any]:
+    """Build the command that reads a parent with its groups."""
     args: builtins.list[Any] = ["FLOW.GET", parent_id]
     if partition_key is not None:
         args.extend(["PARTITION", partition_key])

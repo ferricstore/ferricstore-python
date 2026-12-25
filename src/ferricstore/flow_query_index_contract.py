@@ -1,3 +1,5 @@
+"""Checks that an answer about query indexes is complete and makes sense."""
+
 from __future__ import annotations
 
 import re

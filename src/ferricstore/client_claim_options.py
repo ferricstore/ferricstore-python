@@ -1,3 +1,5 @@
+"""Turns the options of a claim into the arguments of the command."""
+
 from __future__ import annotations
 
 import builtins

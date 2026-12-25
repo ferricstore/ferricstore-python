@@ -1,3 +1,5 @@
+"""Which commands may be sent again after a lost connection."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

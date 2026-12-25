@@ -1,3 +1,5 @@
+"""Checks of partition settings for ``async`` queues and workers."""
+
 from __future__ import annotations
 
 from ferricstore.config_validation import (

@@ -1,3 +1,5 @@
+"""The worker that runs a workflow's handlers."""
+
 from __future__ import annotations
 
 import builtins
@@ -48,7 +50,24 @@ from ferricstore.workflow_types import WorkflowWorkerResult
 
 
 class WorkflowWorker:
-    """High-level state-machine worker for Workflow subclasses."""
+    """Claims the Flows of a workflow and calls the handler of each one's state.
+
+    Made by ``workflow.worker(...)``. Call ``run()`` when the program does nothing else,
+    or ``start()`` to work in a thread beside other code. Start several workers, in one
+    program or many: the server gives each Flow to only one of them.
+
+    Example:
+        >>> from ferricstore import WorkflowClient
+        >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+        >>> @notify.state("send")
+        ... def send(ctx):
+        ...     return "sent"
+        >>> notify.start("notify-1", payload="ann@example.com")
+        b'OK'
+        >>> worker = notify.worker(batch_size=20)
+        >>> worker.run_once().applied
+        1
+    """
 
     def __init__(
         self,
@@ -71,6 +90,43 @@ class WorkflowWorker:
         max_idle_sleep_s: float | None = None,
         apply_async_depth: int = 0,
     ) -> None:
+        """Make a worker. ``workflow.worker(...)`` takes the same settings except ``workflow``.
+
+        Args:
+            workflow: The workflow with the handlers.
+            worker: Its name at the server, up to 256 bytes. It shows as the Flow's
+                ``lease_owner``. One with a random part is made when left out.
+            state: Work on this state only.
+            states: Work on these states only. Give this or ``state``. All states of the
+                workflow when both are left out.
+            batch_size: How many Flows to claim at once.
+            priority: Only Flows of this priority: 0, 1 or 2. ``None`` takes every one,
+                highest first. The default is 0: give ``None`` when you use priorities.
+            reclaim_expired: Whether to take Flows whose lease ran out as well. The server
+                does unless you say ``False``.
+            reclaim_ratio: How much of a claim goes to those first, in percent.
+            prefer_partitions: Partitions to take from first, best first, up to 16.
+                Needs ferricstore2 0.2.12 or newer.
+            prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+                milliseconds; the server uses 60,000.
+            partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
+                only Flows created without a partition.
+            partition_keys: Only these partitions. Give this or ``partition_key``.
+            claim_partition_batch_size: How many of ``partition_keys`` one claim asks. All of
+                them when left out.
+            block_ms: When nothing is due, let the server hold the claim up to this many
+                milliseconds and answer as soon as there is work. Less delay and fewer
+                requests than ``idle_sleep_s`` alone.
+            idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
+            max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
+                idle worker asks less often. The same as ``idle_sleep_s`` when left out.
+            apply_async_depth: Handle up to this many batches in the background while the
+                next ones are claimed. ``0`` handles one batch after the other.
+
+        Raises:
+            ValueError: The workflow has no states or not this one, both names of a pair were
+                given, or a setting is out of range.
+        """
         if state is not None and states is not None:
             raise ValueError("state and states are mutually exclusive")
         if partition_key is not None and partition_keys is not None:
@@ -162,13 +218,68 @@ class WorkflowWorker:
         self._pending_applies: deque[Future[WorkflowWorkerResult]] = deque()
 
     def run(self) -> None:
+        """Work until ``stop()`` or ``drain()`` is called, in this thread.
+
+        Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
+            RuntimeError: It runs already, or is closed.
+
+        Example:
+            A program that does nothing else::
+
+                orders.worker(partition_key="ANY", block_ms=5_000).run()
+        """
         self.run_forever()
 
     def run_forever(self) -> None:
+        """The same as ``run``.
+
+        Raises:
+            FerricStoreError: The connection was lost, or a handler took longer than its
+                lease (``StaleLeaseError``). The worker has stopped: call this again to go
+                on.
+            OSError: The server cannot be reached.
+            RuntimeError: It runs already, or is closed.
+
+        Example:
+            As the last line of a worker program::
+
+                orders.worker(block_ms=5_000).run_forever()
+        """
         self._begin_run(active_thread=threading.current_thread())
         self._run_loop()
 
     def start(self, *, daemon: bool = True) -> WorkflowWorker:
+        """Work in a thread of its own, and return at once.
+
+        Args:
+            daemon: ``True`` lets the program end while the worker runs. A Flow it held is
+                then free again when the lease runs out.
+
+        Returns:
+            This worker.
+
+        Raises:
+            RuntimeError: It runs already, or is closed.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import time
+            >>> worker = notify.worker().start()
+            >>> time.sleep(0.3)
+            >>> worker.drain().applied
+            1
+        """
+
         def start_thread() -> None:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("workflow worker already started")
@@ -186,6 +297,30 @@ class WorkflowWorker:
         return self
 
     def join(self, timeout: float | None = None) -> WorkflowWorkerResult:
+        """Wait until the worker has ended, and raise what made it end.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end. Ask
+                ``is_running`` afterwards whether it was long enough.
+
+        Returns:
+            The counts so far, as ``stats``.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import time
+            >>> worker = notify.worker().start()
+            >>> time.sleep(0.3)
+            >>> worker.stop()
+            >>> worker.join().applied
+            1
+        """
         threads = self._run_gate.synchronized(
             lambda: list(
                 dict.fromkeys(
@@ -201,10 +336,15 @@ class WorkflowWorker:
 
     @property
     def is_running(self) -> bool:
+        """``True`` while ``run`` works or the thread of ``start`` does."""
         return self._run_gate.synchronized(lambda: self._running)
 
     @property
     def stats(self) -> WorkflowWorkerResult:
+        """What ``run`` or ``start`` did so far, a :class:`WorkflowWorkerResult`.
+
+        Calls of ``run_once`` are not counted here: each returns its own.
+        """
         return self._totals
 
     def _prepare_run(self, *, active_thread: threading.Thread | None = None) -> None:
@@ -270,6 +410,19 @@ class WorkflowWorker:
             self._run_gate.synchronized(finish_loop)
 
     def stop(self) -> None:
+        """Ask the worker to end after the batch it is handling. It does not wait.
+
+        To stop within a time limit use ``drain``.
+
+        Example:
+            Stop when the container ends::
+
+                import signal
+
+                signal.signal(signal.SIGTERM, lambda *_: worker.stop())
+                worker.run()
+        """
+
         def stop_running() -> None:
             self._running = False
             self._stop_event.set()
@@ -279,15 +432,42 @@ class WorkflowWorker:
     def drain(
         self, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S, *, reason: str | None = "drain"
     ) -> WorkflowWorkerResult:
-        """Stop, and hand back every Flow this worker does not finish in ``timeout``.
+        """Stop within a time limit, and give back every Flow that is not finished.
 
-        No more Flows are claimed. Claimed Flows whose handler has not started
-        are released at once, and running handlers may finish. When the time is
-        up, finished outcomes are applied and the other Flows released: Python
-        cannot stop their threads, but nothing such a handler still sends for
-        its Flow is taken. Called from the worker's own thread, as a signal
-        handler may be, it only asks, and ``run`` returns once the running
-        handler is done.
+        Use it when your program must end, for example on a new release. No more Flows are
+        claimed. Claimed Flows whose handler has not started are released at once, and running
+        handlers may finish. When the time is up, finished answers are stored and the other
+        Flows released, so that another worker takes them right away instead of after the
+        lease. Python cannot stop the threads of handlers that still run, but nothing such a
+        handler sends for its Flow is accepted any more.
+
+        Called from the worker's own thread, as a signal handler may be, it only asks, and
+        ``run`` returns once the running handler is done. Releasing needs ferricstore2 0.2.11
+        or newer. The FerricStore server refuses it, and there the Flows come back when their
+        lease runs out.
+
+        Args:
+            timeout: How long running handlers may take, in seconds. ``None`` waits for them
+                without end.
+            reason: A short word for the history of the released Flows, up to 64 bytes.
+
+        Returns:
+            The counts since ``run`` or ``start``. ``released`` says how many went back.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> import time
+            >>> worker = notify.worker().start()
+            >>> time.sleep(0.3)
+            >>> result = worker.drain(timeout=20)
+            >>> result.applied, result.released
+            (1, 0)
         """
         deadline = CloseDeadline.start(timeout)
         self._drain.begin(reason)
@@ -331,6 +511,33 @@ class WorkflowWorker:
         return self._totals
 
     def close(self, timeout: float | None = 5.0) -> WorkflowWorkerResult:
+        """Stop, wait for the running handlers, and end the worker's threads.
+
+        A closed worker cannot be used again. The workflow and its client stay open.
+
+        Args:
+            timeout: How long to wait, in seconds. ``None`` waits without end.
+
+        Returns:
+            The counts of the batches that were still in the background.
+
+        Raises:
+            CloseTimeoutError: A handler still runs. Call it again to wait on.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> worker = notify.worker()
+            >>> worker.run_once().applied
+            1
+            >>> worker.close().applied
+            0
+        """
         deadline = CloseDeadline.start(timeout)
         timeout_message = "workflow worker close timed out"
 
@@ -378,9 +585,52 @@ class WorkflowWorker:
         return result
 
     def flush(self) -> WorkflowWorkerResult:
+        """Wait for the batches that are handled in the background (``apply_async_depth``).
+
+        Returns:
+            The counts of these batches.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> worker = notify.worker(apply_async_depth=2)
+            >>> worker.run_once().claimed
+            1
+            >>> worker.flush().applied
+            1
+        """
         return self._drain_pending_applies(block=True)
 
     def run_once(self) -> WorkflowWorkerResult:
+        """Ask for work once, and handle what comes.
+
+        For a test, or a program that a timer starts. The states take turns: each call asks
+        for the next one.
+
+        Returns:
+            A :class:`WorkflowWorkerResult` with the counts. With ``apply_async_depth`` the
+            batch may still run: ``flush`` waits for it.
+
+        Raises:
+            RuntimeError: The worker is closed.
+
+        Example:
+            >>> from ferricstore import WorkflowClient
+            >>> notify = WorkflowClient(client).workflow(type="notify", initial_state="send")
+            >>> @notify.state("send")
+            ... def send(ctx):
+            ...     return "sent"
+            >>> notify.start("notify-1", payload="ann@example.com")
+            b'OK'
+            >>> result = notify.worker().run_once()
+            >>> result.claimed, result.applied
+            (1, 1)
+        """
         if not self._begin_invocation():
             return WorkflowWorkerResult()
         try:

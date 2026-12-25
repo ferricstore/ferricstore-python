@@ -1,3 +1,5 @@
+"""Checks the options of a queue worker."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

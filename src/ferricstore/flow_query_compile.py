@@ -1,3 +1,5 @@
+"""Turns a ``FlowQuery`` into text and parameters, and refuses what the server would."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

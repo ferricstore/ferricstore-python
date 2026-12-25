@@ -1,3 +1,5 @@
+"""Reads and checks the compact form of ``MSET``."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

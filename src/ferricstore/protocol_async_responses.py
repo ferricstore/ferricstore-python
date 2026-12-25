@@ -1,3 +1,5 @@
+"""Reads frames and hands each answer to the ``async`` request that waits for it."""
+
 from __future__ import annotations
 
 import asyncio

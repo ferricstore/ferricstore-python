@@ -1,3 +1,5 @@
+"""Turns what ``client.query`` receives into a query's text and parameters."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,6 +11,7 @@ from ferricstore.flow_routing import (
     flow_logical_partition_routing_key,
 )
 
+#: A query as text, or as a ``FlowQuery``.
 FlowQueryInput: TypeAlias = str | FlowQuery
 
 

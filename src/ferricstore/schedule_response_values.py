@@ -1,3 +1,5 @@
+"""Reads and checks single fields of a schedule."""
+
 from __future__ import annotations
 
 from typing import Any

@@ -1,118 +1,111 @@
 # If You Know Celery, Temporal, or DBOS
 
-This page maps common durable-work concepts to FerricFlow.
+You have used one of these, and want to know what the same thing is called here, and what is
+different.
 
-## Short version
-
-| If you know | FerricFlow equivalent |
+| You know | Here |
 | --- | --- |
-| Celery task | `QueueClient.queue(...).enqueue(...)` |
-| Celery worker | `queue.worker(...).run(handler)` |
-| Temporal client | `WorkflowClient` / `QueueClient` producer |
-| Temporal task queue | Flow `type` plus `state` selector |
-| Temporal worker | long-running FerricFlow worker |
-| Temporal activity result | `ctx.step(name=..., run=..., to_state=...)` |
-| Temporal child workflows | `ctx.wait_for_children(...)` and `ctx.flow.child_results(...)` |
-| DBOS queued workflow | `QueueClient` |
-| DBOS workflow with steps | `WorkflowClient.workflow(...)` with explicit states |
+| Celery: a task, `delay()` | A Flow, `queue.enqueue(...)` |
+| Celery: a worker | `queue.worker(...).run(handler)` |
+| Celery: the broker and the result backend | The server. There is one, and it keeps both. |
+| Celery beat | A [schedule](schedules.md) |
+| Celery: a group, a chord | [Children](children.md) |
+| Temporal: a workflow | A Flow with states |
+| Temporal: a task queue | The type of the Flow, and its state |
+| Temporal: an activity | A state's handler, or `ctx.step(...)` in a handler |
+| Temporal: a signal, a timer, a child workflow | [`signal`](signals.md), `run_at_ms`, `ctx.wait_for_children(...)` |
+| DBOS: a queued workflow | `QueueClient` |
+| DBOS: a workflow with steps | `WorkflowClient` with a state for each step |
 
 ## Compared with Celery
 
-Celery is a task queue. FerricFlow can be used as a durable task queue, but it
-also stores state, history, leases, retry policy, named values, and lineage.
+Celery hands tasks to workers through a broker. Here the server keeps each piece of work until
+it has ended, with its state and its history. A worker that dies loses nothing, and you can
+look at a Flow while it runs and after it.
 
 ```python
-client = QueueClient.from_url(url)
+from ferricstore import JsonCodec, QueueClient
+
+client = QueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
 emails = client.queue(type="email")
 
-emails.enqueue("email-1", payload=b"...")
-emails.worker().run(send_email)
+
+def send_email(job):  # @app.task def send_email(to): ...
+    print("sending to", job.payload["to"])
+
+
+emails.enqueue("email-1", payload={"to": "ann@example.com"})  # send_email.delay("ann@...")
+emails.worker(block_ms=1_000).run_once(send_email)  # celery worker
+print(client.get("email-1").state)  # result.state
 ```
 
-Use FerricFlow when you want durable claim/lease/fencing semantics and built-in
-state/history around each unit of work.
+```text
+sending to ann@example.com
+completed
+```
+
+What to look out for:
+
+- You choose the id. The same id twice is one piece of work.
+- A failed task is tried again by itself: 3 times, unless a [policy](retry.md) says otherwise.
+- `None` as a result is a result. An exception means "try again".
 
 ## Compared with Temporal
 
-Temporal usually has:
+You deploy the same way: a web server starts work, and workers of yours do it. What differs is
+how a workflow goes on after a crash.
 
-```text
-client starts workflow on task queue
-worker polls task queue and runs workflow/activity code
-```
-
-FerricFlow has the same deployment split:
-
-```text
-web/serverless producer starts flow
-worker claims by type/state and completes/transitions flow
-```
-
-The important difference: FerricFlow is an explicit state pipeline, not
-deterministic replay. A Flow resumes at its last committed state, not inside a
-function, so each `await` that must survive a crash becomes a named state. The
-FerricStore README's
-[Coming From Temporal](https://github.com/ferricstore/ferricstore#coming-from-temporal)
-section covers the concept mapping, what porting costs, operations, and testing.
+Temporal runs your workflow function again from the top and replays its history, so the
+function must do the same each time. Here nothing is replayed. A Flow is in a *state*, and goes
+on with the handler of that state. So a point that must survive a crash becomes a state:
 
 ```python
-orders = client.workflow(type="order", initial_state="created")
+from ferricstore import WorkflowClient, complete, transition
+
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+orders = flows.workflow(type="order", initial_state="charge")
 
 
-@orders.state("created")
-def created(job):
-    return transition("charged")
+@orders.state("charge")
+def charge(ctx):  # await workflow.execute_activity(charge, ...)
+    print("charge", ctx.payload["total"])
+    return transition("ship")
 
 
-@orders.state("charged")
-def charged(job):
-    return complete(result=b"ok")
+@orders.state("ship")
+def ship(ctx):  # await workflow.execute_activity(ship, ...)
+    print("ship")
+    return complete()
+
+
+orders.start("order-1", payload={"total": 30})
+worker = orders.worker()
+while flows.get("order-1").state != "completed":
+    worker.run_once()
 ```
 
-Benefits of explicit states:
+```text
+charge 30
+ship
+```
 
-| Benefit | Why |
-| --- | --- |
-| Visible durable boundaries | Every state transition is observable. |
-| Easier debugging | Current state and history are direct records. |
-| Language-neutral commands | A small command/API surface can be used from any client. |
-| Payload control | Large values are opt-in through named values/refs. |
+- A handler may use the clock, random numbers and the network as it likes.
+- There is no limit on the length of a history that a worker has to replay.
+- A loop over many steps is a state that goes to itself.
+- You can change the code while Flows run, as long as the old states keep a handler:
+  [Change a workflow that is running](workflow.md#change-a-workflow-that-is-running).
+
+[Coming from Temporal](https://github.com/ferricstore/ferricstore#coming-from-temporal) goes
+through all concepts one by one.
 
 ## Compared with DBOS
 
-DBOS makes application code look close to normal functions with durable
-execution underneath. FerricFlow favors explicit workflow state that workers
-mutate through durable commands:
+DBOS stores the steps of an ordinary function in your Postgres database. Here the server is a
+program of its own, and workers in any language can take part. `ctx.step` is the closest to a
+DBOS step: it runs a function, stores the result, and does not run it again after a crash. See
+[Several steps in one handler](workflow.md#several-steps-in-one-handler).
 
-```python
-workflow = client.workflow(type="order", initial_state="reserve")
+## See also
 
-
-@workflow.state("reserve")
-def reserve(job):
-    return transition("charge")
-
-
-@workflow.state("charge")
-def charge(job):
-    return complete(result=b"ok")
-```
-
-For DBOS-style queued throughput, use `QueueClient`:
-
-```python
-queue = client.queue(type="email")
-queue.enqueue("email-1", payload=b"...")
-queue.worker(batch_size=1000, concurrency=200).run(send_email)
-```
-
-## Choosing the API
-
-| Need | Use |
-| --- | --- |
-| One durable work item | `QueueClient` |
-| Explicit business state machine | `WorkflowClient` |
-| Async service | `AsyncQueueClient` / `AsyncWorkflowClient` |
-| Exact command control | `FlowClient` |
-| Large per-flow data | Named values and value refs |
-| Fanout/children | `spawn_children` or child workflows |
+- [Concepts](concepts.md): the words used here.
+- [Which API to use](sdk.md).

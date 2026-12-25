@@ -1,3 +1,5 @@
+"""Writes the compact forms of the ``FLOW`` requests."""
+
 from __future__ import annotations
 
 import struct

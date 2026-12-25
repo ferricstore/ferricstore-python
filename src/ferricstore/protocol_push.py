@@ -1,3 +1,5 @@
+"""Push subscriptions of the blocking client: the server sends Flows without being asked."""
+
 from __future__ import annotations
 
 import contextlib
@@ -41,6 +43,7 @@ from ferricstore.protocol_transport_commands import compact_preferred_claim_requ
 
 
 def adapter_supports_flow_push(adapter: Any) -> bool:
+    """Whether the server of this connection can push Flows."""
     codecs = getattr(adapter, "_compact_response_codecs", None)
     return isinstance(codecs, dict) and codecs.get(_OP_FLOW_PUSH_BATCH) == "flow_push_batch_v1"
 
@@ -135,6 +138,7 @@ def _try_execute_complete_and_claim(
 
 
 def sync_handle_unsolicited(adapter: Any, response: ProtocolResponse) -> None:
+    """Give a frame nobody asked for to its push subscription, or to the events."""
     if response.opcode == _OP_FLOW_PUSH_BATCH:
         sync_dispatch_push_batch(adapter, response.value)
     else:
@@ -148,6 +152,7 @@ def sync_send_no_reply(
     payload: bytes,
     flags: int = 0,
 ) -> None:
+    """Send a request the server does not answer."""
     custom = getattr(adapter, "_send_no_reply", None)
     if custom is not None:
         custom(opcode, lane_id, payload, flags)
@@ -174,6 +179,7 @@ def sync_send_no_reply(
 
 
 def sync_unregister_push_subscription(adapter: Any, subscription_id: int) -> None:
+    """Forget a push subscription of this connection."""
     custom = getattr(adapter, "_unregister_push_subscription", None)
     if custom is not None:
         custom(subscription_id)
@@ -199,6 +205,7 @@ def build_push_claim_payload(
     prefer_partitions: Sequence[str | bytes] | None = None,
     prefer_window_ms: int | None = None,
 ) -> dict[str, Any]:
+    """Turn the options of a push subscription into the claim the server repeats for it."""
     claim_payload: dict[str, Any] = {
         "type": flow_type,
         "worker": worker,
@@ -227,6 +234,7 @@ def build_push_claim_payload(
 
 
 def push_return_mode(*, include_state: bool, include_attributes: bool) -> str:
+    """Name the row format that has the fields asked for."""
     if include_state and include_attributes:
         return "JOBS_COMPACT_STATE_ATTRS"
     if include_state:
@@ -239,6 +247,7 @@ def push_return_mode(*, include_state: bool, include_attributes: bool) -> str:
 def sync_push_registry(
     adapter: Any,
 ) -> tuple[threading.Lock, dict[int, queue.Queue[tuple[str, Any]]]]:
+    """Get the lock and the inboxes of a connection's push subscriptions, made when missing."""
     lock = getattr(adapter, "_push_lock", None)
     if lock is None:
         lock = threading.Lock()
@@ -251,6 +260,7 @@ def sync_push_registry(
 
 
 def sync_dispatch_push_batch(adapter: Any, value: Any) -> None:
+    """Put Flows the server pushed into the inbox of their subscription."""
     if not isinstance(value, tuple) or len(value) != 3:
         return
     sub_id, kind, payload = value
@@ -262,6 +272,7 @@ def sync_dispatch_push_batch(adapter: Any, value: Any) -> None:
 
 
 def sync_fail_push_subscriptions(adapter: Any, exc: BaseException) -> None:
+    """End every push subscription of a connection that was lost."""
     lock = getattr(adapter, "_push_lock", None)
     subs = getattr(adapter, "_push_subscriptions", None)
     if not subs:
@@ -296,6 +307,50 @@ def sync_open_push_subscription(
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
 ) -> SyncFlowPushSubscription:
+    """Open a push subscription on a connection.
+
+    ``FlowClient.open_push_subscription`` is what a program uses: it calls this and turns the
+    answers into Flows. It is also a method of :class:`ProtocolAdapter`, with the name
+    ``open_flow_push_subscription``. Needs ferricstore2.
+
+    Args:
+        adapter: The connection, a :class:`ProtocolAdapter`. As a method, leave it out.
+        flow_type: The type of Flow to work on.
+        worker: Your name, up to 256 bytes.
+        initial_credits: How many Flows the server may send before you ask for more.
+        max_batch: At most this many Flows in one ``recv``.
+        state: Only Flows that wait in this state.
+        lease_ms: How long you hold them, in milliseconds.
+        partition_key: Only this partition.
+        partition_keys: Only these partitions. Give this or ``partition_key``.
+        return_mode: What each row holds. ``"JOBS_COMPACT"`` is the id, partition, lease token
+            and fencing token.
+        reclaim_expired: ``True`` takes Flows whose lease ran out as well.
+        reclaim_ratio: How much goes to those first, in percent.
+        priority: Only this priority.
+        prefer_partitions: Partitions to take from first, best first, up to 16.
+            Needs ferricstore2 0.2.12 or newer.
+        prefer_window_ms: How long a Flow may be passed over for a preferred one, in
+            milliseconds.
+        decoder: Turns the server's rows into what ``recv`` returns. The rows themselves when
+            left out.
+
+    Returns:
+        A subscription, with ``recv``, ``grant_credits`` and ``close``.
+
+    Raises:
+        FerricStoreError: The server cannot send Flows by itself.
+        ValueError: An option is out of range.
+
+    Example:
+        >>> from ferricstore import ProtocolAdapter
+        >>> adapter = ProtocolAdapter.from_url("ferric://127.0.0.1:6388")
+        >>> jobs = adapter.open_flow_push_subscription(
+        ...     flow_type="resize", worker="w1", initial_credits=1
+        ... )
+        >>> jobs.close()
+        >>> adapter.close()
+    """
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -342,7 +397,25 @@ def sync_open_push_subscription(
 
 
 class SyncFlowPushSubscription:
-    """Credit-based push subscription backed by a sync `ProtocolAdapter` (ADR-037)."""
+    """An open push subscription. ``open_push_subscription`` returns it.
+
+    Needs ferricstore2.
+
+    ``recv`` gives you the Flows the server has sent, and ``grant_credits`` lets it send
+    more. Use it in ``with``, or call ``close`` yourself. One connection carries up to 64
+    of them. When the connection is lost the subscription ends: open a new one.
+
+    Attributes:
+        subscription_id: The number of the subscription on its connection.
+
+    Example:
+        >>> client.create("resize-1", type="resize")
+        b'OK'
+        >>> jobs = client.open_push_subscription("resize", worker="w1", initial_credits=1)
+        >>> [job.id for job in jobs.recv(timeout=5)]
+        ['resize-1']
+        >>> jobs.close()
+    """
 
     def __init__(
         self,
@@ -353,6 +426,16 @@ class SyncFlowPushSubscription:
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
     ) -> None:
+        """Take over an accepted subscription. ``open_push_subscription`` does this.
+
+        Args:
+            adapter: The connection it was opened on.
+            subscription_id: Its number on that connection.
+            lane_id: The lane its requests use.
+            inbox: Where the connection puts what the server sends.
+            decoder: Turns the server's rows into what ``recv`` returns. The rows as they came when
+                left out.
+        """
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id
@@ -362,9 +445,28 @@ class SyncFlowPushSubscription:
 
     @property
     def closed(self) -> bool:
+        """Whether the subscription has ended."""
         return self._closed
 
     def recv(self, timeout: float | None = None) -> Any | None:
+        """Wait for the next Flows.
+
+        Args:
+            timeout: Wait at most this many seconds. For ever when left out.
+
+        Returns:
+            A list of claimed Flows, or ``None`` when nothing came in time.
+
+        Raises:
+            FerricStoreError: The subscription has ended: you closed it, the server did, or
+                the connection was lost.
+
+        Example:
+            >>> jobs = client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> print(jobs.recv(timeout=0.05))
+            None
+            >>> jobs.close()
+        """
         if self._closed and self._inbox.empty():
             raise FerricStoreError("flow push subscription is closed")
         try:
@@ -379,6 +481,29 @@ class SyncFlowPushSubscription:
         raise FerricStoreError(str(payload))
 
     def grant_credits(self, credits: int, *, no_reply: bool = True) -> None:
+        """Let the server send this many Flows more.
+
+        Grant one credit for each Flow you finish, and you never hold more than
+        ``initial_credits`` at a time.
+
+        Args:
+            credits: How many. 0 or less does nothing.
+            no_reply: ``False`` waits until the server has taken it.
+
+        Raises:
+            FerricStoreError: The subscription has ended.
+
+        Example:
+            >>> for number in (1, 2):
+            ...     made = client.create(f"resize-{number}", type="resize")
+            >>> jobs = client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> first = jobs.recv(timeout=5)
+            >>> jobs.grant_credits(1)
+            >>> second = jobs.recv(timeout=5)
+            >>> len(first), len(second)
+            (1, 1)
+            >>> jobs.close()
+        """
         if self._closed:
             raise FerricStoreError("flow push subscription is closed")
         if credits <= 0:
@@ -402,6 +527,17 @@ class SyncFlowPushSubscription:
         self._adapter._response_value(response)
 
     def close(self) -> None:
+        """Tell the server to send no more. A second call does nothing.
+
+        Flows you received and did not finish stay yours until their lease runs out. Hand them
+        back with ``release`` when another worker should have them at once.
+
+        Example:
+            >>> jobs = client.open_push_subscription("resize", worker="w1", initial_credits=1)
+            >>> jobs.close()
+            >>> jobs.closed
+            True
+        """
         if self._closed:
             return
         self._closed = True
@@ -417,9 +553,11 @@ class SyncFlowPushSubscription:
             self._adapter._response_value(response)
 
     def __enter__(self) -> SyncFlowPushSubscription:
+        """Give the subscription, so that ``with`` closes it at the end."""
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        """Close the subscription."""
         self.close()
 
 

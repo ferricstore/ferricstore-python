@@ -1,3 +1,8 @@
+"""Run a LangGraph graph inside a workflow state.
+
+The workflow keeps the lease, the retries and the waiting; the graph does the thinking.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -41,11 +46,27 @@ _Factory = Callable[[Any], Any]
 
 @dataclass(frozen=True, slots=True)
 class LangGraphFlowContext:
-    """Runtime-only bridge from a LangGraph node to its FerricFlow handler context.
+    """What a node sees of the Flow that runs the graph: ``runtime.context``.
 
-    This object is supplied through LangGraph's ``context_schema`` mechanism and
-    is not part of checkpointed graph state. ``flow`` is a synchronous
-    ``WorkflowContext`` or asynchronous ``AsyncWorkflowContext``.
+    Use it to do Flow work inside a node, such as an effect that must happen once or a child
+    Flow. Name it as the graph's ``context_schema``. It is never written to a checkpoint.
+
+    Attributes:
+        flow: The handler's context: a ``WorkflowContext``, or an ``AsyncWorkflowContext`` in an
+            ``async`` workflow.
+        thread_id: LangGraph's thread id of this run.
+        checkpoint_ns: LangGraph's checkpoint namespace of this run.
+
+    Example:
+        >>> from langgraph.checkpoint.memory import InMemorySaver
+        >>> from langgraph.func import entrypoint
+        >>> from langgraph.runtime import Runtime
+        >>> from ferricstore.langgraph import LangGraphFlow, LangGraphFlowContext
+        >>> @entrypoint(checkpointer=InMemorySaver(), context_schema=LangGraphFlowContext)
+        ... def ship(goods, runtime: Runtime[LangGraphFlowContext]):
+        ...     return f"{goods.decode()} for {runtime.context.id}"
+        >>> LangGraphFlow(ship)(ctx).result
+        '3 books for order-1'
     """
 
     flow: Any
@@ -54,32 +75,56 @@ class LangGraphFlowContext:
 
     @property
     def id(self) -> str:
+        """The Flow's id."""
         return cast(str, self.flow.id)
 
     @property
     def type(self) -> str:
+        """The Flow's type."""
         return cast(str, self.flow.type)
 
     @property
     def state(self) -> str:
+        """The Flow's state. It is ``"running"`` while a worker has it; ``flow.run_state``
+        names the step.
+        """
         return cast(str, self.flow.state)
 
     @property
     def partition_key(self) -> str | bytes | None:
+        """The partition the Flow is in. ``None`` when it was created without one."""
         return cast(str | bytes | None, self.flow.partition_key)
 
     @property
     def payload(self) -> Any:
+        """The Flow's payload, read with the client's codec."""
         return self.flow.payload
 
     @property
     def values(self) -> dict[str, Any]:
+        """The Flow's named values that were loaded with the claim, by name."""
         return cast(dict[str, Any], self.flow.values)
 
 
 @dataclass(frozen=True, slots=True)
 class LangGraphFlowRun:
-    """One LangGraph invocation and the Flow identity bound to it."""
+    """What one run of the graph gave. ``on_complete`` and ``on_interrupt`` receive it.
+
+    Attributes:
+        value: The graph's value.
+        thread_id: LangGraph's thread id of this run.
+        checkpoint_ns: LangGraph's checkpoint namespace of this run.
+        interrupts: The questions the graph stopped with, as LangGraph's ``Interrupt`` objects.
+
+    Example:
+        >>> from ferricstore import complete
+        >>> from ferricstore.langgraph import LangGraphFlowRun
+        >>> def keep_the_answer(run, ctx):
+        ...     return complete(result=run.value["answer"])
+        >>> run = LangGraphFlowRun({"answer": "42"}, thread_id="chat-42", checkpoint_ns="")
+        >>> keep_the_answer(run, None).result
+        '42'
+    """
 
     value: Any
     thread_id: str
@@ -88,10 +133,12 @@ class LangGraphFlowRun:
 
     @property
     def interrupted(self) -> bool:
+        """Whether the graph stopped with a question instead of finishing."""
         return bool(self.interrupts)
 
     @property
     def interrupt_values(self) -> tuple[Any, ...]:
+        """The questions themselves: what the nodes passed to ``interrupt(...)``."""
         return tuple(getattr(item, "value", item) for item in self.interrupts)
 
 
@@ -201,6 +248,33 @@ class _LangGraphFlowBase:
         self.invoke_kwargs = options
 
     def thread_id(self, flow_context: Any) -> str:
+        """Get the LangGraph thread id that belongs to a Flow.
+
+        It is the same for every attempt of the Flow, so a retry finds the checkpoint of the attempt
+        before it.
+
+        Args:
+            flow_context: The handler's context.
+
+        Returns:
+            What the ``thread_id`` function gave, else ``ferricflow:`` and a hash of the
+            Flow's type, partition and id.
+
+        Raises:
+            TypeError: The function gave no text, or is an ``async`` one.
+            ValueError: The function gave an empty text.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> flow = LangGraphFlow(answer, thread_id=lambda ctx: f"order-agent:{ctx.id}")
+            >>> flow.thread_id(ctx)
+            'order-agent:order-1'
+        """
         value = _reject_awaitable(
             self.thread_id_factory(flow_context),
             name="thread_id",
@@ -208,6 +282,27 @@ class _LangGraphFlowBase:
         return _require_text(value, name="thread_id")
 
     def checkpoint_ns(self, flow_context: Any) -> str:
+        """Get the LangGraph checkpoint namespace that belongs to a Flow.
+
+        Args:
+            flow_context: The handler's context.
+
+        Returns:
+            The namespace given when the object was made. ``""`` when none was.
+
+        Raises:
+            TypeError: The function gave no text, or is an ``async`` one.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> LangGraphFlow(answer, checkpoint_ns=lambda ctx: ctx.type).checkpoint_ns(ctx)
+            'order'
+        """
         factory = self.checkpoint_ns_factory
         value = factory(flow_context) if callable(factory) else factory
         value = _reject_awaitable(value, name="checkpoint_ns")
@@ -338,7 +433,37 @@ class _LangGraphFlowBase:
 
 
 class LangGraphFlow(_LangGraphFlowBase):
-    """Run or resume a synchronous LangGraph from a FerricFlow state handler."""
+    """Turn a compiled LangGraph graph into the handler of a workflow state.
+
+    Use it when an agent's run must survive a crash of the worker, be retried by the server, or
+    wait hours for a person. The graph should have a checkpointer that keeps its data outside
+    the process, such as ``FerricStoreSaver``: then the next attempt goes on where the last one
+    stopped.
+
+    By default the Flow's payload is the graph's input, and the graph's last value becomes the
+    Flow's result. A graph that runs in ``async`` handlers needs ``AsyncLangGraphFlow``.
+
+    Attributes:
+        graph: The graph that is run.
+
+    Example:
+        A state that waits for a person when the graph asks a question::
+
+            from ferricstore import WorkflowClient
+            from ferricstore.langgraph import LangGraphFlow
+
+            workflows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+            reply = workflows.workflow(type="reply", initial_state="draft")
+            agent = LangGraphFlow(graph, interrupt_state="waiting_review")
+
+            @reply.state("draft")
+            def draft(ctx):
+                return agent(ctx)
+
+            @reply.state("approved", claim_values=["decision"])
+            def approved(ctx):
+                return agent.resume(ctx, ctx.value("decision"))
+    """
 
     graph: _SyncGraph
 
@@ -357,6 +482,33 @@ class LangGraphFlow(_LangGraphFlowBase):
         recover_existing: bool = True,
         invoke_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
+        """Choose the graph, and how a Flow becomes its input and its answer an outcome.
+
+        Args:
+            graph: A compiled graph with a checkpointer.
+            input_factory: Called with the handler's context; gives the graph's input. When left
+                out, the Flow's payload is the input.
+            thread_id: Called with the context; gives LangGraph's thread id. When left out, it is
+                made from the Flow's type, partition and id, so every attempt finds the same thread.
+            checkpoint_ns: LangGraph's checkpoint namespace, or a function that gives it. Use it to
+                keep two graphs of one Flow apart.
+            config_factory: Called with the context; gives further LangGraph settings, such as
+                ``{"recursion_limit": 50}``.
+            context_factory: Called with the context; gives the object nodes see as
+                ``runtime.context``. When left out, it is a ``LangGraphFlowContext``.
+            on_complete: Called with the ``LangGraphFlowRun`` and the context when the graph is
+                done; gives the outcome. When left out, the Flow completes with the graph's value.
+            on_interrupt: The same for a graph that stopped with a question.
+            interrupt_state: The state a Flow moves to when the graph stops with a question. Give
+                this or ``on_interrupt``. With neither, the Flow fails.
+            recover_existing: Go on from the thread's checkpoint when there is one. With ``False``
+                every attempt starts the graph afresh.
+            invoke_kwargs: Further arguments for every ``graph.invoke``.
+
+        Raises:
+            ValueError: ``on_interrupt`` and ``interrupt_state`` were both given, or
+                ``invoke_kwargs`` holds ``input``, ``config`` or ``context``.
+        """
         super().__init__(
             graph,
             input_factory=input_factory,
@@ -372,6 +524,29 @@ class LangGraphFlow(_LangGraphFlowBase):
         )
 
     def config(self, flow_context: Any) -> RunnableConfig:
+        """Get the LangGraph settings a Flow's run would use, for example to look at its checkpoint.
+
+        Args:
+            flow_context: The handler's context.
+
+        Returns:
+            The settings: the thread id, the namespace, and the Flow's id, type and state as
+            metadata for traces.
+
+        Raises:
+            TypeError: ``config_factory`` did not give a mapping.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> config = LangGraphFlow(answer).config(ctx)
+            >>> config["metadata"]["ferricflow_id"]
+            'order-1'
+        """
         additional = None
         if self.config_factory is not None:
             value = _reject_awaitable(
@@ -391,6 +566,36 @@ class LangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> LangGraphFlowRun:
+        """Run the graph and get what it gave, without turning it into an outcome.
+
+        Use it when the handler wants to look at the value first; otherwise use ``handle``.
+
+        Args:
+            flow_context: The handler's context.
+            graph_input: The input. When left out, the graph goes on from its checkpoint, or starts
+                with the Flow's payload if there is none. Giving an input starts a new run.
+            graph_context: The object nodes see as ``runtime.context``. When left out, the one from
+                ``context_factory`` or a ``LangGraphFlowContext``.
+            **invoke_options: Further arguments for ``graph.invoke``.
+
+        Returns:
+            The graph's value and its questions, if it stopped with some.
+
+        Raises:
+            ValueError: ``invoke_options`` holds ``input``, ``config`` or ``context``.
+            Exception: Whatever a node of the graph raised.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> run = LangGraphFlow(answer).invoke(ctx)
+            >>> run.value
+            'answer to 3 books'
+        """
         config = self.config(flow_context)
         configurable = config["configurable"]
         if graph_input is _MISSING:
@@ -429,6 +634,31 @@ class LangGraphFlow(_LangGraphFlowBase):
         return self._run(value, config)
 
     def outcome(self, run: LangGraphFlowRun, flow_context: Any) -> Any:
+        """Turn a run of the graph into the outcome a handler returns.
+
+        Args:
+            run: What ``invoke`` gave.
+            flow_context: The handler's context. It is passed to ``on_complete`` and
+                ``on_interrupt``.
+
+        Returns:
+            What ``on_complete`` or ``on_interrupt`` gave. Without them: ``complete`` with the
+            graph's value, a ``transition`` to ``interrupt_state``, or ``fail`` for a question that
+            nobody handles.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> flow = LangGraphFlow(answer)
+            >>> run = flow.invoke(ctx)
+            >>> outcome = flow.outcome(run, ctx)
+            >>> outcome.result
+            'answer to 3 books'
+        """
         mapper = self._mapper(run)
         if mapper is None:
             return self._default_outcome(run)
@@ -445,6 +675,35 @@ class LangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> Any:
+        """Run the graph for a claimed Flow and return the outcome for its handler.
+
+        Calling the object, ``flow(ctx)``, does the same without the further arguments.
+
+        Args:
+            flow_context: The handler's context.
+            graph_input: The input. When left out, the graph goes on from its checkpoint, or starts
+                with the Flow's payload if there is none. Giving an input starts a new run.
+            graph_context: The object nodes see as ``runtime.context``.
+            **invoke_options: Further arguments for ``graph.invoke``.
+
+        Returns:
+            The outcome to return from the handler; see ``outcome``.
+
+        Raises:
+            Exception: Whatever a node raised. Let it through: the state's retry policy decides what
+                happens, and the next attempt goes on from the checkpoint.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> outcome = LangGraphFlow(answer).handle(ctx)
+            >>> outcome.result
+            'answer to 3 books'
+        """
         run = self.invoke(
             flow_context,
             graph_input,
@@ -461,6 +720,34 @@ class LangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> Any:
+        """Answer the question the graph stopped with, let it go on, and return the outcome.
+
+        Args:
+            flow_context: The context of the state's handler that has the answer.
+            value: The answer. It becomes the value of ``interrupt(...)`` in the node.
+            graph_context: The object nodes see as ``runtime.context``.
+            **invoke_options: Further arguments for ``graph.invoke``.
+
+        Returns:
+            The outcome to return from the handler. It is again a question when the graph asks one
+            more.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> from langgraph.types import interrupt
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... def review(text):
+            ...     return "sent" if interrupt("Send it?") else "dropped"
+            >>> from ferricstore.langgraph import LangGraphFlow
+            >>> flow = LangGraphFlow(review, interrupt_state="waiting_review")
+            >>> asked = flow(ctx)
+            >>> asked.to_state
+            'waiting_review'
+            >>> answered = flow.resume(ctx, True)
+            >>> answered.result
+            'sent'
+        """
         return self.handle(
             flow_context,
             Command(resume=value),
@@ -469,11 +756,42 @@ class LangGraphFlow(_LangGraphFlowBase):
         )
 
     def __call__(self, flow_context: Any) -> Any:
+        """Do what ``handle(flow_context)`` does."""
         return self.handle(flow_context)
 
 
 class AsyncLangGraphFlow(_LangGraphFlowBase):
-    """Run or resume a LangGraph from an asynchronous FerricFlow state handler."""
+    """Turn a compiled LangGraph graph into the handler of a workflow state.
+
+    Use it when an agent's run must survive a crash of the worker, be retried by the server, or
+    wait hours for a person. The graph should have a checkpointer that keeps its data outside
+    the process, such as ``AsyncFerricStoreSaver``: then the next attempt goes on where the last one
+    stopped.
+
+    By default the Flow's payload is the graph's input, and the graph's last value becomes the
+    Flow's result. The callables given to it may be plain functions or ``async`` ones.
+
+    Attributes:
+        graph: The graph that is run.
+
+    Example:
+        A state that waits for a person when the graph asks a question::
+
+            from ferricstore import AsyncWorkflowClient
+            from ferricstore.langgraph import AsyncLangGraphFlow
+
+            workflows = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
+            reply = workflows.workflow(type="reply", initial_state="draft")
+            agent = AsyncLangGraphFlow(graph, interrupt_state="waiting_review")
+
+            @reply.state("draft")
+            async def draft(ctx):
+                return await agent(ctx)
+
+            @reply.state("approved")
+            async def approved(ctx):
+                return await agent.resume(ctx, await ctx.value("decision"))
+    """
 
     graph: _AsyncGraph
 
@@ -492,6 +810,33 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         recover_existing: bool = True,
         invoke_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
+        """Choose the graph, and how a Flow becomes its input and its answer an outcome.
+
+        Args:
+            graph: A compiled graph with a checkpointer.
+            input_factory: Called with the handler's context; gives the graph's input. When left
+                out, the Flow's payload is the input.
+            thread_id: Called with the context; gives LangGraph's thread id. When left out, it is
+                made from the Flow's type, partition and id, so every attempt finds the same thread.
+            checkpoint_ns: LangGraph's checkpoint namespace, or a function that gives it. Use it to
+                keep two graphs of one Flow apart.
+            config_factory: Called with the context; gives further LangGraph settings, such as
+                ``{"recursion_limit": 50}``.
+            context_factory: Called with the context; gives the object nodes see as
+                ``runtime.context``. When left out, it is a ``LangGraphFlowContext``.
+            on_complete: Called with the ``LangGraphFlowRun`` and the context when the graph is
+                done; gives the outcome. When left out, the Flow completes with the graph's value.
+            on_interrupt: The same for a graph that stopped with a question.
+            interrupt_state: The state a Flow moves to when the graph stops with a question. Give
+                this or ``on_interrupt``. With neither, the Flow fails.
+            recover_existing: Go on from the thread's checkpoint when there is one. With ``False``
+                every attempt starts the graph afresh.
+            invoke_kwargs: Further arguments for every ``graph.ainvoke``.
+
+        Raises:
+            ValueError: ``on_interrupt`` and ``interrupt_state`` were both given, or
+                ``invoke_kwargs`` holds ``input``, ``config`` or ``context``.
+        """
         super().__init__(
             graph,
             input_factory=input_factory,
@@ -507,6 +852,29 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         )
 
     async def config(self, flow_context: Any) -> RunnableConfig:
+        """Get the LangGraph settings a Flow's run would use, for example to look at its checkpoint.
+
+        Args:
+            flow_context: The handler's context.
+
+        Returns:
+            The settings: the thread id, the namespace, and the Flow's id, type and state as
+            metadata for traces.
+
+        Raises:
+            TypeError: ``config_factory`` did not give a mapping.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... async def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import AsyncLangGraphFlow
+            >>> config = await AsyncLangGraphFlow(answer).config(ctx)
+            >>> config["metadata"]["ferricflow_id"]
+            'order-1'
+        """
         additional = None
         if self.config_factory is not None:
             value = await _resolve_awaitable(self.config_factory(flow_context))
@@ -523,6 +891,36 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> LangGraphFlowRun:
+        """Run the graph and get what it gave, without turning it into an outcome.
+
+        Use it when the handler wants to look at the value first; otherwise use ``handle``.
+
+        Args:
+            flow_context: The handler's context.
+            graph_input: The input. When left out, the graph goes on from its checkpoint, or starts
+                with the Flow's payload if there is none. Giving an input starts a new run.
+            graph_context: The object nodes see as ``runtime.context``. When left out, the one from
+                ``context_factory`` or a ``LangGraphFlowContext``.
+            **invoke_options: Further arguments for ``graph.ainvoke``.
+
+        Returns:
+            The graph's value and its questions, if it stopped with some.
+
+        Raises:
+            ValueError: ``invoke_options`` holds ``input``, ``config`` or ``context``.
+            Exception: Whatever a node of the graph raised.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... async def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import AsyncLangGraphFlow
+            >>> run = await AsyncLangGraphFlow(answer).invoke(ctx)
+            >>> run.value
+            'answer to 3 books'
+        """
         config = await self.config(flow_context)
         configurable = config["configurable"]
         if graph_input is _MISSING:
@@ -553,6 +951,31 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         return self._run(value, config)
 
     async def outcome(self, run: LangGraphFlowRun, flow_context: Any) -> Any:
+        """Turn a run of the graph into the outcome a handler returns.
+
+        Args:
+            run: What ``invoke`` gave.
+            flow_context: The handler's context. It is passed to ``on_complete`` and
+                ``on_interrupt``.
+
+        Returns:
+            What ``on_complete`` or ``on_interrupt`` gave. Without them: ``complete`` with the
+            graph's value, a ``transition`` to ``interrupt_state``, or ``fail`` for a question that
+            nobody handles.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... async def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import AsyncLangGraphFlow
+            >>> flow = AsyncLangGraphFlow(answer)
+            >>> run = await flow.invoke(ctx)
+            >>> outcome = await flow.outcome(run, ctx)
+            >>> outcome.result
+            'answer to 3 books'
+        """
         mapper = self._mapper(run)
         if mapper is None:
             return self._default_outcome(run)
@@ -566,6 +989,35 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> Any:
+        """Run the graph for a claimed Flow and return the outcome for its handler.
+
+        Calling the object, ``flow(ctx)``, does the same without the further arguments.
+
+        Args:
+            flow_context: The handler's context.
+            graph_input: The input. When left out, the graph goes on from its checkpoint, or starts
+                with the Flow's payload if there is none. Giving an input starts a new run.
+            graph_context: The object nodes see as ``runtime.context``.
+            **invoke_options: Further arguments for ``graph.ainvoke``.
+
+        Returns:
+            The outcome to return from the handler; see ``outcome``.
+
+        Raises:
+            Exception: Whatever a node raised. Let it through: the state's retry policy decides what
+                happens, and the next attempt goes on from the checkpoint.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... async def answer(question):
+            ...     return f"answer to {question.decode()}"
+            >>> from ferricstore.langgraph import AsyncLangGraphFlow
+            >>> outcome = await AsyncLangGraphFlow(answer).handle(ctx)
+            >>> outcome.result
+            'answer to 3 books'
+        """
         run = await self.invoke(
             flow_context,
             graph_input,
@@ -582,6 +1034,34 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         graph_context: Any = _MISSING,
         **invoke_options: Any,
     ) -> Any:
+        """Answer the question the graph stopped with, let it go on, and return the outcome.
+
+        Args:
+            flow_context: The context of the state's handler that has the answer.
+            value: The answer. It becomes the value of ``interrupt(...)`` in the node.
+            graph_context: The object nodes see as ``runtime.context``.
+            **invoke_options: Further arguments for ``graph.ainvoke``.
+
+        Returns:
+            The outcome to return from the handler. It is again a question when the graph asks one
+            more.
+
+        Example:
+            >>> from langgraph.checkpoint.memory import InMemorySaver
+            >>> from langgraph.func import entrypoint
+            >>> from langgraph.types import interrupt
+            >>> @entrypoint(checkpointer=InMemorySaver())
+            ... async def review(text):
+            ...     return "sent" if interrupt("Send it?") else "dropped"
+            >>> from ferricstore.langgraph import AsyncLangGraphFlow
+            >>> flow = AsyncLangGraphFlow(review, interrupt_state="waiting_review")
+            >>> asked = await flow(ctx)
+            >>> asked.to_state
+            'waiting_review'
+            >>> answered = await flow.resume(ctx, True)
+            >>> answered.result
+            'sent'
+        """
         return await self.handle(
             flow_context,
             Command(resume=value),
@@ -590,6 +1070,7 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
         )
 
     async def __call__(self, flow_context: Any) -> Any:
+        """Do what ``handle(flow_context)`` does."""
         return await self.handle(flow_context)
 
 

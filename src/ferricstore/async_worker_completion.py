@@ -1,3 +1,5 @@
+"""Finishing what an ``async`` queue worker has handled."""
+
 from __future__ import annotations
 
 import contextlib
@@ -15,6 +17,7 @@ from ferricstore.workflow_types import Release
 if TYPE_CHECKING:
     from ferricstore.async_client_core import AsyncFlowClient
 
+#: What an ``async`` handler gets: a small claim row or a full record.
 AsyncFlowJob = ClaimedFlow | FlowRecord
 
 

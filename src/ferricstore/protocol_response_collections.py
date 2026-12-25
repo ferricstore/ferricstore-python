@@ -1,3 +1,5 @@
+"""Reads compact answers that are lists or maps of key-value data."""
+
 from __future__ import annotations
 
 import struct

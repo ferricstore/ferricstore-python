@@ -1,3 +1,5 @@
+"""Which commands HTTP can carry, and how long a waiting one may take."""
+
 from __future__ import annotations
 
 import math

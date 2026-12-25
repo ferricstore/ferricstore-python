@@ -1,3 +1,5 @@
+"""A share of a budget that a workflow handler sets aside while it works."""
+
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +13,45 @@ from ferricstore.workflow_types import AsyncWorkflowBudgetContext
 
 
 class AsyncWorkflowBudget:
-    """Async budget reservation helper for workflow handlers."""
+    """An amount set aside from a budget for as long as a handler works.
+
+    Made by ``ctx.budget(...)`` and used with ``~with``: it is reserved on the way in.
+    Say what was really used with ``commit``. Leaving the block without ``commit`` spends
+    the whole amount, and leaving it with an exception gives it all back. The Flow keeps
+    a note of it in attributes that begin with ``governance_budget``.
+
+    Attributes:
+        ctx: The context of the handler it belongs to.
+        scope: The budget's name.
+        amount: How much was asked for.
+        limit: How much there is in one window.
+        window_ms: How long a window is, in milliseconds.
+        usage_key: The name under which the amount is noted with the commit.
+        attribute_prefix: How the names of the Flow's attributes begin.
+        reservation: The server's answer to the reservation, a :class:`BudgetResult`.
+            ``None`` before the block is entered.
+
+    Example:
+        Set 1,000 tokens aside for a model call and pay for the 700 it used:
+
+        >>> from ferricstore import AsyncWorkflowClient
+        >>> flows = AsyncWorkflowClient(client)
+        >>> answers = flows.workflow(type="answer", initial_state="ask")
+        >>> @answers.state("ask")
+        ... async def ask(ctx):
+        ...     async with ctx.budget(
+        ...         "tokens", 1_000, limit=50_000, window_ms=86_400_000
+        ...     ) as budget:
+        ...         text, tokens = "42", 700
+        ...         await budget.commit(tokens)
+        ...     return text
+        >>> await answers.start_flow("answer-1", payload="6 times 7?")
+        b'OK'
+        >>> (await answers.run_once()).applied
+        1
+        >>> (await client.budget_get("tokens")).used
+        700
+    """
 
     def __init__(
         self,
@@ -24,6 +64,17 @@ class AsyncWorkflowBudget:
         usage_key: str = "amount",
         attribute_prefix: str = "governance_budget",
     ) -> None:
+        """Prepare a reservation. ``ctx.budget(...)`` does this for you.
+
+        Args:
+            ctx: The context of the handler it belongs to.
+            scope: The budget's name.
+            amount: How much to set aside.
+            limit: How much there is in one window. Needed the first time a budget is used.
+            window_ms: How long a window is, in milliseconds. Needed the first time.
+            usage_key: The name under which the amount is noted with the commit.
+            attribute_prefix: How the names of the Flow's attributes begin.
+        """
         validate_workflow_budget_options(
             scope,
             amount,
@@ -48,12 +99,14 @@ class AsyncWorkflowBudget:
 
     @property
     def reservation_id(self) -> str:
+        """The reservation's id at the server. ``FerricStoreError`` before the block is entered."""
         if self.reservation is None or self.reservation.reservation_id is None:
             raise FerricStoreError("budget reservation has not been opened")
         return self.reservation.reservation_id
 
     @property
     def is_open(self) -> bool:
+        """``True`` from entering the block until the amount is committed or given back."""
         return (
             not self._closed
             and self.reservation is not None
@@ -61,6 +114,12 @@ class AsyncWorkflowBudget:
         )
 
     async def __aenter__(self) -> AsyncWorkflowBudget:
+        """Reserve the amount.
+
+        Raises:
+            FerricStoreError: There is not enough left in this window, or the block was
+                entered before.
+        """
         if self._entered:
             raise FerricStoreError("budget reservation helper cannot be entered more than once")
         self._entered = True
@@ -75,6 +134,7 @@ class AsyncWorkflowBudget:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Spend the whole amount if nothing was committed, or give it back after an exception."""
         if self._closed:
             return
         if exc_type is None:
@@ -99,6 +159,38 @@ class AsyncWorkflowBudget:
     async def commit(
         self, actual_amount: int | None = None, *, usage: dict[str, Any] | None = None
     ) -> BudgetResult:
+        """Say how much was really used. The rest goes back into the budget.
+
+        A second call changes nothing and returns the first answer.
+
+        Args:
+            actual_amount: What was used. The whole amount when left out. More than was set
+                aside is allowed, and may take the budget over its limit.
+            usage: Details to keep with it, such as ``{"prompt": 500, "answer": 200}``. The
+                amount under ``usage_key`` when left out.
+
+        Returns:
+            The budget afterwards, a :class:`BudgetResult`.
+
+        Example:
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> flows = AsyncWorkflowClient(client)
+            >>> answers = flows.workflow(type="answer", initial_state="ask")
+            >>> @answers.state("ask")
+            ... async def ask(ctx):
+            ...     async with ctx.budget(
+            ...         "tokens", 1_000, limit=50_000, window_ms=86_400_000
+            ...     ) as budget:
+            ...         left = (
+            ...             await budget.commit(700, usage={"prompt": 500, "answer": 200})
+            ...         ).remaining
+            ...     print("tokens left today:", left)
+            >>> await answers.start_flow("answer-1")
+            b'OK'
+            >>> (await answers.run_once()).applied
+            tokens left today: 49300
+            1
+        """
         if self._closed:
             if self._result is None:
                 raise FerricStoreError("budget reservation is already closed")
@@ -137,6 +229,33 @@ class AsyncWorkflowBudget:
             raise
 
     async def release(self) -> BudgetResult:
+        """Give the whole amount back, because nothing was used.
+
+        A second call changes nothing and returns the first answer.
+
+        Returns:
+            The budget afterwards, a :class:`BudgetResult`.
+
+        Example:
+            The answer was in the cache:
+
+            >>> from ferricstore import AsyncWorkflowClient
+            >>> flows = AsyncWorkflowClient(client)
+            >>> answers = flows.workflow(type="answer", initial_state="ask")
+            >>> @answers.state("ask")
+            ... async def ask(ctx):
+            ...     async with ctx.budget(
+            ...         "tokens", 1_000, limit=50_000, window_ms=86_400_000
+            ...     ) as budget:
+            ...         await budget.release()
+            ...     return "42, as before"
+            >>> await answers.start_flow("answer-1")
+            b'OK'
+            >>> (await answers.run_once()).applied
+            1
+            >>> (await client.budget_get("tokens")).used
+            0
+        """
         if self._closed:
             if self._result is None:
                 raise FerricStoreError("budget reservation is already closed")

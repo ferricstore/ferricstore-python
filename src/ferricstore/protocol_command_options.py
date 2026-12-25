@@ -1,3 +1,5 @@
+"""Turns the options of a command into the map the native protocol wants."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence

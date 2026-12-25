@@ -1,44 +1,20 @@
-# FerricStore protocol transport
+# The Native Connection
 
-The SDK can use FerricStore's protocol TCP transport without changing Queue or Workflow code.
-
-## Sync client
+`ferric://` and `ferrics://` use a binary protocol made for this server: many requests travel
+over one connection at the same time, and answers come back in any order. You do not need this
+page to use the SDK. It is for those who tune a busy program, run a cluster, or want to know
+why the client refused something. [Connect to a server](transports.md) covers the everyday
+part.
 
 ```python
 from ferricstore import FlowClient
 
-client = FlowClient.from_url("ferric://127.0.0.1:6388")
-client.command("SET", "k", b"v")
-assert client.command("GET", "k") == b"v"
+client = FlowClient.from_url("ferric://127.0.0.1:6388", max_connections=1, lanes=8)
+print(client.command("PING"))
 ```
 
-## Async client
-
-```python
-from ferricstore import AsyncFlowClient
-
-client = AsyncFlowClient.from_url("ferric://127.0.0.1:6388")
-await client.command("SET", "k", b"v")
-assert await client.command("GET", "k") == b"v"
-await client.close()
-```
-
-## Auth and TLS
-
-```python
-client = FlowClient.from_url("ferric://default:secret@127.0.0.1:6388")
-tls_client = FlowClient.from_url("ferrics://default:secret@store.example.com:6389")
-```
-
-## Queue and workflow usage
-
-Existing high-level APIs keep the same shape:
-
-```python
-from ferricstore import QueueClient, WorkflowClient
-
-queue = QueueClient.from_url("ferric://127.0.0.1:6388")
-workflow = WorkflowClient.from_url("ferric://127.0.0.1:6388")
+```text
+b'PONG'
 ```
 
 ## Defaults
@@ -53,6 +29,8 @@ The protocol SDK defaults are latency-first:
 For throughput benchmarks or very high concurrency, override explicitly:
 
 ```python
+from ferricstore import QueueClient
+
 queue = QueueClient.from_url("ferric://127.0.0.1:6388", max_connections=2)
 client = FlowClient.from_url("ferric://127.0.0.1:6388", lanes=64)
 ```
@@ -99,6 +77,7 @@ and prevents zero-length chunks from creating unbounded framing overhead.
 
 Constructing a client with multiple URLs enables SHARDS-based topology routing:
 
+<!-- not run: needs a cluster -->
 ```python
 client = FlowClient.from_urls(
     ["ferrics://store-a.example.com:6389", "ferrics://store-b.example.com:6389"],
@@ -134,9 +113,10 @@ effects are never replayed automatically.
 
 ## Connection-affine commands
 
-Transactions must reserve one physical connection. When a pool or topology
+Transactions need a FerricStore (Elixir) server, and must reserve one physical connection. When a pool or topology
 router is configured, use the transaction context and provide the routing key:
 
+<!-- needs: a FerricStore server -->
 ```python
 with client.transaction(key="account:{42}", watch=["account:{42}"]) as tx:
     tx.command("SET", "account:{42}", b"updated")
@@ -174,54 +154,7 @@ endpoint-and-lane route. If one endpoint serves multiple route lanes, or the
 topology has multiple leaders, submit decoded commands so each command can be
 grouped and routed safely.
 
-## Benchmark usage
+## See also
 
-Run the protocol SET/GET benchmark after starting FerricStore with the protocol
-listener enabled:
-
-```bash
-python examples/protocol_kv_benchmark.py \
-  --url ferric://127.0.0.1:6388 \
-  --preset set-throughput
-```
-
-For GET throughput:
-
-```bash
-python examples/protocol_kv_benchmark.py \
-  --url ferric://127.0.0.1:6388 \
-  --preset get-throughput
-```
-
-For lower GET latency:
-
-```bash
-python examples/protocol_kv_benchmark.py \
-  --url ferric://127.0.0.1:6388 \
-  --preset get-latency
-```
-
-Run the DBOS-style queued workflow benchmark over the protocol transport:
-
-```bash
-python examples/protocol_dbos_benchmark.py \
-  --url ferric://127.0.0.1:6388 \
-  --flows 1000000 \
-  --server-shards 16
-```
-
-The wrapper expands to `examples/dbos_style_benchmark.py` with protocol defaults.
-You can still call the underlying benchmark directly:
-
-```bash
-python examples/dbos_style_benchmark.py \
-  --url ferric://127.0.0.1:6388 \
-  --mode queued \
-  --transport many \
-  --flows 1000000 \
-  --server-shards 16
-```
-
-FerricStore protocol transport uses typed binary frames instead of RESP. `ferric://` is for plain TCP. `ferrics://` enables TLS. 
-
-Current implementation supports sync and async SDK calls, request-id multiplexing, protocol PIPELINE for SDK pipelines, auth, TLS, zlib negotiation, chunked responses, KV/custom commands, Flow commands, and FerricStore admin/observability commands exposed by the SDK.
+- [Configuration](configuration.md#limits-that-protect-your-program): all limits in one table.
+- [Benchmarks](benchmark.md): the programs in `examples/` that measure this connection.

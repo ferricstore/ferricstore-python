@@ -1,3 +1,5 @@
+"""The certificate checks of ``ferrics://`` connections."""
+
 from __future__ import annotations
 
 import ssl

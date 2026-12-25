@@ -1,3 +1,5 @@
+"""Finds the shard of a Flow from its partition or id."""
+
 from __future__ import annotations
 
 import base64

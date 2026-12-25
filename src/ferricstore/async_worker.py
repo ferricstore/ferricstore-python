@@ -1,3 +1,5 @@
+"""The async queue and workflow workers, under the module name of older releases."""
+
 from __future__ import annotations
 
 # ruff: noqa: SIM905
@@ -47,6 +49,7 @@ __all__ = [name for name in _EXPORTS if not name.startswith("_")]
 
 
 def __getattr__(name: str) -> Any:
+    """Load a name when it is first used, so that importing the module stays fast."""
     if name == "asyncio":
         value = import_module("asyncio")
         globals()[name] = value
@@ -61,6 +64,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """List every name the module offers, also those that are not loaded yet."""
     return sorted(set(globals()) | set(_EXPORTS) | {"asyncio"})
 
 

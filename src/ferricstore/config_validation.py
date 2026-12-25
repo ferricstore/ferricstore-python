@@ -1,3 +1,5 @@
+"""Checks of numbers, times and flags that a caller gives."""
+
 from __future__ import annotations
 
 import math

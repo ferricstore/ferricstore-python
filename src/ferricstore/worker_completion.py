@@ -1,3 +1,5 @@
+"""Finishing what a queue worker has handled."""
+
 from __future__ import annotations
 
 import contextlib
@@ -14,6 +16,7 @@ from ferricstore.worker_drain import HandledOutcomes, HeldJobs, release_held
 from ferricstore.worker_models import QueueFlowWorkerResult
 from ferricstore.workflow_types import Release
 
+#: What a handler gets: a small claim row or a full record.
 FlowJob = ClaimedFlow | FlowRecord
 
 

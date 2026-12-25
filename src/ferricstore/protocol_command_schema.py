@@ -1,3 +1,5 @@
+"""How many arguments each command with its own request takes."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -289,8 +289,7 @@ def test_fetch_completion_apis_require_and_send_ownership_token() -> None:
 def test_published_fetch_completion_examples_use_ownership_token() -> None:
     repository = Path(__file__).resolve().parents[1]
     for relative_path in (
-        "docs/client.md",
-        "docs/sdk.md",
+        "docs/key-value.md",
         "examples/protocol_commands.py",
     ):
         contents = (repository / relative_path).read_text()

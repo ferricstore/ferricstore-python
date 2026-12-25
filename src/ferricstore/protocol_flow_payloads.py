@@ -1,3 +1,5 @@
+"""Turns the item lists of ``FLOW`` commands into request maps."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

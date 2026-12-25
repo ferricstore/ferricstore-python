@@ -1,3 +1,5 @@
+"""Checks and quotes the names of attributes and state metadata in a query."""
+
 from __future__ import annotations
 
 from typing import Any

@@ -1,3 +1,5 @@
+"""Builds command arguments and reads answers for the client methods."""
+
 from __future__ import annotations
 
 import builtins

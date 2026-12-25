@@ -1,3 +1,5 @@
+"""Knows which options a ``FLOW`` command has and how many arguments each takes."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence

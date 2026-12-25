@@ -1,3 +1,5 @@
+"""Numbers and names of the native protocol."""
+
 from __future__ import annotations
 
 import struct
@@ -638,6 +640,20 @@ _FLOW_POLICY_FIELD_NAMES = {
 
 @dataclass(frozen=True, slots=True)
 class ProtocolCommand:
+    """One command, ready to be sent. ``build_protocol_command`` returns it.
+
+    Attributes:
+        opcode: The number of the command.
+        payload: The body: a dict, or ``bytes`` for commands with a shorter form.
+        lane_id: The lane. ``0`` is for requests about the connection itself.
+        flags: The flags of the header.
+
+    Example:
+        >>> from ferricstore.protocol import build_protocol_command
+        >>> build_protocol_command("PING")
+        ProtocolCommand(opcode=3, payload={}, lane_id=0, flags=0)
+    """
+
     opcode: int
     payload: dict[str, Any] | bytes
     lane_id: int = 1
@@ -646,6 +662,28 @@ class ProtocolCommand:
 
 @dataclass(frozen=True, slots=True)
 class ProtocolResponse:
+    """One answer as it came over the wire.
+
+    For adapters you write yourself. Clients return ``value``.
+
+    Attributes:
+        lane_id: The lane of the request.
+        opcode: The command it answers.
+        request_id: The number of the request.
+        flags: The flags of the header.
+        status: ``0`` when the command worked.
+        value: The answer, or what went wrong.
+        trace: Where the time went, when the request asked for it.
+
+    Example:
+        >>> from ferricstore.protocol import ProtocolResponse
+        >>> answer = ProtocolResponse(
+        ...     lane_id=1, opcode=3, request_id=1, flags=0, status=0, value=b"PONG"
+        ... )
+        >>> answer.value
+        b'PONG'
+    """
+
     lane_id: int
     opcode: int
     request_id: int

@@ -1,3 +1,5 @@
+"""Size limits, time limits, slots and server maps shared by the native connections."""
+
 from __future__ import annotations
 
 import contextlib
@@ -410,6 +412,26 @@ def _set_wire_future_sources(
 
 @dataclass(frozen=True, slots=True)
 class RoutingTopology:
+    """Which node of a group leads which part of the keys.
+
+    A key falls into one of 1,024 slots, each slot belongs to a shard, and each shard has one
+    leader. ``refresh_topology`` of a topology pool returns it.
+
+    Attributes:
+        route_epoch: The number of this layout. It grows with every change.
+        shard_count: How many shards there are.
+        slots: For each slot the route, a dict with ``shard``, ``lane_id``, ``leader_node``
+            and ``endpoint``.
+        endpoints: The nodes.
+        route_destinations: One route for each pair of node and lane.
+
+    Example:
+        >>> from ferricstore import RoutingTopology
+        >>> layout = RoutingTopology.build(client.command("SHARDS"))
+        >>> len(layout.slots), layout.shard_count > 0
+        (1024, True)
+    """
+
     route_epoch: int
     shard_count: int
     slots: tuple[dict[str, Any] | None, ...]
@@ -418,6 +440,16 @@ class RoutingTopology:
 
     @classmethod
     def empty(cls) -> RoutingTopology:
+        """Make the layout of a group nothing is known about yet.
+
+        Returns:
+            A layout without nodes. ``route_key`` raises on it.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> RoutingTopology.empty().endpoints
+            {}
+        """
         return cls(
             route_epoch=0,
             shard_count=0,
@@ -428,6 +460,24 @@ class RoutingTopology:
 
     @classmethod
     def build(cls, payload: Mapping[Any, Any]) -> RoutingTopology:
+        """Make a layout from the answer to the ``SHARDS`` command.
+
+        Args:
+            payload: The answer of the server.
+
+        Returns:
+            The layout.
+
+        Raises:
+            FerricStoreError: The answer has gaps, such as a shard without a leader. Ask again in a
+                moment: the group is choosing one.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> layout = RoutingTopology.build(client.command("SHARDS"))
+            >>> layout.route_epoch >= 0
+            True
+        """
         ranges = _map_get(payload, "ranges")
         route_epoch = _int_or_none(_map_get(payload, "route_epoch"))
         shard_count = _int_or_none(_map_get(payload, "shard_count"))
@@ -515,6 +565,23 @@ class RoutingTopology:
 
     @staticmethod
     def endpoint_key(endpoint: Mapping[str, Any]) -> tuple[str, int]:
+        """Get the host and port from a node's address.
+
+        Args:
+            endpoint: The address as the server gives it, a dict with ``host`` and
+                ``native_port``.
+
+        Returns:
+            The host in lower case, and the port without TLS.
+
+        Raises:
+            FerricStoreError: The host or the port is missing.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> RoutingTopology.endpoint_key({"host": "DB-1.internal", "native_port": 6388})
+            ('db-1.internal', 6388)
+        """
         host = _text_or_none(_map_get(endpoint, "host", "native_host"))
         port = _int_or_none(_map_get(endpoint, "native_port"))
         if not host or not _valid_port(port):
@@ -523,7 +590,26 @@ class RoutingTopology:
 
     @staticmethod
     def endpoint_identity(endpoint: Mapping[str, Any]) -> tuple[str, int, int]:
-        """Identify both plaintext and TLS destinations without transport context."""
+        """Get what tells one node from another: its host, its port and its TLS port.
+
+        Args:
+            endpoint: The address as the server gives it, a dict with ``host``, ``native_port``
+                and perhaps ``native_tls_port``.
+
+        Returns:
+            The host in lower case, the port without TLS and the one with TLS. The first port
+            twice when there is no TLS.
+
+        Raises:
+            FerricStoreError: The host or a port is missing or not valid.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> RoutingTopology.endpoint_identity(
+            ...     {"host": "db-1.internal", "native_port": 6388, "native_tls_port": 6389}
+            ... )
+            ('db-1.internal', 6388, 6389)
+        """
         host, native_port = RoutingTopology.endpoint_key(endpoint)
         tls_port = _int_or_none(_map_get(endpoint, "native_tls_port"))
         if tls_port is not None and not _valid_port(tls_port):
@@ -532,6 +618,23 @@ class RoutingTopology:
 
     @staticmethod
     def slot_for_key(key: str | bytes) -> int:
+        """Compute the slot of a key.
+
+        Two keys with the same slot are on the same shard, so one command or transaction may use
+        both. When a key has a part in braces, only that part counts.
+
+        Args:
+            key: The key, or a Flow's partition.
+
+        Returns:
+            A number from 0 to 1,023.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> cart = RoutingTopology.slot_for_key("{ann}:cart")
+            >>> cart == RoutingTopology.slot_for_key("{ann}:orders")
+            True
+        """
         if isinstance(key, bytes):
             if key.startswith(b"f:{"):
                 hash_input = _flow_hash_tag(key[3:], key)
@@ -551,6 +654,23 @@ class RoutingTopology:
         return zlib.crc32(encoded) & _ROUTE_SLOT_MASK
 
     def route_key(self, key: str | bytes) -> dict[str, Any]:
+        """Tell which node leads a key.
+
+        Args:
+            key: The key, or a Flow's partition.
+
+        Returns:
+            A dict with ``slot``, ``shard``, ``lane_id``, ``leader_node`` and ``endpoint``.
+
+        Raises:
+            FerricStoreError: The layout is empty.
+
+        Example:
+            >>> from ferricstore import RoutingTopology
+            >>> layout = RoutingTopology.build(client.command("SHARDS"))
+            >>> layout.route_key("shop")["endpoint"]["host"]
+            '127.0.0.1'
+        """
         slot = self.slot_for_key(key)
         route = self.slots[slot]
         if route is None:

@@ -1,3 +1,5 @@
+"""Writes the compact forms of batches of simple key-value commands."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
