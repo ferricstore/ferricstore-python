@@ -3751,7 +3751,7 @@ def test_async_workflow_blocking_claims_all_states_with_compact_state_return():
         assert result.claimed == 2
         assert result.applied == 2
         claim = executor.calls[0]
-        assert "STATE" not in claim
+        assert claim[2:6] == ("STATE", "queued", "STATE", "done")
         assert claim[claim.index("RETURN") : claim.index("RETURN") + 2] == (
             "RETURN",
             "JOBS_COMPACT_STATE_ATTRS",

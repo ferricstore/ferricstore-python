@@ -24,9 +24,7 @@ from ferricstore.config_validation import (
 from ferricstore.lifecycle_core import (
     SyncCloseTaskRegistry,
 )
-from ferricstore.types import (
-    ClaimedFlow,
-)
+from ferricstore.types import ClaimedFlow, FlowRecord
 from ferricstore.worker_core import (
     CloseDeadline,
     CloseTimeoutError,
@@ -45,6 +43,7 @@ from ferricstore.worker_drain import (
 )
 from ferricstore.worker_execution import wait_for_worker
 from ferricstore.workflow_execution import apply_taken_batch
+from ferricstore.workflow_routing import claims_same, put_back, route_jobs, stamp_jobs
 from ferricstore.workflow_runtime import Workflow
 from ferricstore.workflow_types import WorkflowWorkerResult
 
@@ -55,6 +54,11 @@ class WorkflowWorker:
     Made by ``workflow.worker(...)``. Call ``run()`` when the program does nothing else,
     or ``start()`` to work in a thread beside other code. Start several workers, in one
     program or many: the server gives each Flow to only one of them.
+
+    When a worker dies, its Flow comes to the next worker that claims, also to one that
+    asked for another state. That worker runs the handler of the state the Flow is in. When
+    it does not work on that state, or the state has other settings and the claim did not
+    bring what they ask for, it puts the Flow back, which counts as ``released``.
 
     Example:
         >>> from ferricstore import WorkflowClient
@@ -667,39 +671,17 @@ class WorkflowWorker:
             ),
             block_ms=self.block_ms,
         )
-        result = self._merge_results(result, WorkflowWorkerResult(claim_calls=1))
-        if not jobs:
-            return self._merge_results(result, WorkflowWorkerResult(empty_claims=1))
-
-        claimed = len(jobs)
-        result = self._merge_results(result, WorkflowWorkerResult(claimed=claimed))
-        held = self._drain.hold(jobs, state_name)
-        try:
-            executor = self._executor_for(state_name)
-            if executor is not None:
-                while len(self._pending_applies) >= self.apply_async_depth:
-                    result = self._merge_results(
-                        result, self._drain_pending_applies(block=True, limit=1)
-                    )
-                executor = self._executor_for(state_name)
-            if executor is not None:
-                self._pending_applies.append(executor.submit(self._handle_held, held))
-                return result
-        except BaseException:
-            release_settled_on_error(
-                self.workflow.client, self._drain, held, only_if_unsettled=True
-            )
-            raise
-
-        return self._merge_results(result, self._handle_held(held))
+        return self._merge_results(result, self._handle_claimed(jobs, state_name))
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
         jobs = self.workflow.claim_client.claim_flows(
             self.workflow.type,
+            states=list(self.states),
             worker=self.worker,
             partition_key=partition_key,
             partition_keys=partition_keys,
+            lease_ms=self.workflow._states[self.states[0]].lease_ms,
             limit=self.batch_size,
             priority=self.priority,
             reclaim_expired=self.reclaim_expired,
@@ -710,17 +692,27 @@ class WorkflowWorker:
             block_ms=self.block_ms,
             include_state=True,
         )
+        stamp_jobs(jobs, self.workflow.type, None)
+        return self._handle_claimed(jobs, None)
+
+    def _handle_claimed(
+        self, jobs: Sequence[FlowRecord | ClaimedFlow], asked: str | None
+    ) -> WorkflowWorkerResult:
+        """Run each Flow in the state it is in, and put back what does not go on here."""
         result = WorkflowWorkerResult(claim_calls=1)
         if not jobs:
             return self._merge_results(result, WorkflowWorkerResult(empty_claims=1))
 
-        for job in jobs:
-            object.__setattr__(job, "type", self.workflow.type)
-            object.__setattr__(job, "state", "running")
-
-        result = self._merge_results(result, WorkflowWorkerResult(claimed=len(jobs)))
-
-        batches = self._drain.hold_states(self._group_jobs_by_run_state(jobs))
+        routed = route_jobs(
+            jobs,
+            asked,
+            lambda state: state in self.states and self.workflow._serves(state, asked),
+        )
+        released = put_back(self.workflow.client, routed.elsewhere)
+        result = self._merge_results(
+            result, WorkflowWorkerResult(claimed=len(jobs), released=released)
+        )
+        batches = self._drain.hold_states(routed.here)
         for index, held in enumerate(batches):
             try:
                 executor = self._executor_for(held.state_name)
@@ -770,22 +762,13 @@ class WorkflowWorker:
             return False
         if set(self.states) != set(self.workflow._states):
             return False
-        return all(
-            not config.claim_record and not config.claim_payload and not config.claim_values
-            for name, config in self.workflow._states.items()
-            if name in self.states
+        first, *others = (self.workflow._states[name] for name in self.states)
+        return (
+            not first.claim_record
+            and not first.claim_payload
+            and not first.claim_values
+            and all(claims_same(config, first) for config in others)
         )
-
-    def _group_jobs_by_run_state(
-        self, jobs: builtins.list[ClaimedFlow]
-    ) -> dict[str, builtins.list[ClaimedFlow]]:
-        grouped: dict[str, builtins.list[ClaimedFlow]] = {}
-        for job in jobs:
-            state_name = job.run_state
-            if state_name not in self.workflow._states:
-                raise ValueError(f"no handler for workflow state: {state_name!r}")
-            grouped.setdefault(state_name, []).append(job)
-        return grouped
 
     def _next_state(self) -> str:
         state_name = self.states[self._state_cursor]

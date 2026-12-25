@@ -6,6 +6,18 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Fixed workflow workers that ran the handler of the wrong state after a crash,
+  sync and async. A claim for one state also brings Flows whose lease ran out in
+  another one, and the worker ran the handler of the state it had asked for: an
+  order whose worker died in `charge` could be shipped without a charge. The
+  worker now runs the handler of the state the Flow is in, and puts the Flow back
+  when it does not work on that state. So a state that `step` or `advance` moves
+  to needs a handler. `Workflow.run_once`, `run_batch_once` and
+  `handle_claimed_batch` follow the same rule.
+- Fixed workflow workers with `block_ms` and several states. A Flow that waited in
+  a state without a handler, for a signal for example, stopped the worker with
+  `ValueError`; the worker now asks for its own states only. The `lease_ms` of the
+  states was ignored, and is used now.
 - Documented the whole SDK. Every public class, method, function and field now has
   a comment that says what it is for, with an example, and the guides in `docs/`
   cover every feature, from the quickstart to production and troubleshooting. The

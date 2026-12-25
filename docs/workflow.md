@@ -288,6 +288,13 @@ processes, or use [`AsyncWorkflowClient`](async.md) when handlers wait for other
 services. `drain()` stops a worker and hands back what it has not started, as for a
 [queue worker](worker.md#stop-a-worker).
 
+When a worker dies, its Flow comes to the next worker of this type that claims, also to
+one that asked for another state. That worker then runs the handler of the state the Flow
+is in. When it does not work on that state, it puts the Flow back: an order whose cashier
+died comes to a packer, waits in `charge` again, and goes to the next cashier. So give
+every state that `step` or `advance` moves to a handler; without one, a Flow whose worker
+dies there stays in that state.
+
 ## Partitions from your own facts
 
 To keep the orders of a customer together, name the facts that make up the partition.

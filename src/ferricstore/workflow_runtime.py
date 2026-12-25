@@ -42,7 +42,7 @@ from ferricstore.worker_core import (
 from ferricstore.workflow_applied import AppliedWorkflowStep, parked_step
 from ferricstore.workflow_execution import (
     apply_uniform_batch,
-    handle_known_state_batch,
+    handle_claimed_jobs,
     handle_mixed_state_batch,
 )
 from ferricstore.workflow_models import (
@@ -55,6 +55,7 @@ from ferricstore.workflow_mutations import (
     build_job_mutation,
 )
 from ferricstore.workflow_producer import _WorkflowProducerMixin
+from ferricstore.workflow_routing import claims_same, put_back, route_jobs, stamp_jobs
 from ferricstore.workflow_types import (
     Complete,
     Fail,
@@ -407,7 +408,8 @@ class Workflow(_WorkflowProducerMixin):
         the client.
 
         Args:
-            state_name: The state. Its settings decide the lease and what is loaded.
+            state_name: The state. Its settings decide the lease and what is loaded. Flows
+                whose lease ran out come from any state: ``run_state`` says which.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
                 only Flows created without a partition.
@@ -461,11 +463,10 @@ class Workflow(_WorkflowProducerMixin):
                 reclaim_ratio=reclaim_ratio,
                 **preference,
                 block_ms=block_ms,
+                include_state=True,
             )
-            return cast(
-                builtins.list[FlowRecord | ClaimedFlow],
-                self._stamp_compact_jobs(jobs, state_name),
-            )
+            stamp_jobs(jobs, self.type, state_name)
+            return cast(builtins.list[FlowRecord | ClaimedFlow], jobs)
 
         return cast(
             builtins.list[FlowRecord | ClaimedFlow],
@@ -549,6 +550,9 @@ class Workflow(_WorkflowProducerMixin):
         For a test, or a program that a timer starts. The answer of each handler is stored
         before the next one runs; ``run_batch_once`` stores them together.
 
+        A Flow of another state, whose worker died, may come too. It is handled in its own
+        state, or put back when that has no handler here.
+
         Args:
             state_name: The state to work on.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
@@ -567,8 +571,8 @@ class Workflow(_WorkflowProducerMixin):
                 milliseconds; the server uses 60,000.
 
         Returns:
-            One answer for each Flow: ``b"OK"``, or the :class:`FlowRecord` when the state has
-            ``return_record=True``. ``[]`` when nothing is due.
+            One answer for each Flow that was handled: ``b"OK"``, or the :class:`FlowRecord`
+            when the state has ``return_record=True``. ``[]`` when there was none.
 
         Raises:
             ValueError: The workflow has no such state.
@@ -596,7 +600,8 @@ class Workflow(_WorkflowProducerMixin):
             prefer_partitions=prefer_partitions,
             prefer_window_ms=prefer_window_ms,
         )
-        return [self.handle(job) for job in jobs]
+        here = self._put_back_others(jobs, state_name)
+        return [self.handle(job) for claimed in here.values() for job in claimed]
 
     def run_batch_once(
         self,
@@ -617,6 +622,9 @@ class Workflow(_WorkflowProducerMixin):
         Fewer requests than ``run_once``. In exchange a crash in the middle repeats the whole
         batch.
 
+        A Flow of another state, whose worker died, may come too. It is handled in its own
+        state, or put back when that has no handler here.
+
         Args:
             state_name: The state to work on.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
@@ -635,8 +643,8 @@ class Workflow(_WorkflowProducerMixin):
                 milliseconds; the server uses 60,000.
 
         Returns:
-            One answer for each Flow: ``b"OK"``, or the :class:`FlowRecord` when the state has
-            ``return_record=True``. ``[]`` when nothing is due.
+            One answer for each Flow that was handled: ``b"OK"``, or the :class:`FlowRecord`
+            when the state has ``return_record=True``. ``[]`` when there was none.
 
         Raises:
             ValueError: The workflow has no such state.
@@ -664,22 +672,32 @@ class Workflow(_WorkflowProducerMixin):
             prefer_partitions=prefer_partitions,
             prefer_window_ms=prefer_window_ms,
         )
-        return self.handle_claimed_batch(state_name, jobs)
+        here = self._put_back_others(jobs, state_name)
+        return [
+            answer
+            for own, claimed in here.items()
+            for answer in self.handle_claimed_batch(own, claimed)
+        ]
 
     def handle_claimed_batch(
         self,
         state_name: str,
         jobs: Sequence[FlowRecord | ClaimedFlow],
     ) -> builtins.list[FlowRecord | bytes]:
-        """Handle Flows you claimed yourself, all of one state, and store the answers together.
+        """Handle Flows you claimed yourself for one state, and store the answers together.
+
+        A Flow of another state, whose worker died, is handled in its own state.
 
         Args:
-            state_name: The state they were claimed from.
+            state_name: The state you asked for in ``claim_due``.
             jobs: The Flows, from ``claim_due``.
 
         Returns:
             One answer for each, in the same order: ``b"OK"``, or the :class:`FlowRecord` when
             the state has ``return_record=True``.
+
+        Raises:
+            FerricStoreError: A Flow is in a state without a handler. None of them was handled.
 
         Example:
             >>> from ferricstore import WorkflowClient
@@ -695,7 +713,7 @@ class Workflow(_WorkflowProducerMixin):
         """
         return cast(
             builtins.list[FlowRecord | bytes],
-            self._handle_known_state_batch(state_name, jobs),
+            handle_claimed_jobs(self, state_name, jobs),
         )
 
     def handle_claimed_batch_count(
@@ -706,7 +724,7 @@ class Workflow(_WorkflowProducerMixin):
         """The same as ``handle_claimed_batch``, for when only the number matters.
 
         Args:
-            state_name: The state they were claimed from.
+            state_name: The state you asked for in ``claim_due``.
             jobs: The Flows, from ``claim_due``.
 
         Returns:
@@ -724,7 +742,7 @@ class Workflow(_WorkflowProducerMixin):
             >>> notify.handle_claimed_batch_count("send", jobs)
             1
         """
-        return cast(int, self._handle_known_state_batch(state_name, jobs, materialize=False))
+        return cast(int, handle_claimed_jobs(self, state_name, jobs, materialize=False))
 
     def get(self, id: str, *, partition_key: str | bytes | None = None) -> FlowRecord | None:
         """Read one Flow of this workflow.
@@ -1270,20 +1288,6 @@ class Workflow(_WorkflowProducerMixin):
         """
         return handle_mixed_state_batch(self, jobs)
 
-    def _handle_known_state_batch(
-        self,
-        state_name: str,
-        jobs: Sequence[FlowRecord | ClaimedFlow],
-        *,
-        materialize: bool = True,
-    ) -> builtins.list[FlowRecord | bytes] | int:
-        return handle_known_state_batch(
-            self,
-            state_name,
-            jobs,
-            materialize=materialize,
-        )
-
     def _job_mutation(
         self,
         job: FlowRecord | ClaimedFlow,
@@ -1481,16 +1485,18 @@ class Workflow(_WorkflowProducerMixin):
             validate_many_result(response, count, operation=operation),
         )
 
-    def _stamp_compact_jobs(
-        self,
-        jobs: builtins.list[ClaimedFlow],
-        state_name: str,
-    ) -> builtins.list[ClaimedFlow]:
-        for job in jobs:
-            object.__setattr__(job, "type", self.type)
-            object.__setattr__(job, "state", "running")
-            object.__setattr__(job, "run_state", state_name)
-        return jobs
+    def _serves(self, state_name: str, asked: str | None) -> bool:
+        """Whether a claim for ``asked`` brought what the handler of the state needs."""
+        config = self._states.get(state_name)
+        return config is not None and (asked is None or claims_same(config, self._states[asked]))
+
+    def _put_back_others(
+        self, jobs: Sequence[FlowRecord | ClaimedFlow], asked: str
+    ) -> dict[str, builtins.list[FlowRecord | ClaimedFlow]]:
+        """Put back the Flows that do not go on here, and return the others by state."""
+        routed = route_jobs(jobs, asked, lambda state: self._serves(state, asked))
+        put_back(self.client, routed.elsewhere)
+        return routed.here
 
     def _discover_state_handlers(
         self,

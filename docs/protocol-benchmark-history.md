@@ -19,7 +19,7 @@ For every benchmark run, append:
 ### Server setup used for most local source runs
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 MIX_ENV=prod \
 FERRICSTORE_NATIVE_ENABLED=true \
 FERRICSTORE_SHARD_COUNT=16 \
@@ -42,7 +42,7 @@ Notes:
 ### Focused correctness tests
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest tests/test_protocol.py tests/test_protocol_kv_benchmark.py tests/test_protocol_dbos_benchmark.py tests/test_protocol_flow_commands_benchmark.py -q
 ```
 
@@ -757,7 +757,7 @@ Do not compare native protocol, RESP/memtier, queue, workflow, or DBOS-style num
 Server:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 rm -rf /tmp/ferricstore-protocol-bench
 mkdir -p /tmp/ferricstore-protocol-bench/data
 MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICSTORE_RELEASE_CURSOR_INTERVAL=500 FERRICSTORE_DATA_DIR=/tmp/ferricstore-protocol-bench/data FERRICSTORE_PORT=16379 FERRICSTORE_HEALTH_PORT=16380 FERRICSTORE_NATIVE_PORT=16388 mix run --no-halt
@@ -766,7 +766,7 @@ MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICST
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py --url ferric://127.0.0.1:16388 --operation start-and-claim --flows 100000 --batch-size 500 --setup-batch-size 500 --inflight-batches 64 --connections 1 --protocol-lanes 32 --partitions 16 --payload-bytes 0 --pretty
 ```
@@ -798,7 +798,7 @@ Server: same clean source server as previous entry, 16 shards, native port `1638
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py --url ferric://127.0.0.1:16388 --command set --test-time 30 --clients 1 --threads 1 --processes 1 --pipeline 1000 --request-mode pipeline --inflight-batches 64 --protocol-lanes 64 --binary-keys --value-bytes 32 --pretty
 ```
@@ -833,7 +833,7 @@ Server: same clean source server as previous entries, 16 shards, native port `16
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py --url ferric://127.0.0.1:16388 --command get --test-time 30 --clients 1 --threads 1 --processes 1 --pipeline 1000 --request-mode pipeline --inflight-batches 64 --protocol-lanes 64 --binary-keys --value-bytes 32 --pretty
 ```
@@ -869,7 +869,7 @@ Server: same source server as previous entries, but data dir was dirty after 58M
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/dbos_style_benchmark.py --url ferric://127.0.0.1:16388 --mode queued --queued-shape live --transport many --flows 100000 --workers 16 --producers 4 --partitions 16 --claim-batch-size 100 --create-batch-size 500 --worker-api queue --claim-state queued --claim-job-only --complete-batch --independent-many --complete-independent-many --protocol-worker-connections 1 --protocol-lanes 32 --server-shards 16 --protocol-wake-hints
 ```
@@ -907,7 +907,7 @@ Dirty diagnostic only. The run was throttled by adaptive producer backpressure a
 Server:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 rm -rf /tmp/ferricstore-protocol-bench
 mkdir -p /tmp/ferricstore-protocol-bench/data
 MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICSTORE_RELEASE_CURSOR_INTERVAL=500 FERRICSTORE_DATA_DIR=/tmp/ferricstore-protocol-bench/data FERRICSTORE_PORT=16379 FERRICSTORE_HEALTH_PORT=16380 FERRICSTORE_NATIVE_PORT=16388 mix run --no-halt
@@ -916,7 +916,7 @@ MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICST
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/dbos_style_benchmark.py --url ferric://127.0.0.1:16388 --mode queued --queued-shape live --transport many --flows 100000 --workers 16 --producers 4 --partitions 16 --claim-batch-size 100 --create-batch-size 500 --worker-api queue --claim-state queued --claim-job-only --complete-batch --independent-many --complete-independent-many --protocol-worker-connections 1 --protocol-lanes 32 --server-shards 16 --protocol-wake-hints --producer-max-rate-per-sec 0
 ```
@@ -954,7 +954,7 @@ Clean but below prior remembered 70k+ DBOS-style queue result. This suggests the
 Server:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 rm -rf /tmp/ferricstore-protocol-bench
 mkdir -p /tmp/ferricstore-protocol-bench/data
 MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICSTORE_RELEASE_CURSOR_INTERVAL=500 FERRICSTORE_DATA_DIR=/tmp/ferricstore-protocol-bench/data FERRICSTORE_PORT=16379 FERRICSTORE_HEALTH_PORT=16380 FERRICSTORE_NATIVE_PORT=16388 mix run --no-halt
@@ -963,7 +963,7 @@ MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICST
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py --url ferric://127.0.0.1:16388 --flows 100000 --workers 16 --producers 4 --partitions 16 --server-shards 16 --claim-batch-size 500 --claim-partition-batch-size 16 --claim-drain-batches 2 --create-batch-size 500 --complete-async-depth 4 --protocol-worker-connections 1 --protocol-lanes 32 --transport many --queued-shape live --worker-api queue --worker-mode polling --partition-mode auto --claim-job-only
 ```
@@ -1003,7 +1003,7 @@ Server: same source server as accepted 100k DBOS entry, but data dir already con
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py --url ferric://127.0.0.1:16388 --flows 1000000 --workers 16 --producers 4 --partitions 16 --server-shards 16 --claim-batch-size 500 --claim-partition-batch-size 16 --claim-drain-batches 2 --create-batch-size 500 --complete-async-depth 4 --protocol-worker-connections 1 --protocol-lanes 32 --transport many --queued-shape live --worker-api queue --worker-mode polling --partition-mode auto --claim-job-only
 ```
@@ -1041,7 +1041,7 @@ Dirty diagnostic only. Lower than prior clean 1M protocol DBOS result (`~64.55k/
 Server:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 rm -rf /tmp/ferricstore-protocol-bench
 mkdir -p /tmp/ferricstore-protocol-bench/data
 MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICSTORE_RELEASE_CURSOR_INTERVAL=500 FERRICSTORE_DATA_DIR=/tmp/ferricstore-protocol-bench/data FERRICSTORE_PORT=16379 FERRICSTORE_HEALTH_PORT=16380 FERRICSTORE_NATIVE_PORT=16388 mix run --no-halt
@@ -1050,7 +1050,7 @@ MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICST
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py --url ferric://127.0.0.1:16388 --flows 1000000 --workers 16 --producers 4 --partitions 16 --server-shards 16 --claim-batch-size 500 --claim-partition-batch-size 16 --claim-drain-batches 2 --create-batch-size 500 --complete-async-depth 4 --protocol-worker-connections 1 --protocol-lanes 32 --transport many --queued-shape live --worker-api queue --worker-mode polling --partition-mode auto --claim-job-only
 ```
@@ -1088,7 +1088,7 @@ Accepted clean sustained native protocol DBOS-style queue check. Within ~1% of t
 Server:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 rm -rf /tmp/ferricstore-protocol-bench
 mkdir -p /tmp/ferricstore-protocol-bench/data
 MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICSTORE_RELEASE_CURSOR_INTERVAL=500 FERRICSTORE_DATA_DIR=/tmp/ferricstore-protocol-bench/data FERRICSTORE_PORT=16379 FERRICSTORE_HEALTH_PORT=16380 FERRICSTORE_NATIVE_PORT=16388 mix run --no-halt
@@ -1097,7 +1097,7 @@ MIX_ENV=prod FERRICSTORE_NATIVE_ENABLED=true FERRICSTORE_SHARD_COUNT=16 FERRICST
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py --url ferric://127.0.0.1:16388 --preset get-throughput --binary-keys --value-bytes 32 --pretty
 ```
@@ -1133,7 +1133,7 @@ Server: same clean source server as previous KV preset entry.
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py --url ferric://127.0.0.1:16388 --preset set-throughput --binary-keys --value-bytes 32 --pretty
 ```
@@ -1168,7 +1168,7 @@ Server: clean source server, 16 shards, native port `16388`, data dir `/tmp/ferr
 Client:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py --url ferric://127.0.0.1:16388 --preset get-throughput --binary-keys --value-bytes 32 --pretty
 ```
@@ -1197,15 +1197,15 @@ Rejected optimization. Replacing per-length `Struct.pack()` with `pack_into` hel
 ## 2026-06-11 - Native KV GET after compact encoder revert validation
 
 Status: accepted validation run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: validates that the rejected Python `pack_into` compact encoder experiment was reverted and GET throughput returned to baseline range.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1254,14 +1254,14 @@ Current bottleneck for protocol KV GET is client-side Python CPU/object work, no
 ## 2026-06-11 - Native Flow CREATE_MANY protocol benchmark
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1309,14 +1309,14 @@ Throughput is in the same range as prior dirty create-many samples (~297k/s), sl
 ## 2026-06-11 - Native Flow COMPLETE_MANY protocol benchmark
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1369,14 +1369,14 @@ Measured complete throughput is lower than CREATE_MANY because terminal apply wr
 ## 2026-06-11 - Native Flow START_AND_CLAIM protocol benchmark
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1425,14 +1425,14 @@ The bottleneck is server durable apply/index work, not protocol client CPU.
 ## 2026-06-11 - Native Flow STEP protocol benchmark
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` reused from current clean benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1483,15 +1483,15 @@ It is still durable-write/server bound; client CPU is meaningful but not saturat
 ## 2026-06-11 - Native Flow START_AND_CLAIM deeper-lane diagnostic
 
 Status: rejected diagnostic run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: tests whether START_AND_CLAIM improves with deeper native protocol lanes/inflight.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1539,15 +1539,15 @@ This points away from client-side concurrency and toward server durable apply/WA
 ## 2026-06-11 - Native Flow START_AND_CLAIM lower-lane diagnostic
 
 Status: rejected diagnostic run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: tests whether START_AND_CLAIM improves with lower native protocol lanes/inflight.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1595,14 +1595,14 @@ The clean 64-lane accepted sample (`30.6k/s`) remains the best current point; ad
 ## 2026-06-11 - Native Flow CLAIM_DUE protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1653,14 +1653,14 @@ Because this ran after several large writes in the same data dir, use as diagnos
 ## 2026-06-11 - Native Flow TRANSITION_MANY protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1710,14 +1710,14 @@ Use as diagnostic only because the data dir is dirty.
 ## 2026-06-11 - Native Flow RETRY_MANY protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1769,14 +1769,14 @@ Use as diagnostic only because the data dir is dirty.
 ## 2026-06-11 - Native Flow FAIL_MANY protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1828,14 +1828,14 @@ Claim setup time grew, likely because the dirty data dir has accumulated many pr
 ## 2026-06-11 - Native Flow CANCEL_MANY protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1885,14 +1885,14 @@ Use as diagnostic only because the data dir is dirty.
 ## 2026-06-11 - Native VALUE.PUT protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -1942,14 +1942,14 @@ Further gains likely require reducing Python frame construction/copying or addin
 ## 2026-06-11 - Native VALUE.MGET protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2001,14 +2001,14 @@ Setup VALUE.PUT dominates total wall time; read path itself is protocol/client d
 ## 2026-06-11 - Native FLOW.GET protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2058,15 +2058,15 @@ Use as diagnostic only because the data dir is dirty.
 ## 2026-06-11 - Native FLOW.HISTORY protocol benchmark
 
 Status: diagnostic dirty-session run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Mode: eventual consistency, hot recent history only.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2118,14 +2118,14 @@ Current history path appears reasonably efficient for hot recent history; cold/c
 ## 2026-06-11 - Native FLOW.LIST protocol benchmark
 
 Status: diagnostic dirty-session run; performance outlier.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, dirty data dir from current benchmark session.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2176,15 +2176,15 @@ Investigate this path before treating Flow query performance as production-ready
 ## 2026-06-11 - Native FLOW.LIST after sparse auto-partition optimization
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: validates server optimization that skips empty global auto partition state indexes before rank-range reads.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2242,15 +2242,15 @@ mix test apps/ferricstore/test/ferricstore/flow_test.exs --trace
 ## 2026-06-11 - DBOS-style protocol queue benchmark after FLOW.LIST optimization
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: validates that the FLOW.LIST read-path optimization did not regress the queue/write hot path.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2331,14 +2331,14 @@ Queue path remains healthy with one native protocol worker connection.
 ## 2026-06-11 - Native KV SET 30s after FLOW.LIST optimization
 
 Status: accepted diagnostic run; server has dirty Flow data from DBOS validation.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` after DBOS run.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data` after DBOS run.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2386,14 +2386,14 @@ No evidence that the FLOW.LIST server read-path change affected KV write through
 ## 2026-06-11 - Native KV GET 30s after FLOW.LIST optimization
 
 Status: accepted diagnostic run; server has dirty Flow data from DBOS validation and prior KV SET warmup.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2441,15 +2441,15 @@ No evidence that the FLOW.LIST read-path change affected KV read throughput.
 ## 2026-06-11 - Native FLOW.GET after get-only pipeline fast path
 
 Status: accepted clean source run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: validates server optimization for get-only/no-payload `pipeline_read_batch`, avoiding generic mixed-read split/merge overhead.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_flow_commands_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2510,15 +2510,15 @@ passed
 ## 2026-06-11 - DBOS-style protocol queue benchmark after FLOW.GET fast path - sample 1
 
 Status: low clean source guardrail sample; rerun needed before judging regression.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, clean data dir `/tmp/ferricstore-protocol-bench/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: write-path guardrail after `FLOW.GET` get-only pipeline fast path. This optimization should not affect DBOS queue writes.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2579,15 +2579,15 @@ Because the code change is read-path only and the server/data dir had just resta
 ## 2026-06-11 - DBOS-style protocol queue benchmark after FLOW.GET fast path - sample 2
 
 Status: accepted dirty-session guardrail sample.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir reused after sample 1.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir reused after sample 1.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: rerun after low sample 1 to check variance.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2648,15 +2648,15 @@ Sample 1 was likely cold-start/system noise rather than a regression from the re
 ## 2026-06-11 - DBOS-style protocol queue benchmark after FLOW.GET fast path - sample 3
 
 Status: low dirty-session guardrail sample.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir reused after samples 1-2.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir reused after samples 1-2.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: third DBOS guardrail sample to understand variance after FLOW.GET fast path.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_dbos_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2718,15 +2718,15 @@ Do not claim DBOS improvement from this change; use DBOS only as no-obvious-corr
 ## 2026-06-11 - Native KV SET 30s after FLOW.GET fast path - dirty low sample
 
 Status: rejected dirty-session guardrail sample.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, data dir reused after three DBOS samples.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, data dir reused after three DBOS samples.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: KV guardrail after FLOW.GET read-path optimization, but server was dirty from DBOS write benchmarks.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2770,15 +2770,15 @@ Likely server/background persistence pressure from prior DBOS dirty data. Clean 
 ## 2026-06-11 - Native KV SET 30s after FLOW.GET fast path - clean unique dir
 
 Status: accepted clean source guardrail run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, unique clean data dir `/tmp/ferricstore-protocol-bench-clean-1781178676/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, unique clean data dir `/tmp/ferricstore-protocol-bench-clean-1781178676/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: accepted KV guardrail after rejecting dirty low SET sample.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -2826,15 +2826,15 @@ The prior 832k/s SET sample was dirty-data/background pressure, not a code regre
 ## 2026-06-11 - Native KV GET 30s after FLOW.GET fast path - clean unique dir
 
 Status: accepted clean source guardrail run.
-Repo/server: `/Users/yoavgea/repos/ferricstore`, source server, 16 shards, unique clean data dir `/tmp/ferricstore-protocol-bench-clean-1781178676/data`.
-SDK repo: `/Users/yoavgea/repos/ferricstore-python`.
+Repo/server: `~/repos/ferricstore`, source server, 16 shards, unique clean data dir `/tmp/ferricstore-protocol-bench-clean-1781178676/data`.
+SDK repo: `~/repos/ferricstore-python`.
 Protocol: `ferric://127.0.0.1:16388`.
 Context: accepted KV GET guardrail after FLOW.GET read-path optimization and after user-interrupted earlier GET run.
 
 Command:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --url ferric://127.0.0.1:16388 \
@@ -4434,8 +4434,8 @@ process_empty_claims: 0
 ## 2026-06-11 - Native protocol guardrails and Flow read-index batching
 
 Environment:
-- Server repo: `/Users/yoavgea/repos/ferricstore`
-- Python SDK repo: `/Users/yoavgea/repos/ferricstore-python`
+- Server repo: `~/repos/ferricstore`
+- Python SDK repo: `~/repos/ferricstore-python`
 - Source server, not Docker
 - Data dir: `/tmp/ferricstore-protocol-bench-next` for initial guardrails, `/tmp/ferricstore-protocol-bench-list-opt` for post-patch list check
 - Ports: RESP `16379`, native `16388`, health `16380`
@@ -4483,7 +4483,7 @@ Results:
 Changed direct WARaft Flow index reads so `flow_index_count_all_many/2` and `flow_index_rank_range_many/2` batch by shard instead of doing one direct native-index resource lookup per key/request.
 
 Files:
-- `/Users/yoavgea/repos/ferricstore/apps/ferricstore/lib/ferricstore/store/router/part_11.ex`
+- `~/repos/ferricstore/apps/ferricstore/lib/ferricstore/store/router/part_11.ex`
 
 Correctness validation:
 - `mix format --check-formatted apps/ferricstore/lib/ferricstore/store/router/part_11.ex`: pass
@@ -6512,10 +6512,10 @@ ZADD first-create path now marks proven-new zset index ready without clearing.
 Correctness checks:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore/test/ferricstore/store/shard/zset_index_test.exs apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs --trace
 
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest -q tests/test_protocol.py
 ```
 
@@ -6565,7 +6565,7 @@ Fall back to the existing generic path only when the zset index is unavailable o
 Correctness check:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs --trace
 ```
 
@@ -6578,7 +6578,7 @@ Result:
 Benchmark shape:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --command zrange \
@@ -6641,7 +6641,7 @@ Known non-list type markers return the same WRONGTYPE error directly.
 Correctness check:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs --trace
 ```
 
@@ -6654,7 +6654,7 @@ Result:
 Benchmark shape:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/protocol_kv_benchmark.py \
   --command lrange \
@@ -7541,7 +7541,7 @@ Conclusion:
 
 ## 2026-06-12 - native compound member index fix
 
-Source server from `/Users/yoavgea/repos/ferricstore`, clean temp data dir, 16 shards, native protocol on `127.0.0.1:17388`.
+Source server from `~/repos/ferricstore`, clean temp data dir, 16 shards, native protocol on `127.0.0.1:17388`.
 
 Benchmark command shape:
 
@@ -7631,7 +7631,7 @@ Notes:
 ## 2026-06-12 - native protocol mixed create_many fix + clean ZRANGE check
 
 Context:
-- Source FerricStore server from `/Users/yoavgea/repos/ferricstore`.
+- Source FerricStore server from `~/repos/ferricstore`.
 - Fresh data dir: `/tmp/ferricstore-native-clean`.
 - Native protocol: `ferric://127.0.0.1:17388`.
 - Server: 16 shards, WARaft durable path.
@@ -7701,7 +7701,7 @@ Read:
 
 Environment:
 
-- Source server from `/Users/yoavgea/repos/ferricstore`
+- Source server from `~/repos/ferricstore`
 - Protocol port: `ferric://127.0.0.1:17388`
 - `MIX_ENV=prod`
 - `FERRICSTORE_NATIVE_ENABLED=true`
@@ -7736,12 +7736,12 @@ Change:
 Focused tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore_server/test/ferricstore_server/native/codec_test.exs \
   apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs --only test
 # 120 tests, 0 failures
 
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest -q tests/test_protocol.py -k 'integer_list or compact_binary_map_list_as_pipeline_values'
 # 2 passed, 88 deselected
 ```
@@ -7804,7 +7804,7 @@ Change:
 Focused tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest -q tests/test_protocol.py -k 'compact_flow_record or flow_get_meta or partitioned_flow_get or integer_list'
 # 7 passed, 83 deselected
 ```
@@ -7839,11 +7839,11 @@ Change:
 Focused tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs --only test
 # 72 tests, 0 failures
 
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest -q tests/test_protocol.py -k 'claim_jobs_as_pipeline_values or integer_list or compact_flow_record'
 # 5 passed, 86 deselected
 ```
@@ -8214,7 +8214,7 @@ Change:
 Tests:
 
 ```text
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 pytest -q tests/test_protocol_kv_benchmark.py
 
@@ -10348,8 +10348,8 @@ pytest -q tests/test_protocol.py tests/test_protocol_flow_commands_benchmark.py 
 
 ## 2026-06-12 - Native ZRANGE guard and LPOP pipeline fast path
 
-Server repo: `/Users/yoavgea/repos/ferricstore`
-Python benchmark repo: `/Users/yoavgea/repos/ferricstore-python`
+Server repo: `~/repos/ferricstore`
+Python benchmark repo: `~/repos/ferricstore-python`
 
 ### ZRANGE response guard
 
@@ -13783,8 +13783,8 @@ Read:
 
 ## 2026-06-13 IDT protocol defaults latency recovery
 
-Server source checkout: `/Users/yoavgea/repos/ferricstore`, branch `native-protocol`.
-Python SDK checkout: `/Users/yoavgea/repos/ferricstore-python`, branch `native-tcp-transport`.
+Server source checkout: `~/repos/ferricstore`, branch `native-protocol`.
+Python SDK checkout: `~/repos/ferricstore-python`, branch `native-tcp-transport`.
 Transport: `ferric://127.0.0.1:16388` only, 16 FerricStore shards, one protocol connection for worker/KV presets.
 Data dir: clean `/tmp/ferricstore-protocol-bench/default-final-data` for the final DBOS/KV sequence.
 
@@ -13934,7 +13934,7 @@ Reason:
 - All runs below used the `ferric://` protocol path only.
 
 Server:
-- Local source checkout: `/Users/yoavgea/repos/ferricstore`, branch `native-protocol`
+- Local source checkout: `~/repos/ferricstore`, branch `native-protocol`
 - `MIX_ENV=prod`
 - Native protocol: `ferric://127.0.0.1:16388`
 - RESP port was started by the server but not used by these benchmark clients
@@ -14176,7 +14176,7 @@ Reason:
 - Tested lower `FERRICSTORE_WAL_COMMIT_DELAY_US` values without changing correctness: the Ra/Bitcask durable path is the same; only the batching wait window changes.
 
 Server shape:
-- Local source checkout: `/Users/yoavgea/repos/ferricstore`, branch `native-protocol`
+- Local source checkout: `~/repos/ferricstore`, branch `native-protocol`
 - Native protocol only: `ferric://127.0.0.1:16388`
 - `MIX_ENV=prod`
 - `FERRICSTORE_NATIVE_ENABLED=true`
@@ -14251,7 +14251,7 @@ Reason:
 - This is a throughput shape, not the one-socket low-latency shape.
 
 Server:
-- Local source checkout: `/Users/yoavgea/repos/ferricstore`, branch `native-protocol`
+- Local source checkout: `~/repos/ferricstore`, branch `native-protocol`
 - Native protocol only: `ferric://127.0.0.1:16388`
 - `MIX_ENV=prod`
 - `FERRICSTORE_NATIVE_ENABLED=true`
@@ -14357,7 +14357,7 @@ otherwise -> delay
 WARaft focused unit test:
 
 ```bash
-cd /Users/yoavgea/repos/waraft
+cd ~/repos/waraft
 rebar3 eunit --module=wa_raft_server_adaptive_batch_test
 ```
 
@@ -15459,12 +15459,12 @@ Change:
 Correctness:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 mix test apps/ferricstore_server/test/ferricstore_server/native/codec_test.exs \
   apps/ferricstore_server/test/ferricstore_server/native/integration_test.exs
 # 83 tests, 0 failures
 
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 pytest tests/test_protocol.py tests/test_protocol_kv_benchmark.py -q
 # 145 passed
 ```
@@ -16478,13 +16478,13 @@ Fixed native compact `FLOW.STEP_CONTINUE RETURN JOBS_COMPACT` server path:
 Focused tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 MIX_ENV=test mix test \
   apps/ferricstore_server/test/ferricstore_server/native/commands_test.exs:2979 \
   apps/ferricstore_server/test/ferricstore_server/native/codec_test.exs:232 \
   apps/ferricstore/test/ferricstore/flow_write_contract_test.exs:1106
 
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 pytest \
   tests/test_protocol.py::test_protocol_compacts_batched_step_continue_with_job_return_mode \
@@ -16536,7 +16536,7 @@ Changes before this run:
 Focused SDK tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 pytest \
   tests/test_protocol_restate_latency_benchmark.py \
@@ -16571,7 +16571,7 @@ Added explicit target-rate scheduling to `examples/protocol_restate_latency_benc
 Focused tests:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 pytest tests/test_protocol_restate_latency_benchmark.py -q
 ```
@@ -16824,7 +16824,7 @@ Use --target-rps explicitly only when testing fixed-rate generator behavior.
 ### Clean source server
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore
+cd ~/repos/ferricstore
 MIX_ENV=prod \
 FERRICSTORE_NATIVE_ENABLED=true \
 FERRICSTORE_NATIVE_TRACE_ENABLED=false \
@@ -16839,7 +16839,7 @@ mix run --no-halt
 ### Public SDK 3-step high-load run
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 PYTHONPATH=src python examples/protocol_restate_latency_benchmark.py \
   --url ferric://127.0.0.1:19299 \
   --profile restate-high-load \

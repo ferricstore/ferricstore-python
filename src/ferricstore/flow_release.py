@@ -72,16 +72,16 @@ def release_many_args(
     return _append_claimed_items_args(args, partition_key, items, "FLOW.RELEASE_MANY")
 
 
-def released_count(response: Any, expected_count: int) -> int:
-    """How many Flows a release handed back.
+def released_count(
+    response: Any, expected_count: int, *, operation: str = "FLOW.RELEASE_MANY"
+) -> int:
+    """How many Flows a release, or another command that gives them back, handed back.
 
     A Flow whose lease was already gone is not ours to hand back, so it is
     left out of the count and is no error.
     """
     released = 0
-    items: Iterable[Any] = expand_many_result(
-        response, expected_count, operation="FLOW.RELEASE_MANY"
-    )
+    items: Iterable[Any] = expand_many_result(response, expected_count, operation=operation)
     for item in items:
         error = many_item_error(item)
         if error is None:

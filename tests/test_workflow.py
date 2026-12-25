@@ -418,7 +418,7 @@ def test_workflow_can_claim_compact_metadata_without_full_record():
 
     assert len(results) == 2
     assert executor.calls[0][0] == "FLOW.CLAIM_DUE"
-    assert executor.calls[0][-2:] == ("RETURN", "JOBS_COMPACT_ATTRS")
+    assert executor.calls[0][-2:] == ("RETURN", "JOBS_COMPACT_STATE_ATTRS")
     assert executor.calls[1][0] == "FLOW.TRANSITION_MANY"
     assert executor.calls[1][2:4] == ("running", "next")
 
@@ -457,7 +457,7 @@ def test_blocking_workflow_worker_claims_all_states_with_compact_state_return():
     assert result.claimed == 2
     assert result.applied == 2
     claim = executor.calls[0]
-    assert "STATE" not in claim
+    assert claim[2:6] == ("STATE", "created", "STATE", "done")
     assert claim[claim.index("RETURN") : claim.index("RETURN") + 2] == (
         "RETURN",
         "JOBS_COMPACT_STATE_ATTRS",
@@ -672,7 +672,10 @@ def test_workflow_worker_runs_compact_batch_without_materializing_records():
     assert result.applied == 2
     assert result.claim_calls == 1
     return_idx = executor.calls[0].index("RETURN")
-    assert executor.calls[0][return_idx : return_idx + 2] == ("RETURN", "JOBS_COMPACT_ATTRS")
+    assert executor.calls[0][return_idx : return_idx + 2] == (
+        "RETURN",
+        "JOBS_COMPACT_STATE_ATTRS",
+    )
     assert executor.calls[1][0] == "FLOW.TRANSITION_MANY"
 
 
