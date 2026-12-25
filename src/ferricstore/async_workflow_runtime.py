@@ -33,7 +33,6 @@ from ferricstore.async_workflow_execution import (
     apply_taken_batch,
     apply_uniform,
     handle_claimed_batch,
-    handle_held_batch,
     handle_held_batches,
 )
 from ferricstore.async_workflow_producer import _AsyncWorkflowProducerMixin
@@ -82,6 +81,7 @@ from ferricstore.worker_drain import (
 )
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
+from ferricstore.workflow_routing import put_back_async, route_jobs, stamp_jobs
 from ferricstore.workflow_types import (
     Complete,
     Fail,
@@ -103,6 +103,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
     Any other value, ``None`` too, completes the Flow with that value as its result. An
     exception means another attempt, unless ``exception_policy`` says otherwise. Payloads
     are not loaded unless you ask for them with ``claim_payload=True``.
+
+    When a worker dies, its Flow comes to the next worker that claims, also to one that
+    asked for another state. That worker runs the handler of the state the Flow is in. When
+    it has none, it puts the Flow back, which counts as ``released``.
 
     Example:
         >>> from ferricstore import AsyncWorkflowClient, complete, transition
@@ -684,26 +688,18 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         else:
             jobs = cast(
                 list[AsyncFlowJob],
-                await self.claim_client.claim_flows(self.type, **cast(Any, claim_kwargs)),
+                await self.claim_client.claim_flows(
+                    self.type, **cast(Any, claim_kwargs), include_state=True
+                ),
             )
-        result = AsyncWorkflowWorkerResult(claim_calls=1)
-        if not jobs:
-            return self._merge(result, AsyncWorkflowWorkerResult(empty_claims=1))
-
-        for job in jobs:
-            object.__setattr__(job, "type", self.type)
-            object.__setattr__(job, "state", "running")
-            object.__setattr__(job, "run_state", state_name)
-
-        self._set_current_phase("handle")
-        handled = await self._handle_held(self._drain.hold(jobs, state_name))
-        return self._merge(result, replace(handled, claimed=len(jobs)))
+        return await self._handle_claimed(jobs, state_name)
 
     async def _run_once_any_state(self, worker_index: int) -> AsyncWorkflowWorkerResult:
         self._set_current_phase("claim")
         partition_key, partition_keys = self._next_claim_partition(worker_index)
         jobs = await self.claim_client.claim_flows(
             self.type,
+            states=list(self.states),
             worker=f"{self.type}:async-workflow:{worker_index}",
             partition_key=partition_key,
             partition_keys=partition_keys,
@@ -716,18 +712,24 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
                 self._own_partitions, partition_key, partition_keys
             ),
         )
-        result = AsyncWorkflowWorkerResult(claim_calls=1)
+        return await self._handle_claimed(cast(list[AsyncFlowJob], jobs), None)
+
+    async def _handle_claimed(
+        self, jobs: list[AsyncFlowJob], asked: str | None
+    ) -> AsyncWorkflowWorkerResult:
+        """Run each Flow in the state it is in, and put back what has no handler here."""
         if not jobs:
-            return self._merge(result, AsyncWorkflowWorkerResult(empty_claims=1))
-
-        for job in jobs:
-            object.__setattr__(job, "type", self.type)
-            object.__setattr__(job, "state", "running")
-
+            return AsyncWorkflowWorkerResult(claim_calls=1, empty_claims=1)
+        stamp_jobs(jobs, self.type, asked)
         self._set_current_phase("handle")
-        batches = self._drain.hold_states(self._group_jobs_by_run_state(jobs))
+        routed = route_jobs(jobs, asked, self.handlers.__contains__)
+        released = await put_back_async(self.client, routed.elsewhere)
+        batches = self._drain.hold_states(routed.here)
         handled = await handle_held_batches(self, self._drain, batches)
-        return self._merge(result, replace(handled, claimed=len(jobs)))
+        return self._merge(
+            handled,
+            AsyncWorkflowWorkerResult(claim_calls=1, claimed=len(jobs), released=released),
+        )
 
     def _should_claim_any_state(self) -> bool:
         return (
@@ -737,15 +739,6 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             and not self.claim_payload
             and all(state_name in self.handlers for state_name in self.states)
         )
-
-    def _group_jobs_by_run_state(self, jobs: list[ClaimedFlow]) -> dict[str, list[ClaimedFlow]]:
-        grouped: dict[str, list[ClaimedFlow]] = {}
-        for job in jobs:
-            state_name = job.run_state
-            if state_name not in self.handlers:
-                raise ValueError(f"no handler for workflow state: {state_name!r}")
-            grouped.setdefault(state_name, []).append(job)
-        return grouped
 
     async def run(self) -> None:
         """Work until ``stop()`` or ``drain()`` is called.
@@ -1110,10 +1103,6 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         jobs: Sequence[AsyncFlowJob],
     ) -> int:
         return await handle_claimed_batch(self, state_name, jobs)
-
-    async def _handle_held(self, held: HeldJobs) -> AsyncWorkflowWorkerResult:
-        """Handle claimed jobs, and hand back those a drain kept from starting."""
-        return await handle_held_batch(self, self._drain, held)
 
     def _job_mutation(
         self,

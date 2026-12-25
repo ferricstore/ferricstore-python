@@ -15,6 +15,7 @@ from ferricstore.worker_core import validate_many_result
 from ferricstore.worker_drain import HeldJobs, is_finished, release_held
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_mutations import complete_mutation_options
+from ferricstore.workflow_routing import route_jobs
 from ferricstore.workflow_types import (
     FLOW_MANY_BATCH_LIMIT,
     Complete,
@@ -348,6 +349,30 @@ def handle_known_state_batch(
     return len(jobs)
 
 
+def handle_claimed_jobs(
+    self: WorkflowExecutionHost,
+    asked: str,
+    jobs: Sequence[FlowRecord | ClaimedFlow],
+    *,
+    materialize: bool = True,
+) -> builtins.list[FlowRecord | bytes] | int:
+    """Handle jobs of a claim for ``asked``, each in the state it is in."""
+    if isinstance(jobs, HeldJobs):
+        return handle_known_state_batch(self, asked, jobs, materialize=materialize)
+    grouped = route_jobs(jobs, asked, lambda _state: True).here
+    for state_name in grouped:
+        self._handler_for(state_name)
+    if len(grouped) <= 1:
+        only = next(iter(grouped), asked)
+        return handle_known_state_batch(self, only, jobs, materialize=materialize)
+    answers: dict[int, FlowRecord | bytes] = {}
+    for state_name, own in grouped.items():
+        done = handle_known_state_batch(self, state_name, own, materialize=materialize)
+        if not isinstance(done, int):
+            answers.update(zip(map(id, own), done, strict=True))
+    return [answers[id(job)] for job in jobs] if materialize else len(jobs)
+
+
 def apply_taken_batch(
     self: WorkflowExecutionHost,
     held: HeldJobs,
@@ -555,5 +580,6 @@ __all__ = [
     "WorkflowExecutionHost",
     "apply_taken_batch",
     "apply_uniform_batch",
+    "handle_claimed_jobs",
     "handle_known_state_batch",
 ]
