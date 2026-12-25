@@ -763,8 +763,10 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             signal: What happened, in a name of your own.
             partition_key: The partition it was created with. Leave it out for a Flow
                 created without one.
-            idempotency_key: The event's own id. A second signal with it changes nothing
-                and answers like the first, so a webhook that comes twice is safe.
+            idempotency_key: The event's own id, for a webhook that may come twice. On
+                ferricstore2 a second signal with it changes nothing and answers like the
+                first. FerricStore works on it again, so a move that was made already is
+                refused with ``ERR flow state mismatch``.
             if_state: Move it only when it is in this state, or in one of several. Checked
                 only together with ``transition_to``: without a move the signal is kept
                 whatever the state.
