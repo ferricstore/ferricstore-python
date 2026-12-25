@@ -175,9 +175,12 @@ print(left_out["value_size"])
 
 In a handler you need none of this: the payload and `ctx.value` come whole.
 
-`value_max_bytes`, which many calls and `ValueConfig` take, is meant to leave out large
-named values. No server release acts on it yet, so do not count on it to protect a
-worker's memory. `payload_max_bytes` does work for payloads.
+`value_max_bytes`, which many calls and `ValueConfig` take, leaves out the named values
+that are larger, as `payload_max_bytes` does for payloads. The Flow's `value_omitted` then
+names them and `value_sizes` has their sizes: `{"photo": 200002}`. In a handler,
+`ctx.value("photo")` gives a dict with that `value_size` in place of the value.
+ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 ignore the limit in a claim and in
+`get`, and send every value whole.
 
 ## Results
 

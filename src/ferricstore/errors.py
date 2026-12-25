@@ -17,6 +17,10 @@ _GOVERNANCE_REASONS: dict[Any, str] = {
     "GOVERNANCE_UNAVAILABLE": "governance_unavailable",
 }
 
+#: How a refused claim begins where there is no room for the code, as in the answer to a
+#: completion and a claim in one request.
+_LIMIT_EXHAUSTED = "Governance credits exhausted for "
+
 #: These say "not found" or "already exists" too, but of something else than a Flow.
 _NOT_ABOUT_FLOWS = re.compile(
     r"^(?:err )?(?:topk|cms|tdigest|bf|cf|bloom|busygroup|distlock|user|command|query index)\b"
@@ -398,6 +402,8 @@ class GovernanceError(FerricStoreError):
             retry_after_ms=retry_after_ms,
         )
         self.reason = _GOVERNANCE_REASONS.get(refusal_field(raw, "code"))
+        if self.reason is None and message.startswith(_LIMIT_EXHAUSTED):
+            self.reason = "limit_exhausted"
 
 
 class RequestOutcomeUnknownError(FerricStoreError):
@@ -587,7 +593,7 @@ def classify_server_error(
             retryable=retryable,
             safe_to_retry=safe_to_retry,
         )
-    if refusal_field(raw, "code") in _GOVERNANCE_REASONS:
+    if refusal_field(raw, "code") in _GOVERNANCE_REASONS or message.startswith(_LIMIT_EXHAUSTED):
         return GovernanceError(message, raw=raw, **metadata)
     if about_flows and "already exists" in lower:
         return FlowAlreadyExistsError(message, raw=raw, **metadata)

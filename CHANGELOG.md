@@ -88,6 +88,9 @@ The project is currently public alpha. APIs may change before `1.0`.
   cover every feature, from the quickstart to production and troubleshooting. The
   tests check that no comment is missing and that every example fits the SDK, and
   the integration tests run the examples on a server.
+- Fixed `complete_and_claim` at a full running limit: the claim's error is again a
+  `GovernanceError` with `reason="limit_exhausted"`, so workers wait for room
+  instead of taking it for an unknown error.
 
 ## 0.20.0 - 2026-12-24
 

@@ -76,7 +76,9 @@ class StateConfig:
         claim_record: Whether the handler gets the whole :class:`FlowRecord`. ``False``
             gives a :class:`ClaimedFlow`, which has less in it and costs less.
         claim_values: Names of the named values to load with each Flow.
-        value_max_bytes: Sent to the server, but no server release acts on it yet.
+        value_max_bytes: Leave out a named value larger than this many bytes;
+            ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up to
+            0.2.13 and FerricStore up to 0.12.26 send every value whole.
         on_error: What to do when the handler raises: ``"retry"``, ``"fail"`` or
             ``"raise"``.
         retry: How to retry work of this state. Sent with ``install_policy``.
@@ -638,7 +640,9 @@ def state(
             whole :class:`FlowRecord`, which costs less.
         claim_values: Names of the named values to load with each Flow. Others are
             fetched when the handler calls ``ctx.value``.
-        value_max_bytes: Sent to the server, but no server release acts on it yet.
+        value_max_bytes: Leave out a named value larger than this many bytes;
+            ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up to
+            0.2.13 and FerricStore up to 0.12.26 send every value whole.
         exception_policy: What to do when the handler raises: ``"retry"``, ``"fail"``
             or ``"raise"``. See :class:`ExceptionPolicy`.
         on_error: The older name of ``exception_policy``. Give only one of the two.

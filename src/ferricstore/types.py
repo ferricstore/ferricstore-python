@@ -1459,10 +1459,9 @@ class FlowRecord:
             made.
         value_refs: Its named values by reference: ``value_refs["address"]["ref"]``.
         values: The named values you asked for.
-        value_sizes: The sizes of values the server left out. The current servers send
-            nothing here.
-        value_omitted: The values the server left out. The current servers send nothing
-            here.
+        value_sizes: How many bytes the values left out for ``value_max_bytes`` have:
+            ``{"photo": 5000}``.
+        value_omitted: The values left out for it: ``{"photo": True}``.
         value_missing: The values you asked for that are not there. The current servers
             send nothing here: look for the name in ``values``.
         max_active_ms: How long it may take in all, from when it was created.

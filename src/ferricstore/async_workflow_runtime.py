@@ -223,7 +223,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
                 milliseconds; the server uses 60,000.
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads.
-            value_max_bytes: Sent to the server, but no server release acts on it yet.
+            value_max_bytes: Leave out a named value larger than this many bytes;
+                ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up
+                to 0.2.13 and FerricStore up to 0.12.26 send every value whole.
 
         Raises:
             ValueError: ``initial_state`` is not one of ``states``, both names of a pair were

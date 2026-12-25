@@ -72,8 +72,10 @@ class ValueConfig:
     """How handlers read named values.
 
     Attributes:
-        value_max_bytes: The most bytes of one value to load. It is sent to the
-            server, but no server release acts on it yet: values come whole.
+        value_max_bytes: The most bytes of one value to load. For a larger one
+            ``ctx.value`` gives a dict with its ``value_size`` and ``value_omitted`` in
+            place of the value. ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26
+            send a value asked for with ``claim_values`` whole.
         local_cache: ``True`` keeps a value that ``ctx.value(...)`` read, so that
             reading it again in the same handler sends nothing. It costs memory for
             as long as the handler runs.
@@ -159,7 +161,9 @@ class WorkerConfig:
         claim_values: Names of the named values to load with each Flow.
         claim_payload: Whether to load the payloads. Queues do unless this is
             ``False``.
-        value_max_bytes: Sent to the server, but no server release acts on it yet.
+        value_max_bytes: Leave out a named value larger than this many bytes;
+            ``value_omitted`` names it. ferricstore2 up to 0.2.13 and FerricStore up to
+            0.12.26 send every value whole.
         block_ms: How long the server may hold a claim until there is work, in
             milliseconds.
         claim_scan_block_ms: Used instead of ``block_ms`` after a scan of the

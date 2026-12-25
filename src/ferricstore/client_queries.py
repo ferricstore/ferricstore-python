@@ -91,8 +91,10 @@ class _ClientQueriesMixin(_ClientMixinBase):
             partition_key: The partition it was created with. Leave it out for a Flow
                 created without one.
             values: Names of the named values to return with it.
-            value_max_bytes: Sent to the server, but no server release acts on it yet:
-                named values come whole.
+            value_max_bytes: Leave out a named value larger than this many bytes;
+                ``value_omitted`` names it and ``value_sizes`` has its size.
+                ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 send every value
+                whole.
             payload: ``True`` adds the payload, the result and the error, run through the
                 client's codec. Without it those three are ``None``.
             payload_max_bytes: Leave out a payload, result or error larger than this many
