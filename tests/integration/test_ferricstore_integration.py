@@ -2489,7 +2489,8 @@ def test_real_ferricstore_native_protocol_flow_admin_surface() -> None:
 
         catchup_schedule_id = f"py-sdk:native-schedule-catchup:{suffix}"
         catchup_target_prefix = f"py-sdk:native-scheduled-catchup:{suffix}"
-        catchup_due = now + 800
+        # Far enough ahead that the server's own scheduler does not make up for it first.
+        catchup_due = now + 60_000
         catchup_every = 5
         catchup_recovery = catchup_due + 10 * catchup_every
         created_catchup = client.schedule_create(

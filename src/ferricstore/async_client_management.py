@@ -16,6 +16,7 @@ from ferricstore.client_helpers import (
     _management_pair_args,
     _management_rule_args,
     _normalize_admin_response,
+    _parse_acl_user,
 )
 
 
@@ -114,20 +115,18 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
             username: The user's name.
 
         Returns:
-            On ferricstore2 a dict with ``enabled``, ``passwords``, ``keys`` and
-            ``rules``, or ``None`` for a user that is not there. On the FerricStore server
-            a flat list of names and values, which is empty for a user that is not there.
+            A dict with ``enabled``, ``passwords``, ``keys`` and what else the server says:
+            ``rules`` on ferricstore2, ``flags``, ``commands`` and ``channels`` on the
+            FerricStore server. ``None`` for a user that is not there.
 
         Example:
-            On ferricstore2::
-
-                user = await client.acl_get_user("mailer")
-                if user is None or not user["enabled"]:
-                    raise RuntimeError("the mail worker cannot sign in")
+            >>> user = await client.acl_get_user("default")
+            >>> user["enabled"]
+            True
+            >>> await client.acl_get_user("nobody") is None
+            True
         """
-        return _normalize_admin_response(
-            await self.executor.execute_command("ACL", "GETUSER", username)
-        )
+        return _parse_acl_user(await self.executor.execute_command("ACL", "GETUSER", username))
 
     async def acl_list_users(self) -> Any:
         """Read all users and their rules, one text per user.

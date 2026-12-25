@@ -5,15 +5,16 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 if TYPE_CHECKING:
     import asyncio
 
+from ferricstore.batch_core import batch_results
 from ferricstore.config_validation import validate_thread_wait_seconds
 from ferricstore.errors import FerricStoreError, classify_server_error, map_exception
 
@@ -21,6 +22,8 @@ _MANY_OK_STATUSES = {"ok", "success"}
 _MANY_ERROR_STATUSES = {"busy", "error", "err", "failed", "failure"}
 _AsyncResult = TypeVar("_AsyncResult")
 _SyncResult = TypeVar("_SyncResult")
+_Counts = TypeVar("_Counts")
+_Claim = TypeVar("_Claim")
 
 
 class CloseTimeoutError(TimeoutError):
@@ -37,6 +40,21 @@ class CloseTimeoutError(TimeoutError):
                 log.warning("a handler takes longer than 10 seconds")
                 worker.close(timeout=None)
     """
+
+
+def add_counts(left: _Counts, right: _Counts) -> _Counts:
+    """Add two results of a worker, number by number."""
+    counts: Any = left
+    return cast(
+        _Counts,
+        replace(
+            counts,
+            **{
+                field.name: getattr(left, field.name) + getattr(right, field.name)
+                for field in fields(counts)
+            },
+        ),
+    )
 
 
 def _status_text(value: Any) -> str | None:
@@ -102,13 +120,49 @@ def expand_many_result(response: Any, expected_count: int, *, operation: str) ->
 
 
 def validate_many_result(response: Any, expected_count: int, *, operation: str) -> list[Any]:
-    """Raise for cardinality mismatches or any independent item failure."""
+    """Raise for cardinality mismatches or any independent item failure.
+
+    The error has what became of each item in ``results``.
+    """
     items = expand_many_result(response, expected_count, operation=operation)
-    for item in items:
-        error = many_item_error(item)
-        if error is not None:
-            raise error
+    refusals = [many_item_error(item) for item in items]
+    if any(refusal is not None for refusal in refusals):
+        batch_results(
+            [
+                item if refusal is None else refusal
+                for item, refusal in zip(items, refusals, strict=True)
+            ]
+        )
     return items
+
+
+def claims_after_completion(
+    answers: Sequence[Any],
+    completed_count: int,
+    decode: Callable[[Any], list[_Claim]],
+) -> list[_Claim]:
+    """The new claims of a request that completed a batch first.
+
+    A refused completion is raised with them in ``claimed``.
+    """
+    if len(answers) != 2:
+        raise FerricStoreError(
+            "complete-and-claim batch returned invalid response cardinality",
+            raw=answers,
+        )
+    completion, claim = answers
+    claimed = [] if isinstance(claim, Exception) else decode(claim)
+    try:
+        if isinstance(completion, FerricStoreError):
+            completion.results = None
+            raise completion
+        validate_many_result(completion, completed_count, operation="FLOW.COMPLETE_MANY")
+    except FerricStoreError as error:
+        error.claimed = claimed
+        raise
+    if isinstance(claim, Exception):
+        raise claim
+    return claimed
 
 
 def validate_worker_idle_timing(

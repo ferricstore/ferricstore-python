@@ -17,6 +17,14 @@ class MutationKind(Enum):
         RETRY: It failed and may be tried again.
         RELEASE: It is handed back without counting as a failure.
         FAIL: It failed for good.
+
+    Example:
+        Choose by the mail server's answer::
+
+            from ferricstore import JobMutation, MutationKind
+
+            kind = MutationKind.RETRY if status == 451 else MutationKind.COMPLETE
+            client.apply_job_mutations([JobMutation(kind, job, {})])
     """
 
     COMPLETE = "complete"
@@ -37,7 +45,7 @@ class JobMutation:
             ``retry``, ``release`` or ``fail`` use, such as ``{"result": b"sent"}``.
 
     Example:
-        >>> from ferricstore.mutation_core import JobMutation, MutationKind
+        >>> from ferricstore import JobMutation, MutationKind
         >>> for name in ("ann", "bob"):
         ...     made = client.create(f"mail-{name}", type="mail", payload=name)
         >>> sent, bounced = client.claim_flows("mail", worker="w1", limit=2)
@@ -64,6 +72,7 @@ class MutationBatchPlan:
 
     @classmethod
     def build(cls, mutations: Iterable[JobMutation]) -> MutationBatchPlan:
+        """Take the entries as they are."""
         return cls(tuple(mutations))
 
     @classmethod
@@ -73,12 +82,15 @@ class MutationBatchPlan:
         *,
         kind: MutationKind,
     ) -> MutationBatchPlan:
+        """Retry or fail each of these jobs with the text of its error."""
         if kind not in {MutationKind.RETRY, MutationKind.FAIL}:
             raise ValueError("failure plans only support retry or fail mutations")
         return cls.build(JobMutation(kind, job, {"error": str(error)}) for job, error in failures)
 
     def __bool__(self) -> bool:
+        """Whether there is anything to do."""
         return bool(self.mutations)
 
     def __len__(self) -> int:
+        """How many entries there are."""
         return len(self.mutations)

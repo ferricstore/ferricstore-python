@@ -161,7 +161,8 @@ def test_async_lineage_helpers_forward_every_supported_option(monkeypatch) -> No
     asyncio.run(run())
 
 
-def test_lineage_mypy_contract() -> None:
+@pytest.mark.parametrize("contract", ["lineage_api_contract.py", "public_api_contract.py"])
+def test_mypy_contracts(contract: str) -> None:
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [
@@ -170,7 +171,7 @@ def test_lineage_mypy_contract() -> None:
             "mypy",
             "--strict",
             "--no-incremental",
-            str(root / "tests" / "typing" / "lineage_api_contract.py"),
+            str(root / "tests" / "typing" / contract),
         ],
         cwd=root,
         check=False,

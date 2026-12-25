@@ -22,7 +22,7 @@ def describe(flow_id, partition_key=None):
     raw = flow.raw or {}
     if flow.state == "running":
         return f"{raw[b'lease_owner'].decode()} works on it, in state {flow.run_state}"
-    minutes = (raw[b"next_run_at_ms"] - time.time() * 1000) / 60_000
+    minutes = ((flow.next_run_at_ms or 0) - time.time() * 1000) / 60_000
     if minutes > 0:
         return f"in state {flow.state}, not before {minutes:.0f} minutes from now"
     return f"in state {flow.state}, due, priority {raw[b'priority']}"
@@ -59,7 +59,7 @@ The Flow is there, and the worker claims 0. A worker takes a Flow only when all 
 | The type | `type="email"` and `type="emails"` are two queues. | Use one constant for both programs. |
 | The state | The Flow is in `created`, the worker asks for `queued`. | Give the worker `states=[...]`, or a handler for that state. |
 | The partition | The Flow has a `partition_key`. Without one a worker sees only Flows that have none. | `partition_key="ANY"` in the worker. |
-| The priority | The worker takes priority 0 only, unless you say otherwise. | `priority=None` in the worker. |
+| The priority | The worker has a `priority=...`, and the Flow another one. | Leave the setting out: the worker then takes all. |
 | The time | `run_at_ms` is later, or the Flow waits before its next try. | Wait, or look at the attempts. |
 | Another worker | The Flow is `running`. | Wait: it comes back when the lease runs out. |
 | `fifo` | The Flow before it in the partition is not done. | Look at that one. |
@@ -70,13 +70,15 @@ worker that runs all the time does not notice; a test with `run_once` tries agai
 ## A Flow was done twice
 
 This can happen after a crash, and no queue can prevent it: [A step can run
-twice](concepts.md#a-step-can-run-twice). When it happens without a crash, the handler took
-longer than its lease. Another worker then got the Flow, and the first one gets
-`StaleLeaseError`.
+twice](concepts.md#a-step-can-run-twice). When it happens without a crash, a worker could not
+renew its lease for too long. Another worker then got the Flow, and the first one counts it as
+`lost` and writes a warning to the log `ferricstore`.
 
-- Take a longer `lease_ms`. It must cover the whole batch: the last Flow of a batch waits for
-  a free thread first.
-- Or [extend the lease](worker.md#long-work) during the work.
+- The connection was gone for longer than the lease: take a longer `lease_ms`.
+- An async handler computed for long without an `await`, so nothing else could run: use
+  `asyncio.to_thread`.
+- `lease_renewal=False` is set, or you claim without a worker: [extend the
+  lease](worker.md#long-work) during the work.
 - Give the other system an [idempotency
   key](production.md#make-every-step-safe-to-repeat), so that twice does no harm.
 
@@ -109,13 +111,13 @@ client.fail(
     error="no such address",
 )
 
-failed = client.get("order-4", partition_key="shop-7")
-if failed is not None and failed.raw is not None:
-    print(failed.state, client.value_mget([failed.raw[b"error_ref"].decode()]))
+failed = client.get("order-4", partition_key="shop-7", payload=True)
+if failed is not None:
+    print(failed.state, "-", failed.error)
 ```
 
 ```text
-failed ['no such address']
+failed - no such address
 ```
 
 A Flow whose [parent or budget](governance.md) ended it has no text of its own: look at its

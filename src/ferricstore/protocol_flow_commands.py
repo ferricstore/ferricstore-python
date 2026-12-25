@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ferricstore.errors import (
@@ -28,6 +29,7 @@ from ferricstore.protocol_constants import (
     _FIELD_NAMES,
     _FLAG_CUSTOM_PAYLOAD,
     _FLOW_POLICY_FIELD_NAMES,
+    _FLOW_RETENTION_FIELD_NAMES,
     _OPCODES,
     ProtocolCommand,
 )
@@ -57,6 +59,8 @@ from ferricstore.protocol_flow_payloads import (
 
 
 def _build_flow_protocol_command(name: str, args: tuple[Any, ...]) -> ProtocolCommand:
+    if name == "FLOW.POLICY.SET" and _policy_needs_text(args):
+        return _command_exec_protocol_command(name, _policy_text_args(args))
     command = _build_native_flow_protocol_command(name, args)
     payload = command.payload
     if isinstance(payload, dict) and (
@@ -454,6 +458,56 @@ def _build_native_flow_protocol_command(name: str, args: tuple[Any, ...]) -> Pro
     raise InvalidCommandError(f"FerricStore protocol transport does not support command {name}")
 
 
+def _policy_needs_text(args: tuple[Any, ...]) -> bool:
+    """Say whether a policy holds what the map form of the command cannot carry.
+
+    Servers drop the retention of a type from the map without an error. ``GOVERNANCE`` is the
+    other way round: only the map form has it.
+    """
+    in_state = text_only = governance = False
+    for idx in range(1, len(args), 2):
+        token = _command_token(args[idx])
+        if token == "STATE":
+            in_state = True
+        elif token == "GOVERNANCE":
+            governance = True
+        elif token == "INDEXED_STATE_META" or (
+            not in_state and token in _FLOW_RETENTION_FIELD_NAMES
+        ):
+            text_only = True
+    if text_only and governance:
+        raise InvalidCommandError(
+            "FLOW.POLICY.SET: set GOVERNANCE of a state and the retention or INDEXED_STATE_META "
+            "of the type in two calls; no server takes them together"
+        )
+    return text_only
+
+
+def _policy_text_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
+    return tuple(_policy_text_arg(value) for value in args)
+
+
+def _policy_text_arg(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return json.dumps([_text(item) for item in value])
+    if isinstance(value, (str, bytes)):
+        return value
+    return str(value)
+
+
+def _policy_governance(value: Any) -> Mapping[str, Any]:
+    if isinstance(value, (str, bytes)):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    if not isinstance(value, Mapping):
+        raise InvalidCommandError("FLOW.POLICY.SET GOVERNANCE must be a map, or JSON text of one")
+    return value
+
+
 def _flow_policy_set_option_map(args: tuple[Any, ...]) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     states: dict[str, dict[str, Any]] = {}
@@ -489,6 +543,7 @@ def _flow_policy_option_map(args: tuple[Any, ...]) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     retry: dict[str, Any] = {}
     backoff: dict[str, Any] = {}
+    retention: dict[str, Any] = {}
     idx = 0
     while idx < len(args):
         token = _command_token(args[idx])
@@ -500,6 +555,15 @@ def _flow_policy_option_map(args: tuple[Any, ...]) -> dict[str, Any]:
                 retry["exhausted_to"] = value
             else:
                 backoff[_FLOW_RETRY_BACKOFF_FIELD_NAMES[token]] = value
+            idx += 2
+            continue
+
+        if token in _FLOW_RETENTION_FIELD_NAMES:
+            retention[_FLOW_RETENTION_FIELD_NAMES[token]] = value
+            idx += 2
+            continue
+        if token == "GOVERNANCE":
+            payload["governance"] = _policy_governance(value)
             idx += 2
             continue
 
@@ -515,6 +579,8 @@ def _flow_policy_option_map(args: tuple[Any, ...]) -> dict[str, Any]:
         retry["backoff"] = backoff
     if retry:
         payload["retry"] = retry
+    if retention:
+        payload["retention"] = retention
     return payload
 
 

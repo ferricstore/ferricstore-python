@@ -12,6 +12,7 @@ from ferricstore.client_helpers import (
     _append,
     _append_attributes,
     _append_bool,
+    _append_payload_return,
     _append_value_return,
     _normalize_admin_response,
     _parse_kv_response,
@@ -64,6 +65,8 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         partition_key: str | bytes | None = None,
         values: builtins.list[str] | None = None,
         value_max_bytes: int | None = None,
+        payload: bool = False,
+        payload_max_bytes: int | None = None,
     ) -> FlowRecord | None:
         """Read one Flow by its id: its state, named values, attributes and family.
 
@@ -76,24 +79,33 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             values: Names of the named values to return with it.
             value_max_bytes: Sent to the server, but no server release acts on it yet:
                 named values come whole.
+            payload: ``True`` adds the payload, the result and the error, run through the
+                client's codec. Without it those three are ``None``.
+            payload_max_bytes: Leave out a payload, result or error larger than this many
+                bytes; ``flow.payload_omitted`` and its siblings say so. 64 KiB, the most,
+                when left out.
 
         Returns:
             The Flow, or ``None`` when there is no such Flow in this partition.
-            ``flow.raw`` has everything the server sent, also what has no field of its own,
-            such as ``b"attempts"`` and ``b"created_at_ms"``. The payload and the result are
-            not part of it: a claim returns the payload, and
-            ``value_mget([flow.raw[b"result_ref"]])`` the result.
+            ``flow.raw`` has everything the server sent, also what has no field of its own.
 
         Example:
             >>> await client.create("order-1", type="order", values={"address": "Oslo"})
             b'OK'
             >>> flow = await client.get("order-1", values=["address"])
-            >>> flow.state, flow.values, flow.raw[b"attempts"]
+            >>> flow.state, flow.values, flow.attempts
             ('queued', {'address': b'Oslo'}, 0)
+
+            Show the customer what went wrong::
+
+                flow = await client.get("order-1", payload=True)
+                if flow.state == "failed":
+                    print("We could not send it:", flow.error)
         """
         args: builtins.list[Any] = ["FLOW.GET", id]
         _append(args, "PARTITION", partition_key)
         _append_value_return(args, values=values, value_max_bytes=value_max_bytes)
+        _append_payload_return(args, payload=payload, payload_max_bytes=payload_max_bytes)
         value = await self.executor.execute_command(*args)
         if value is None:
             return None
@@ -520,8 +532,8 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         """List the indexed attributes of a type, and how many Flows have each.
 
         Use it to fill the filter menu of a dashboard. Only attributes that the type's
-        policy indexes are listed. ``install_policy`` cannot set those; send
-        ``FLOW.POLICY.SET`` once, as in the example.
+        policy indexes are listed: name them once with
+        ``install_policy(indexed_attributes=...)``.
 
         Args:
             type: The type of Flow.
@@ -536,9 +548,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             A list of ``{"name": ..., "count": ...}``, the most used first.
 
         Example:
-            >>> policy = await client.command(
-            ...     "FLOW.POLICY.SET", "ticket", "INDEXED_ATTRIBUTES", ["region", "plan"]
-            ... )
+            >>> policy = await client.install_policy("ticket", indexed_attributes=["region", "plan"])
             >>> await client.create("ticket-1", type="ticket", attributes={"region": "eu"})
             b'OK'
             >>> await client.attributes("ticket") == [{"name": "region", "count": 1}]
@@ -583,9 +593,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             A list of ``{"value": ..., "count": ...}``, the most used first.
 
         Example:
-            >>> policy = await client.command(
-            ...     "FLOW.POLICY.SET", "ticket", "INDEXED_ATTRIBUTES", ["region"]
-            ... )
+            >>> policy = await client.install_policy("ticket", indexed_attributes=["region"])
             >>> for number, region in enumerate(["eu", "eu", "us"]):
             ...     made = await client.create(
             ...         f"ticket-{number}", type="ticket", attributes={"region": region}
@@ -746,8 +754,9 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -794,8 +803,9 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -848,8 +858,9 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -930,7 +941,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             count: At most this many, 1 to 100. 100 when left out.
             older_than_ms: Only Flows whose lease ran out more than this many milliseconds
                 ago.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:

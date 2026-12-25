@@ -8,7 +8,7 @@ still sends for it is refused.
 from __future__ import annotations
 
 import builtins
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ferricstore.client_helpers import (
@@ -20,7 +20,7 @@ from ferricstore.client_helpers import (
 )
 from ferricstore.config_validation import validate_release_reason
 from ferricstore.errors import FlowNotFoundError, FlowWrongStateError, StaleLeaseError
-from ferricstore.types import ClaimedFlow
+from ferricstore.types import ClaimedFlow, FencedItem
 from ferricstore.worker_core import expand_many_result, many_item_error
 
 _LEASE_GONE = (StaleLeaseError, FlowNotFoundError, FlowWrongStateError)
@@ -43,9 +43,8 @@ def release_command_args(
         lease_token,
         "FENCING",
         fencing_token,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     _append(args, "RUN_AT", run_at_ms)
     _append(args, "REASON", validate_release_reason(reason))
@@ -54,7 +53,7 @@ def release_command_args(
 
 def release_many_args(
     partition_key: str | bytes | None,
-    items: builtins.list[ClaimedFlow],
+    items: Sequence[ClaimedFlow | FencedItem],
     *,
     run_at_ms: int | None = None,
     reason: str | None = None,

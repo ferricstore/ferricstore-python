@@ -102,7 +102,7 @@ def test_decode_complete_and_claim_partial_item_errors_and_service_errors() -> N
     decoded = _try_fast_complete_and_claim(body, 0, DecodeBudget(10_000))
     assert decoded is not None
     complete_val, claim_val = decoded
-    assert complete_val == [b"ok", [b"error", b"ERR stale lease"]]
+    assert complete_val == [b"OK", [b"error", b"ERR stale lease"]]
     assert claim_val == [[b"job-2", b"p1", b"w1:2:1", 3]]
 
     # Complete all-ok + claim service error.

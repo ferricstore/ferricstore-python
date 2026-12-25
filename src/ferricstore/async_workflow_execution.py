@@ -11,12 +11,11 @@ from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_queue_runtime import AsyncErrorMode, AsyncFlowJob, AsyncWorkflowHandler
 from ferricstore.async_workflow_context import AsyncWorkflowContext
 from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
-from ferricstore.batch_core import BatchValueMatcher, run_async_fanout
-from ferricstore.errors import FerricStoreError
+from ferricstore.batch_core import run_async_fanout
 from ferricstore.lifecycle_core import raise_primary_with_cleanup
-from ferricstore.mutation_core import JobMutation, MutationBatchPlan
+from ferricstore.mutation_core import JobMutation
 from ferricstore.types import BudgetPolicy, ClaimedFlow, FencedItem, FlowStateMode
-from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_core import add_counts, validate_many_result
 from ferricstore.worker_drain import (
     HeldJobs,
     WorkerDrain,
@@ -24,8 +23,9 @@ from ferricstore.worker_drain import (
     release_held_async,
     release_settled_on_error_async,
 )
+from ferricstore.worker_recovery import Settlement, concerns_one_batch, from_handler
+from ferricstore.worker_settle import run_steps_async, settle_workflow_batch
 from ferricstore.workflow_applied import AppliedWorkflowStep, parked_step
-from ferricstore.workflow_mutations import complete_mutation_options
 from ferricstore.workflow_types import Complete, Fail, Release, Retry, Transition, fail, retry
 
 
@@ -62,25 +62,20 @@ class AsyncWorkflowExecutionHost(Protocol):
     def _uniform_partition_key(self, jobs: list[ClaimedFlow]) -> str | bytes | None: ...
 
 
-async def handle_claimed_batch(
-    self: AsyncWorkflowExecutionHost, state_name: str, jobs: Sequence[AsyncFlowJob]
-) -> int:
-    if not jobs:
-        return 0
-
+async def _run_held(self: AsyncWorkflowExecutionHost, held: HeldJobs) -> None:
+    """Run the handler of the batch's state for each of its Flows."""
+    state_name = held.state_name
     handler = self.handlers.get(state_name)
     if handler is None:
         raise ValueError(f"no handler for workflow state: {state_name!r}")
 
     on_error = self.error_modes.get(state_name, self.on_error)
-    held = jobs if isinstance(jobs, HeldJobs) else None
 
     async def run_one(
         job: AsyncFlowJob,
     ) -> Transition | Complete | Retry | Fail | Release | AppliedWorkflowStep:
         ctx = AsyncWorkflowContext(cast(Any, self), job, state_name)
-        if held is not None:
-            held.follow(job, ctx)
+        held.follow(job, ctx)
         budget = None
         try:
             budget = ctx._state_budget(self.budget_policies.get(state_name))
@@ -113,6 +108,7 @@ async def handle_claimed_batch(
                     ctx._applied_step.uncertain,
                 )
             if on_error == "raise":
+                from_handler(exc)
                 raise exc
             value = fail(error=str(exc)) if on_error == "fail" else retry(error=str(exc))
             return self._merge_governance_attributes(value, ctx._governance_attributes)
@@ -129,202 +125,111 @@ async def handle_claimed_batch(
             )
         return self._merge_governance_attributes(value, ctx._governance_attributes)
 
-    if held is not None:
-        await run_async_fanout(
-            range(len(held)),
-            lambda index: held.run(index, run_one),
-            concurrent=True,
-            max_concurrency=self.concurrency,
-            stop_on_error=on_error == "raise",
-        )
-        settled = held.settle()
-        if settled is None:
-            return 0
-        jobs, outcomes = finished_jobs(held)
-    else:
-        outcomes = await run_async_fanout(
-            jobs,
-            run_one,
-            concurrent=True,
-            max_concurrency=self.concurrency,
-            stop_on_error=on_error == "raise",
-        )
-    return await apply_outcomes(self, state_name, jobs, outcomes)
+    await run_async_fanout(
+        range(len(held)),
+        lambda index: held.run(index, run_one),
+        concurrent=True,
+        max_concurrency=self.concurrency,
+        stop_on_error=on_error == "raise",
+    )
 
 
-async def apply_outcomes(
-    self: AsyncWorkflowExecutionHost,
-    state_name: str,
-    jobs: Sequence[AsyncFlowJob],
-    outcomes: Sequence[Any],
-    *,
-    on_applied: Callable[[int], None] | None = None,
+async def handle_claimed_batch(
+    self: AsyncWorkflowExecutionHost, state_name: str, jobs: Sequence[AsyncFlowJob]
 ) -> int:
-    """Apply what the handlers answered, one outcome a job."""
+    """Handle claimed Flows of one state, and give how many the server took."""
     if not jobs:
         return 0
+    drain = WorkerDrain()
+    held = drain.hold(jobs, state_name)
+    return (await handle_held_batch(self, drain, held, worker=state_name)).applied
 
-    if any(isinstance(outcome, AppliedWorkflowStep) for outcome in outcomes):
-        applied = 0
-        for job, outcome in zip(jobs, outcomes, strict=True):
-            if isinstance(outcome, AppliedWorkflowStep):
-                if outcome.error is not None:
-                    continue
-                if outcome.parked:
-                    applied += 1
-                    if on_applied is not None:
-                        on_applied(1)
-                    continue
-                if not outcome.has_continuation:
-                    raise FerricStoreError("applied workflow step lost its handler continuation")
-                if not isinstance(outcome.job, ClaimedFlow):
-                    raise FerricStoreError(
-                        "applied workflow step returned an invalid refreshed claim"
-                    )
-                await self._apply_uniform(
-                    state_name,
-                    [outcome.job],
-                    cast(Transition | Complete | Retry | Fail | Release, outcome.continuation),
-                )
-            else:
-                await self._apply_uniform(
-                    state_name,
-                    [cast(ClaimedFlow, job)],
-                    outcome,
-                )
-            applied += 1
-            if on_applied is not None:
-                on_applied(1)
-        for outcome in outcomes:
-            if isinstance(outcome, AppliedWorkflowStep) and outcome.error is not None:
-                raise outcome.error
-        return applied
 
-    normal_outcomes = cast(list[Transition | Complete | Retry | Fail | Release], outcomes)
-    first = normal_outcomes[0]
-    first_matcher = BatchValueMatcher(first)
-    if all(first_matcher.matches(outcome) for outcome in normal_outcomes):
-        await self._apply_uniform(state_name, cast(list[ClaimedFlow], jobs), first)
-        if on_applied is not None:
-            on_applied(len(jobs))
-        return len(jobs)
-
-    apply_job_mutations = getattr(self.client, "apply_job_mutations", None)
-    if callable(apply_job_mutations):
-        plan = MutationBatchPlan.build(
-            self._job_mutation(job, outcome)
-            for job, outcome in zip(jobs, normal_outcomes, strict=True)
+async def _settle_finished(
+    self: AsyncWorkflowExecutionHost, held: HeldJobs, settlement: Settlement
+) -> None:
+    jobs, outcomes = finished_jobs(held)
+    await run_steps_async(
+        settle_workflow_batch(
+            self.client,
+            jobs,
+            outcomes,
+            on_error=str(self.error_modes.get(held.state_name, self.on_error)),
+            uniform=lambda same, outcome: self._apply_uniform(held.state_name, list(same), outcome),
+            mutation=self._job_mutation,
+            settlement=settlement,
         )
-        response = apply_job_mutations(plan.mutations)
-        if inspect.isawaitable(response):
-            response = await response
-        validate_many_result(
-            response,
-            len(plan),
-            operation="Flow workflow mutation batch",
-        )
-        if on_applied is not None:
-            on_applied(len(plan))
-        return len(plan)
+    )
 
-    complete_job_mutations = getattr(self.client, "complete_job_mutations", None)
-    if callable(complete_job_mutations) and all(
-        isinstance(outcome, Complete) for outcome in normal_outcomes
-    ):
-        response = complete_job_mutations(
-            [
-                (
-                    cast(ClaimedFlow, job),
-                    complete_mutation_options(cast(Complete, outcome)),
-                )
-                for job, outcome in zip(jobs, normal_outcomes, strict=True)
-            ]
-        )
-        if inspect.isawaitable(response):
-            response = await response
-        validate_many_result(
-            response,
-            len(jobs),
-            operation="FLOW.COMPLETE batch",
-        )
-        if on_applied is not None:
-            on_applied(len(jobs))
-        return len(jobs)
 
-    for job, outcome in zip(jobs, normal_outcomes, strict=True):
-        await self._apply_uniform(state_name, [cast(ClaimedFlow, job)], outcome)
-        if on_applied is not None:
-            on_applied(1)
-    return len(jobs)
+def _settled(settlement: Settlement, released: int) -> AsyncWorkflowWorkerResult:
+    return AsyncWorkflowWorkerResult(
+        applied=settlement.taken, released=released, lost=settlement.lost
+    )
 
 
 async def handle_held_batch(
     self: AsyncWorkflowExecutionHost,
     drain: WorkerDrain,
     held: HeldJobs,
+    worker: str,
 ) -> AsyncWorkflowWorkerResult:
-    """Handle one held batch, and hand back jobs a drain kept from starting."""
+    """Handle a batch, and hand back what a drain kept from starting."""
+    settlement = Settlement(worker)
     try:
-        applied = await handle_claimed_batch(self, held.state_name, held)
+        await _run_held(self, held)
+        if held.settle() is not None:
+            await _settle_finished(self, held, settlement)
     except BaseException:
         await release_settled_on_error_async(self.client, drain, held)
         raise
     released = 0 if held.taken else await release_held_async(self.client, held.unfinished())
-    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+    settlement.raise_refusal()
+    return _settled(settlement, released)
 
 
 async def handle_held_batches(
     self: AsyncWorkflowExecutionHost,
     drain: WorkerDrain,
     batches: Sequence[HeldJobs],
+    worker: str,
 ) -> AsyncWorkflowWorkerResult:
-    """Handle grouped state batches, settling any remaining batches on error."""
-    applied = 0
-    released = 0
+    """Handle the batches of one claim, one state after the other."""
+    total = AsyncWorkflowWorkerResult()
+    refusal: Exception | None = None
     for index, held in enumerate(batches):
         try:
-            batch_result = await handle_held_batch(self, drain, held)
-            applied += batch_result.applied
-            released += batch_result.released
-        except BaseException:
+            total = add_counts(total, await handle_held_batch(self, drain, held, worker))
+        except BaseException as error:
+            if isinstance(error, Exception) and concerns_one_batch(error):
+                refusal = refusal or error
+                continue
             for remaining in batches[index:]:
                 await release_settled_on_error_async(
                     self.client, drain, remaining, only_if_unsettled=True
                 )
             raise
-    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+    if refusal is not None:
+        raise refusal
+    return total
 
 
 async def apply_taken_batch(
     self: AsyncWorkflowExecutionHost,
     held: HeldJobs,
-    *,
-    record: Callable[[int, int], None] | None = None,
-) -> AsyncWorkflowWorkerResult:
-    """Apply what a drain took from its handlers, and hand the rest back."""
-    jobs, outcomes = finished_jobs(held)
-    applied = 0
+    settlement: Settlement,
+    record: Callable[[AsyncWorkflowWorkerResult], None],
+) -> None:
+    """Settle what finished of a batch a drain took, and hand the rest back."""
     released = 0
-
-    def add_applied(count: int) -> None:
-        nonlocal applied
-        applied += count
-
     try:
-        await apply_outcomes(
-            self,
-            held.state_name,
-            jobs,
-            outcomes,
-            on_applied=add_applied,
-        )
-    finally:
         try:
-            released = await release_held_async(self.client, held.unfinished())
+            await _settle_finished(self, held, settlement)
         finally:
-            if record is not None:
-                record(applied, released)
-    return AsyncWorkflowWorkerResult(applied=applied, released=released)
+            released = await release_held_async(self.client, held.unfinished())
+    finally:
+        record(_settled(settlement, released))
+    settlement.raise_refusal()
 
 
 async def apply_uniform(
@@ -450,7 +355,6 @@ async def apply_uniform(
 
 __all__ = [
     "AsyncWorkflowExecutionHost",
-    "apply_outcomes",
     "apply_taken_batch",
     "apply_uniform",
     "handle_claimed_batch",

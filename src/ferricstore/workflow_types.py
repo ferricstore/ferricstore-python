@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 if TYPE_CHECKING:
     from ferricstore.async_client_core import AsyncFlowClient
@@ -70,8 +70,8 @@ class StateConfig:
         name: The state.
         mode: ``"fifo"`` works the Flows of a partition one after the other,
             ``"parallel"`` at the same time. Sent with ``install_policy``.
-        lease_ms: How long a worker holds a Flow of this state, in milliseconds.
-            Choose longer than the handler usually takes.
+        lease_ms: How long a worker holds a Flow of this state, in milliseconds. The
+            ``worker_config`` decides when left out, else 30 seconds.
         claim_payload: Whether the handler gets the payload.
         claim_record: Whether the handler gets the whole :class:`FlowRecord`. ``False``
             gives a :class:`ClaimedFlow`, which has less in it and costs less.
@@ -94,7 +94,7 @@ class StateConfig:
 
     name: str
     mode: str | None = None
-    lease_ms: int = 30_000
+    lease_ms: int | None = None
     claim_payload: bool = True
     claim_record: bool = True
     claim_values: builtins.list[str] | None = None
@@ -116,6 +116,8 @@ class WorkflowWorkerResult:
         claim_calls: How many times it asked for work.
         empty_claims: How many of those found nothing.
         released: How many Flows it gave back unworked, for example in ``drain``.
+        lost: How many it no longer held when their handler was done, so the server kept
+            nothing of the answer. The lease ran out, or someone cancelled the Flow.
 
     Example:
         >>> from ferricstore import WorkflowClient
@@ -136,6 +138,7 @@ class WorkflowWorkerResult:
     claim_calls: int = 0
     empty_claims: int = 0
     released: int = 0
+    lost: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,8 +309,10 @@ del _pickle_type
 
 #: What a handler returns to say what comes next.
 Outcome = Transition | Complete | Retry | Fail | Release
-#: A function that handles one Flow in one state.
-Handler = Callable[[Any], Outcome]
+#: A function that handles one Flow in one state. It takes the context and returns an
+#: :data:`Outcome`, or a plain value, which completes the Flow.
+Handler = Callable[..., Any]
+_HandlerT = TypeVar("_HandlerT", bound=Handler)
 
 
 def transition(
@@ -392,8 +397,8 @@ def complete(
     A plain value, ``None`` too, means the same as ``complete(result=value)``.
 
     Args:
-        result: What came out. Read it later with ``child_results``, or from the Flow's
-            ``raw[b"result_ref"]`` with ``value_mget``.
+        result: What came out. Read it later with ``client.get(id, payload=True).result``, or
+            in a parent with ``child_results``.
         payload: A new payload. The old one stays when left out.
         ttl_ms: How long to keep the Flow from now, in milliseconds. The type's
             retention decides when left out.
@@ -602,7 +607,7 @@ def state(
     name: str,
     *,
     mode: FlowStateMode | str | None = None,
-    lease_ms: int = 30_000,
+    lease_ms: int | None = None,
     claim_payload: bool = True,
     claim_record: bool = True,
     claim_values: builtins.list[str] | None = None,
@@ -613,7 +618,7 @@ def state(
     retry: RetryPolicy | None = None,
     return_record: bool = False,
     budget: BudgetPolicy | None = None,
-) -> Callable[[Handler], Handler]:
+) -> Callable[[_HandlerT], _HandlerT]:
     """Mark a method of a :class:`Workflow` class as the handler of a state.
 
     For a workflow made with ``client.workflow(...)`` use ``@workflow.state(...)``
@@ -624,9 +629,9 @@ def state(
         mode: ``"fifo"`` works the Flows of a partition one after the other, for example
             the events of one customer. ``"parallel"`` is the default. The server gets
             it with ``install_policy``.
-        lease_ms: How long a worker holds a Flow, in milliseconds. Choose longer than
-            the handler usually takes: when it runs out, another worker starts the same
-            work.
+        lease_ms: How long a worker holds a Flow, in milliseconds. It renews the lease
+            while the handler runs, so this is how soon another worker takes over after a
+            crash. The ``worker_config`` decides when left out, else 30 seconds.
         claim_payload: ``False`` leaves the payload out, when the handler does not need
             it.
         claim_record: ``False`` gives the handler a :class:`ClaimedFlow` instead of the
@@ -687,7 +692,7 @@ def state(
     resolved_retry_policy = retry_policy if retry_policy is not None else retry
     resolved_mode = normalize_flow_state_mode(mode)
 
-    def decorate(fn: Handler) -> Handler:
+    def decorate(fn: _HandlerT) -> _HandlerT:
         cast(Any, fn).__ferric_state__ = StateConfig(
             name=name,
             mode=resolved_mode,

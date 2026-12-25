@@ -69,7 +69,8 @@ order-1 running
 
 The worker must finish the Flow, move it, or extend the lease in time. If it does
 not, because it crashed or lost its network, the Flow is due again and another
-worker takes it. Nobody has to notice the crash.
+worker takes it. Nobody has to notice the crash. The SDK's workers extend it by
+themselves for as long as your handler runs.
 
 Two values prove that you hold a Flow, and go with every change:
 
@@ -133,7 +134,7 @@ one priority those that are due longest:
 client.create("mail-news", type="email", payload="December news")
 client.create("mail-password", type="email", payload="Reset your password", priority=2)
 
-[first] = client.claim_flows("email", worker="mailer-1", limit=1, priority=None, block_ms=1_000)
+[first] = client.claim_flows("email", worker="mailer-1", limit=1, block_ms=1_000)
 print(first.id)
 ```
 

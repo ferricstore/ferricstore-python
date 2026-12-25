@@ -11,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
 from urllib.parse import urlparse
 
+from ferricstore.claim_limits import limit_is_full
 from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
 from ferricstore.client_core import FlowClient
 from ferricstore.client_ownership import resolve_sync_client_pair
@@ -20,6 +21,7 @@ from ferricstore.config_validation import (
     validate_partition_key_sequence,
     validate_positive_int,
 )
+from ferricstore.errors import FerricStoreError
 from ferricstore.legacy_worker import Worker as Worker
 from ferricstore.lifecycle_core import (
     SyncCloseTaskRegistry,
@@ -57,8 +59,11 @@ from ferricstore.worker_core import (
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S, WorkerDrain
 from ferricstore.worker_execution import close_queue_worker, drain_claim_plan, drain_queue_worker
+from ferricstore.worker_lease import LeaseKeeper, keeps_leases
 from ferricstore.worker_models import QueueFlowWorkerResult as QueueFlowWorkerResult
+from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
+from ferricstore.worker_settle import completed_or_lost
 
 #: What a worker does when a handler raises: an ``ExceptionPolicy`` or its name.
 ErrorMode = ExceptionPolicy | str
@@ -70,6 +75,7 @@ QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "claim_connections",
         "batch_size",
         "lease_ms",
+        "lease_renewal",
         "priority",
         "reclaim_expired",
         "reclaim_ratio",
@@ -153,7 +159,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         concurrency: int = 1,
         batch_size: int = 10,
         lease_ms: int = 30_000,
-        priority: int | None = 0,
+        lease_renewal: bool = True,
+        priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
@@ -194,11 +201,13 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             states: Several states to claim from. Give this or ``state``.
             concurrency: How many threads run the handler.
             batch_size: How many Flows to claim at once.
-            lease_ms: How long the worker holds a claimed Flow, in milliseconds. Choose
-                longer than a whole batch takes, or call ``extend_lease`` in the handler:
-                when it runs out, another worker starts the same work.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
+            lease_ms: How long the worker holds a claimed Flow, in milliseconds. The worker
+                renews it until the handler is done, so this is how long the work of a
+                crashed worker waits for another one.
+            lease_renewal: ``False`` does not renew: another worker starts the same work when
+                a handler takes longer than ``lease_ms``.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when left
+                out.
             reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
                 worker.
             reclaim_ratio: How much of a claim goes to those first, in percent.
@@ -229,7 +238,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             claim_drain_batches: How many batches to take from the same partitions before
                 the worker moves on to the next ones.
             claim_prefetch: How many claims to have waiting at the server while handlers
-                run. Needs ``block_ms``. Their leases run while they wait.
+                run. Needs ``block_ms``.
             protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
                 server only; with ferricstore2 use ``block_ms`` or a push subscription.
             scan_before_blocking: ``True`` asks each of ``partition_keys`` once before it
@@ -237,7 +246,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             complete_async_depth: Finish up to this many batches in the background, while
                 the next handlers run. ``0`` waits for each.
             fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
-                request. Only without payloads and named values, and when no handler failed.
+                request. It needs ``claim_payload=False``, no ``claim_values`` and
+                ``claim_drain_batches`` of 2 or more; a batch in which a handler failed is
+                finished on its own.
             completion_clients: Clients to spread the finishing calls over.
             claim_client: Another client, or an address, for the claims, so that a claim that
                 waits does not hold up the rest.
@@ -266,6 +277,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             empty_claim_cooldown_s=empty_claim_cooldown_s,
             partial_claim_cooldown_s=partial_claim_cooldown_s,
             lease_ms=lease_ms,
+            lease_renewal=lease_renewal,
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
@@ -322,6 +334,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             self.concurrency = runtime_config.concurrency
             self.batch_size = runtime_config.batch_size
             self.lease_ms = runtime_config.lease_ms
+            self.lease_renewal = runtime_config.lease_renewal
             self.priority = runtime_config.priority
             self.reclaim_expired = runtime_config.reclaim_expired
             self.reclaim_ratio = runtime_config.reclaim_ratio
@@ -382,6 +395,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._pending_claim_drain_resource = object()
         self._pending_claim_drain_required = False
         self._drain = WorkerDrain()
+        if keeps_leases(self.client, self.lease_renewal):
+            self._drain.keeper = LeaseKeeper(self.client, self._drain, lambda _state: self.lease_ms)
         self._totals = QueueFlowWorkerResult()
         self._executor = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
         if self._executor is not None:
@@ -424,10 +439,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -451,10 +466,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -476,10 +491,10 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function. It gets a list of Flows.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -641,13 +656,21 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
 
         self._run_gate.synchronized(enter_loop)
         idle = WorkerIdleScheduler(self.idle_sleep_s, self.max_idle_sleep_s)
+        pauses = ServerPauses(self.worker)
         try:
             while self._running and not self._stop_event.is_set():
-                result = (
-                    self.run_batch_once(cast(FlowBatchHandler, handler))
-                    if batch_handler
-                    else self.run_once(cast(FlowHandler, handler))
-                )
+                try:
+                    result = (
+                        self.run_batch_once(cast(FlowBatchHandler, handler))
+                        if batch_handler
+                        else self.run_once(cast(FlowHandler, handler))
+                    )
+                except Exception as error:
+                    if self._stop_event.is_set():
+                        raise
+                    self._stop_event.wait(pauses.after(error))
+                    continue
+                pauses.reached()
                 self._totals = self._merge_results(self._totals, result)
                 if result.claimed == 0:
                     delay = idle.after_batch(0)
@@ -1097,6 +1120,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             or result.retried > 0
             or result.failed > 0
             or result.released > 0
+            or result.lost > 0
         )
 
     def _drain_claim_plan(
@@ -1177,24 +1201,29 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         limit: int,
         block_ms: int | None,
     ) -> Future[list[FlowJob]] | None:
-        submitted = self.claim_client.submit_complete_flows_and_claim_flows(
-            cast(list[ClaimedFlow], handled.jobs),
-            result=handled.first_result,
-            independent=self.complete_independent,
-            type=self.type,
-            state=self.state,
-            states=self.states,
-            worker=self.worker,
-            partition_key=claim_partition_key,
-            partition_keys=claim_partition_keys,
-            lease_ms=self.lease_ms,
-            limit=limit,
-            priority=self.priority,
-            block_ms=block_ms,
-            reclaim_expired=self.reclaim_expired,
-            reclaim_ratio=self.reclaim_ratio,
-            **self._claim_preference_options(claim_partition_key, claim_partition_keys),
-        )
+        try:
+            submitted = self.claim_client.submit_complete_flows_and_claim_flows(
+                cast(list[ClaimedFlow], handled.jobs),
+                result=handled.first_result,
+                independent=self.complete_independent,
+                type=self.type,
+                state=self.state,
+                states=self.states,
+                worker=self.worker,
+                partition_key=claim_partition_key,
+                partition_keys=claim_partition_keys,
+                lease_ms=self.lease_ms,
+                limit=limit,
+                priority=self.priority,
+                block_ms=block_ms,
+                reclaim_expired=self.reclaim_expired,
+                reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
+            )
+        except Exception as error:
+            if not is_local_failure(error):
+                raise
+            submitted = None
         if submitted is None:
             return None
 
@@ -1205,7 +1234,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             if completion_result.cancelled():
                 return
             try:
-                value = QueueFlowWorkerResult(completed=source.result())
+                value = completed_or_lost(self.worker, source.result, len(handled.jobs))
             except BaseException as exc:
                 try_set_future_exception(completion_result, exc)
             else:
@@ -1223,28 +1252,49 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         claim_partition_keys: list[str | bytes] | None,
         limit: int,
         block_ms: int | None,
-    ) -> list[FlowJob]:
-        return cast(
-            list[FlowJob],
-            self.client.complete_flows_and_claim_flows(
-                cast(list[ClaimedFlow], handled.jobs),
-                result=handled.first_result,
-                independent=self.complete_independent,
-                type=self.type,
-                state=self.state,
-                states=self.states,
-                worker=self.worker,
-                partition_key=claim_partition_key,
-                partition_keys=claim_partition_keys,
-                lease_ms=self.lease_ms,
-                limit=limit,
-                priority=self.priority,
-                block_ms=block_ms,
-                reclaim_expired=self.reclaim_expired,
-                reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
-            ),
-        )
+    ) -> tuple[list[FlowJob], QueueFlowWorkerResult]:
+        jobs: list[FlowJob] = []
+
+        def completed() -> int:
+            try:
+                claimed = self.client.complete_flows_and_claim_flows(
+                    cast(list[ClaimedFlow], handled.jobs),
+                    result=handled.first_result,
+                    independent=self.complete_independent,
+                    type=self.type,
+                    state=self.state,
+                    states=self.states,
+                    worker=self.worker,
+                    partition_key=claim_partition_key,
+                    partition_keys=claim_partition_keys,
+                    lease_ms=self.lease_ms,
+                    limit=limit,
+                    priority=self.priority,
+                    block_ms=block_ms,
+                    reclaim_expired=self.reclaim_expired,
+                    reclaim_ratio=self.reclaim_ratio,
+                    **self._claim_preference_options(claim_partition_key, claim_partition_keys),
+                )
+            except FerricStoreError as error:
+                if limit_is_full(error):
+                    return len(handled.jobs)
+                jobs.extend(error.claimed or [])
+                raise
+            jobs.extend(claimed)
+            return len(handled.jobs)
+
+        try:
+            return jobs, completed_or_lost(self.worker, completed, len(handled.jobs))
+        except Exception as error:
+            if is_local_failure(error):
+                return [], self._finish_batch(handled, self.client)
+            if not jobs:
+                raise
+            # The new claims have their turn before the refusal ends the worker.
+            refusal: Future[QueueFlowWorkerResult] = Future()
+            refusal.set_exception(error)
+            self._pending_completions.append(refusal)
+            return jobs, QueueFlowWorkerResult()
 
     def _finish_handled_batch(
         self,

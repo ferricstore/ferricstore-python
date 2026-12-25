@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any
 
-from ferricstore.command_grammar import command_token, parse_stream_read
+from ferricstore.command_grammar import command_token
+from ferricstore.command_waits import WAITING_COMMANDS, server_wait_s, timeout_with_wait
 from ferricstore.errors import InvalidCommandError
-from ferricstore.flow_options import FlowOptionPlan
 
 HTTP_UNSUPPORTED_COMMANDS = frozenset(
     {
@@ -60,30 +59,6 @@ HTTP_UNSUPPORTED_COMMANDS = frozenset(
 )
 
 _MAX_COMMAND_EXEC_DEPTH = 8
-_HTTP_BLOCKING_COMMANDS = frozenset(
-    {
-        "BLPOP",
-        "BRPOP",
-        "BLMOVE",
-        "BRPOPLPUSH",
-        "BZPOPMIN",
-        "BZPOPMAX",
-        "BLMPOP",
-        "BZMPOP",
-        "XREAD",
-        "XREADGROUP",
-        "WAIT",
-        "WAITAOF",
-        "FLOW.CLAIM_DUE",
-        "FLOW.SCHEDULE.FIRE_DUE",
-    }
-)
-
-
-@dataclass(frozen=True, slots=True)
-class HttpCommandBudget:
-    extension: float = 0
-    disable_default: bool = False
 
 
 def command_values(command: Sequence[Any], index: int) -> list[Any]:
@@ -137,96 +112,25 @@ def effective_command_values(values: Sequence[Any], index: int) -> list[Any]:
 
 def is_blocking_command(command: Sequence[Any]) -> bool:
     values = effective_command_values(command_values(command, 0), 0)
-    if command_name(values[0], 0).upper() in _HTTP_BLOCKING_COMMANDS:
-        return True
-    budget = blocking_command_budget(command)
-    return budget.disable_default or budget.extension > 0
+    return command_name(values[0], 0).upper() in WAITING_COMMANDS
 
 
 def effective_timeout(
     commands: Sequence[Sequence[Any]],
     base_timeout: float | None,
 ) -> float | None:
-    extension = 0.0
+    wait_s = 0.0
     for command in commands:
-        budget = blocking_command_budget(command)
-        if budget.disable_default:
+        values = effective_command_values(command_values(command, 0), 0)
+        command_wait_s = server_wait_s(command_name(values[0], 0).upper(), values[1:])
+        if math.isinf(command_wait_s):
             return None
-        extension = min(extension + budget.extension, threading.TIMEOUT_MAX)
-    if base_timeout is None:
-        return None
-    effective = base_timeout + extension
-    if not math.isfinite(effective):
-        return threading.TIMEOUT_MAX
-    return min(effective, threading.TIMEOUT_MAX)
-
-
-def blocking_command_budget(command: Sequence[Any]) -> HttpCommandBudget:
-    values = effective_command_values(command_values(command, 0), 0)
-    name = command_name(values[0], 0).upper()
-    args = values[1:]
-    candidate: Any = None
-    unit = 0.0
-
-    if name in {"BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BZPOPMIN", "BZPOPMAX"}:
-        if args:
-            candidate, unit = args[-1], 1.0
-    elif name in {"BLMPOP", "BZMPOP"}:
-        if args:
-            candidate, unit = args[0], 1.0
-    elif name in {"XREAD", "XREADGROUP"}:
-        parsed = parse_stream_read(args, read_group=name == "XREADGROUP")
-        if parsed.valid and parsed.block is not None:
-            candidate, unit = parsed.block, 0.001
-    elif name in {"WAIT", "WAITAOF"}:
-        if args:
-            candidate, unit = args[-1], 0.001
-    elif name in {"FLOW.CLAIM_DUE", "FLOW.SCHEDULE.FIRE_DUE"}:
-        plan = FlowOptionPlan(args)
-        option_index = 1 if name == "FLOW.CLAIM_DUE" else 0
-        while option_index < len(args):
-            width = plan.option_width(option_index)
-            if width is None:
-                break
-            if command_token(args[option_index]) == "BLOCK" and width == 2:
-                candidate, unit = args[option_index + 1], 0.001
-                break
-            option_index += width
-
-    duration = _blocking_duration(candidate, unit)
-    if duration is None:
-        return HttpCommandBudget()
-    if duration == 0:
-        if name == "FLOW.CLAIM_DUE":
-            return HttpCommandBudget()
-        return HttpCommandBudget(disable_default=True)
-    if not math.isfinite(duration):
-        return HttpCommandBudget(disable_default=True)
-    return HttpCommandBudget(extension=duration)
-
-
-def _blocking_duration(value: Any, unit: float) -> float | None:
-    if value is None or unit == 0 or isinstance(value, bool):
-        return None
-    if isinstance(value, (bytes, bytearray)):
-        try:
-            value = bytes(value).decode("ascii")
-        except UnicodeDecodeError:
-            return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number) or number < 0:
-        return None
-    return number * unit
+        wait_s = min(wait_s + command_wait_s, threading.TIMEOUT_MAX)
+    return timeout_with_wait(base_timeout, wait_s)
 
 
 __all__ = [
     "HTTP_UNSUPPORTED_COMMANDS",
-    "blocking_command_budget",
     "command_name",
     "command_values",
     "effective_command_values",

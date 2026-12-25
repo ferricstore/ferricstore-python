@@ -758,9 +758,8 @@ class ProtocolAdapterPool:
 
         Use it when different parts of your program wait for different answers.
 
-        The commands usually travel as one request. When the server refuses one of them, every
-        future of that request raises the error, although the others were carried out: look before
-        you send them again. To learn the fate of each, call ``submit_command`` for each.
+        The commands usually travel as one request. Each future has the answer to its own
+        command: when the server refuses one, only that future raises.
 
         Args:
             commands: The commands, each a tuple of its name and arguments.

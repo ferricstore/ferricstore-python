@@ -9,7 +9,7 @@ from typing import Any
 from ferricstore.protocol_commands import build_protocol_command
 from ferricstore.protocol_constants import ProtocolCommand
 from ferricstore.protocol_pipeline_codec import (
-    _blocks_forever,
+    _command_wait_s,
     _expected_command_collection_items,
 )
 
@@ -21,7 +21,7 @@ class PreparedCommand:
     args: tuple[Any, ...]
     command: ProtocolCommand
     expected_collection_items: int | None
-    blocks_forever: bool
+    wait_s: float
 
 
 def prepare_protocol_command(
@@ -33,7 +33,7 @@ def prepare_protocol_command(
         args=args,
         command=builder(*args),
         expected_collection_items=_expected_command_collection_items(args),
-        blocks_forever=_blocks_forever(args),
+        wait_s=_command_wait_s(args),
     )
 
 

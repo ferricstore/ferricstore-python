@@ -40,6 +40,7 @@ from ferricstore.workflow_types import (
     FLOW_MANY_BATCH_LIMIT as FLOW_MANY_BATCH_LIMIT,
 )
 from ferricstore.workflow_types import WorkflowHost
+from ferricstore.workflow_values import left_out, references
 
 if TYPE_CHECKING:
     from ferricstore.client_core import FlowClient
@@ -62,6 +63,7 @@ _CURRENT_PARTITION = object()
 WORKFLOW_WORKER_CONFIG_KEYS = frozenset(
     {
         "batch_size",
+        "lease_renewal",
         "priority",
         "reclaim_expired",
         "reclaim_ratio",
@@ -116,6 +118,9 @@ class WorkflowFlowCommands:
             return self._ctx.partition_key
         return cast(str | bytes | None, partition_key)
 
+    def _claimed_state(self) -> str:
+        return self._ctx.run_state or self._ctx.state_name
+
     def _type(self, type: str | None) -> str:
         return self._ctx.workflow.type if type is None else type
 
@@ -131,6 +136,7 @@ class WorkflowFlowCommands:
         id: str | None = None,
         *,
         partition_key: str | bytes | object | None = _CURRENT_PARTITION,
+        **kwargs: Any,
     ) -> FlowRecord | None:
         """Read this Flow as the server has it now, or another one.
 
@@ -138,6 +144,7 @@ class WorkflowFlowCommands:
             id: Another Flow's id. This Flow when left out.
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
                 a Flow created without one.
+            **kwargs: Anything else ``FlowClient.get`` takes, such as ``payload=True``.
 
         Returns:
             The :class:`FlowRecord`, or ``None`` when there is no such Flow.
@@ -151,6 +158,7 @@ class WorkflowFlowCommands:
         return self.client.get(
             self._ctx.id if id is None else id,
             partition_key=self._partition(partition_key),
+            **kwargs,
         )
 
     def child_results(
@@ -623,9 +631,11 @@ class WorkflowFlowCommands:
         partition_key: str | bytes | object | None = _CURRENT_PARTITION,
         **kwargs: Any,
     ) -> FlowRecord:
-        """Hold this Flow for longer, because the work takes longer than you thought.
+        """Hold this Flow for longer than the worker does by itself.
 
-        Call it before the lease runs out. Afterwards another worker may have the Flow.
+        The worker renews the lease until your handler is done, so few handlers need this:
+        call it when the worker runs with ``lease_renewal=False``, before the lease runs out.
+        Afterwards another worker may have the Flow.
 
         Args:
             id: Another Flow's id. This Flow when left out.
@@ -733,8 +743,7 @@ class WorkflowFlowCommands:
         Args:
             to_state: The state to move to.
             id: Another Flow's id. This Flow when left out.
-            from_state: The state it was claimed from. Pass ``ctx.run_state``: when left out,
-                ``"running"`` is sent, and ferricstore2 refuses that.
+            from_state: The state it was claimed from. This Flow's when left out.
             lease_token: Another token. The one of this claim when left out.
             fencing_token: Another fencing token. The one of this claim when left out.
             partition_key: The other Flow's partition. This Flow's when left out; ``None`` for
@@ -750,14 +759,14 @@ class WorkflowFlowCommands:
             FlowWrongStateError: ``from_state`` is not the state it was claimed from.
 
         Example:
-            >>> job = ctx.flow.step_continue("ship", from_state=ctx.run_state)
+            >>> job = ctx.flow.step_continue("ship")
             >>> job.fencing_token > ctx.fencing_token
             True
         """
         return self.client.step_continue(
             self._ctx.id if id is None else id,
             lease_token=self._ctx.lease_token if lease_token is None else lease_token,
-            from_state=self._ctx.state if from_state is None else from_state,
+            from_state=self._claimed_state() if from_state is None else from_state,
             to_state=to_state,
             fencing_token=self._ctx.fencing_token if fencing_token is None else fencing_token,
             partition_key=self._partition(partition_key),
@@ -1070,8 +1079,9 @@ class WorkflowFlowCommands:
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -1112,8 +1122,9 @@ class WorkflowFlowCommands:
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -1155,8 +1166,9 @@ class WorkflowFlowCommands:
             from_ms: Only Flows changed at or after this time, in milliseconds since 1970.
             to_ms: Only Flows changed at or before this time.
             rev: ``True`` puts the newest change first. Oldest first when left out.
-            attributes: Not supported here: raises ``ValueError``.
-            terminal_only: Not supported here: ``True`` raises ``ValueError``.
+            attributes: Only Flows with these attributes, as a dict. The type's policy must
+                index each name.
+            terminal_only: ``True`` finds only Flows that have ended.
             include_cold: Not supported here: ``True`` raises ``ValueError``.
             consistent_projection: Not supported here: ``True`` raises ``ValueError``.
 
@@ -1822,10 +1834,8 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
     def value(self, name: str, default: Any = None, *, local_cache: bool | None = None) -> Any:
         """Read one named value of the Flow.
 
-        A value that came with the claim costs nothing. Another one costs a request.
-
-        In a state with ``claim_record=False`` the handler does not know which values the Flow
-        has: this then returns ``default``. Name what you need in ``claim_values``.
+        A value that came with the claim (``claim_values``) costs nothing. Another one costs a
+        request, and two in a state with ``claim_record=False``.
 
         Args:
             name: The value's name.
@@ -1834,9 +1844,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
                 sends nothing. The workflow's ``value_config`` decides when left out.
 
         Returns:
-            The value, read back by the client's codec, or ``default``. ferricstore2 answers a
-            value over 64 KiB that did not come with the claim as a dict with its ``ref`` and
-            ``value_size``; name large values in ``claim_values`` to get them whole.
+            The value, read back by the client's codec, or ``default``.
 
         Example:
             >>> ctx.value("address")
@@ -1844,35 +1852,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
             >>> ctx.value("gift_note", "no note")
             'no note'
         """
-        use_local_cache = (
-            self.workflow.value_config.local_cache if local_cache is None else local_cache
-        )
-        if use_local_cache and name in self._value_cache:
-            return self._value_cache[name]
-
-        if name in self.values:
-            value = self.values[name]
-            if use_local_cache:
-                self._value_cache[name] = value
-            return value
-
-        meta = self.value_refs.get(name)
-        ref = None
-        if isinstance(meta, dict):
-            ref = meta.get("ref") or meta.get(b"ref")
-        elif isinstance(meta, str):
-            ref = meta
-        elif isinstance(meta, bytes):
-            ref = meta.decode()
-
-        if not ref:
-            return default
-
-        values = self.client.value_mget([ref], max_bytes=self._value_max_bytes())
-        value = values[0] if values else default
-        if use_local_cache and values:
-            self._value_cache[name] = value
-        return value
+        return self.value_many([name], local_cache=local_cache).get(name, default)
 
     def value_many(
         self, names: builtins.list[str], *, local_cache: bool | None = None
@@ -1885,8 +1865,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
                 nothing. The workflow's ``value_config`` decides when left out.
 
         Returns:
-            A dict by name. Names the Flow does not have are left out. What ``value`` says about
-            large values and about ``claim_values`` holds here too.
+            A dict by name. Names the Flow does not have are left out.
 
         Example:
             >>> ctx.value_many(["address", "gift_note"])
@@ -1896,42 +1875,37 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
             self.workflow.value_config.local_cache if local_cache is None else local_cache
         )
         values: dict[str, Any] = {}
-        pending_names: builtins.list[str] = []
-        pending_refs: builtins.list[str] = []
-
         for name in names:
             if use_local_cache and name in self._value_cache:
                 values[name] = self._value_cache[name]
-                continue
-
-            if name in self.values:
-                value = self.values[name]
-                values[name] = value
-                if use_local_cache:
-                    self._value_cache[name] = value
-                continue
-
-            meta = self.value_refs.get(name)
-            ref = None
-            if isinstance(meta, dict):
-                ref = meta.get("ref") or meta.get(b"ref")
-            elif isinstance(meta, str):
-                ref = meta
-            elif isinstance(meta, bytes):
-                ref = meta.decode()
-
-            if ref:
-                pending_names.append(name)
-                pending_refs.append(ref)
-
-        if pending_refs:
-            fetched = self.client.value_mget(pending_refs, max_bytes=self._value_max_bytes())
-            for name, value in zip(pending_names, fetched, strict=True):
-                values[name] = value
-                if use_local_cache:
-                    self._value_cache[name] = value
-
+            elif name in self.values:
+                values[name] = self.values[name]
+        missing = [name for name in names if name not in values]
+        if missing:
+            values.update(self._load_values(missing))
+        if use_local_cache:
+            self._value_cache.update(values)
         return values
+
+    def _load_values(self, names: builtins.list[str]) -> dict[str, Any]:
+        value_refs: dict[str, Any] | None = self.value_refs
+        if not isinstance(self.job, FlowRecord):
+            # A small claim does not say which values the Flow has.
+            record = self.client.get(self.id, partition_key=self.partition_key)
+            value_refs = record.value_refs if record is not None else None
+        found = references(names, value_refs)
+        if not found:
+            return {}
+        refs = list(found.values())
+        max_bytes = self._value_max_bytes()
+        fetched = self.client.value_mget(refs, max_bytes=max_bytes)
+        if max_bytes is None:
+            large, size = left_out(fetched)
+            if large:
+                whole = self.client.value_mget([refs[i] for i in large], max_bytes=size)
+                for index, value in zip(large, whole, strict=True):
+                    fetched[index] = value
+        return dict(zip(found, fetched, strict=True))
 
     def _value_max_bytes(self) -> int | None:
         config = self.workflow._states.get(self.state_name)

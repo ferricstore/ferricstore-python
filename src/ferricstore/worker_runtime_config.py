@@ -40,6 +40,7 @@ class QueueWorkerRuntimeConfig:
     empty_claim_cooldown_s: float | None
     partial_claim_cooldown_s: float | None
     lease_ms: int
+    lease_renewal: bool
     priority: int | None
     reclaim_expired: bool | None
     reclaim_ratio: int | None
@@ -74,7 +75,8 @@ class QueueWorkerRuntimeConfig:
         empty_claim_cooldown_s: float | None = None,
         partial_claim_cooldown_s: float | None = None,
         lease_ms: int = 30_000,
-        priority: int | None = 0,
+        lease_renewal: bool = True,
+        priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
@@ -139,6 +141,7 @@ class QueueWorkerRuntimeConfig:
                 name="partial_claim_cooldown_s",
             )
         lease_ms = validate_positive_int(lease_ms, name="lease_ms")
+        lease_renewal = validate_bool(lease_renewal, name="lease_renewal")
         priority = validate_optional_flow_priority(priority)
         reclaim_expired = validate_optional_bool(reclaim_expired, name="reclaim_expired")
         if reclaim_ratio is not None:
@@ -189,6 +192,7 @@ class QueueWorkerRuntimeConfig:
             empty_claim_cooldown_s=empty_claim_cooldown_s,
             partial_claim_cooldown_s=partial_claim_cooldown_s,
             lease_ms=lease_ms,
+            lease_renewal=lease_renewal,
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,

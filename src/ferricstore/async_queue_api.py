@@ -35,6 +35,7 @@ from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
     validate_bool,
     validate_nonnegative_int,
+    validate_optional_flow_priority,
     validate_optional_nonnegative_int,
     validate_positive_int,
     validate_string_sequence,
@@ -48,6 +49,7 @@ from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
+from ferricstore.producer_commands import create_items
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
     CreateItem,
@@ -70,9 +72,10 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
     """Claim loops for one queue in one event loop. What ``AsyncQueue.worker()`` makes.
 
     It takes Flows that were made without a partition, and divides them among its
-    ``workers``. For Flows of your own partitions, and for Flows with a priority of 1 or 2,
-    use :class:`AsyncQueueFlowWorker`. It holds each Flow for 30 seconds: longer work must
-    call ``extend_lease``.
+    ``workers``. For Flows of your own partitions use :class:`AsyncQueueFlowWorker`. It
+    renews the lease of each Flow until its handler is done. A handler that does not
+    ``await`` for longer than ``lease_ms`` stops the event loop and so the renewal too: do
+    such work in a thread, with ``asyncio.to_thread``.
 
     Example:
         >>> from ferricstore import AsyncQueueFlow
@@ -98,6 +101,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         command_connections: int | None = None,
         claim_connections: int | None = None,
         batch_size: int = 10,
+        lease_ms: int = 30_000,
+        lease_renewal: bool = True,
+        priority: int | None = None,
         claim_partition_batch_size: int = 1,
         complete_independent: bool = True,
         server_shards: int = 16,
@@ -132,6 +138,13 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             claim_connections: How many connections to use for claims. Only when ``client`` or
                 ``claim_client`` is an address.
             batch_size: How many Flows to claim at once, up to 1,000.
+            lease_ms: How long the worker holds a claimed Flow, in milliseconds. The worker
+                renews it until the handler is done, so this is how long the work of a
+                crashed worker waits for another one.
+            lease_renewal: ``False`` does not renew: another worker starts the same work when
+                a handler takes longer than ``lease_ms``.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when left
+                out.
             claim_partition_batch_size: How many groups of partitions one claim asks.
             complete_independent: ``True`` finishes each Flow of a batch on its own, so one
                 refusal does not stop the others.
@@ -145,7 +158,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
                 server only; with ferricstore2 use ``block_ms`` or a push subscription.
             fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
-                request. Only without payloads and named values, and when no handler failed.
+                request. It needs ``claim_payload=False`` and no ``claim_values``; a batch in
+                which a handler failed is finished on its own.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
                 requests than ``idle_sleep_s`` alone.
@@ -165,6 +179,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         server_shards = _validate_server_shards(server_shards)
         concurrency = validate_positive_int(concurrency, name="concurrency")
         batch_size = validate_positive_int(batch_size, name="batch_size")
+        lease_ms = validate_positive_int(lease_ms, name="lease_ms")
+        lease_renewal = validate_bool(lease_renewal, name="lease_renewal")
+        priority = validate_optional_flow_priority(priority)
         claim_partition_batch_size = validate_positive_int(
             claim_partition_batch_size,
             name="claim_partition_batch_size",
@@ -237,6 +254,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self.workers = workers
         self.concurrency = concurrency
         self.batch_size = min(batch_size, FLOW_MANY_BATCH_LIMIT)
+        self.lease_ms = lease_ms
+        self.lease_renewal = lease_renewal
+        self.priority = priority
         self.claim_partition_batch_size = claim_partition_batch_size
         self.complete_independent = complete_independent
         self.server_shards = server_shards
@@ -270,7 +290,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
                     states=None,
                     partition_key=None,
                     partition_keys=None,
-                    priority=0,
+                    priority=self.priority,
                     limit=self.batch_size,
                     enabled=True,
                 )
@@ -335,10 +355,10 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             handler: The function, async or not.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: make a new one to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: It is closed, or runs already.
 
         Example:
@@ -377,7 +397,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         """
         if self._close_started:
             raise RuntimeError("queue flow is closed")
-        if self._tasks:
+        if any(not task.done() for task in self._tasks):
             raise RuntimeError("queue flow already started")
         self._workers = [self._build_worker(index) for index in range(self.workers)]
         self._tasks = [worker.start(handler) for worker in self._workers]
@@ -632,6 +652,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             state=self.state,
             concurrency=self.concurrency,
             batch_size=self.batch_size,
+            lease_ms=self.lease_ms,
+            lease_renewal=self.lease_renewal,
+            priority=self.priority,
             complete_independent=self.complete_independent,
             exception_policy=self.on_error,
             claim_values=self.claim_values,
@@ -729,8 +752,7 @@ class AsyncQueue:
             max_active_ms: Give up on it this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: Anything else ``create`` takes, such as ``partition_key``,
-                ``run_at_ms``, ``priority`` or ``idempotent``. Do not give a ``priority``
-                to Flows for ``worker()``: it takes only priority 0.
+                ``run_at_ms``, ``priority`` or ``idempotent``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
@@ -792,16 +814,8 @@ class AsyncQueue:
         """
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
-        create_items = [
-            item
-            if isinstance(item, CreateItem)
-            else CreateItem(item[0], item[1])
-            if isinstance(item, tuple)
-            else CreateItem(item)
-            for item in items
-        ]
         return await self.client.enqueue_many(
-            create_items,
+            create_items(items),
             type=self.type,
             state=attrs.pop("state", self.state),
             **attrs,
@@ -816,7 +830,7 @@ class AsyncQueue:
         Args:
             **kwargs: Settings of :class:`AsyncQueueFlow`, such as
                 ``concurrency`` and ``batch_size``. It sees only Flows made without a
-                partition and with priority 0; for others use :class:`AsyncQueueFlowWorker`.
+                partition; for others use :class:`AsyncQueueFlowWorker`.
 
         Returns:
             A worker. Start it with ``run(handler)`` or ``start(handler)``.
@@ -855,6 +869,9 @@ class AsyncQueue:
         *,
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -870,6 +887,12 @@ class AsyncQueue:
             retry_policy: How to retry failed work of this type.
             retry: The same thing under a shorter name. Give only one of the two.
                 The queue's own when both are left out.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
@@ -901,6 +924,9 @@ class AsyncQueue:
             retry_policy=retry_policy,
             retry=retry,
             default_retry=self.retry_policy,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
@@ -1135,6 +1161,9 @@ class AsyncQueueClient:
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
         states: dict[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -1150,6 +1179,12 @@ class AsyncQueueClient:
                 This client's when both are left out.
             states: Policies for single states: a :class:`RetryPolicy` or
                 :class:`FlowStatePolicy` for each name.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
@@ -1178,6 +1213,9 @@ class AsyncQueueClient:
             default_retry=self.retry_policy,
             states=states,
             include_states=True,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,

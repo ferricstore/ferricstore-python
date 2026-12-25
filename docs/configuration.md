@@ -83,18 +83,16 @@ async workflow.
 | `concurrency` | 1 | Handlers at the same time. | yes | no | yes | yes |
 | `workers` | 1 | Claim loops. | no | no | yes | yes |
 | `batch_size` | 10 | Flows in one claim. | yes | yes | yes | yes |
-| `lease_ms` | 30,000 | How long a claimed Flow is held. | yes | at the state | no | no |
+| `lease_ms` | 30,000 | How long a claimed Flow is held. | yes | yes, or at the state | yes | yes |
+| `lease_renewal` | `True` | Hold it until the handler is done, however long that takes. | yes | yes | yes | yes |
 | `block_ms` | off | How long the server may hold a claim until there is work. | yes | yes | yes | yes |
 | `idle_sleep_s` | 0.1 | The wait after a claim that found nothing. | yes | yes | yes | yes |
 | `max_idle_sleep_s` | off | Let that wait double up to this. | yes | yes | yes | no |
-| `priority` | 0 | Only Flows of this priority. | yes | yes | no | yes, and all by default |
+| `priority` | all, highest first | Only Flows of this priority. | yes | yes | yes | yes |
 | `claim_payload` | `True` | Load the payload. | yes | at the state | yes | yes, and `False` by default |
 | `claim_values` | none | Named values to load. | yes | at the state | yes | yes |
 | `exception_policy` | `"retry"` | See above. | yes | yes | yes | yes |
 | `reclaim_expired` | the server's, `True` | Also take Flows whose worker died. | yes | yes | no | no |
-
-To take all priorities give `priority=None` to `worker(...)` itself: in a `WorkerConfig`,
-`None` means "not set".
 
 These are for workers that must do many thousand Flows a second. Measure before and after:
 
@@ -102,7 +100,7 @@ These are for workers that must do many thousand Flows a second. Measure before 
 | --- | --- |
 | `complete_async_depth`, for workflows `apply_async_depth` | Finish so many batches in the background while the next ones run. |
 | `claim_prefetch` | Have so many claims waiting at the server while handlers run. Needs `block_ms`. |
-| `fuse_complete_claim` | End a batch and claim the next in one request, when no payloads are loaded. |
+| `fuse_complete_claim` | End a batch and claim the next in one request. Needs `claim_payload=False` and no `claim_values`, and in sync workers `claim_drain_batches` of 2 or more. |
 | `protocol_wake_hints` | Have the server say when there is work. FerricStore server only. |
 | `claim_connections`, `command_connections` | Connections for claims, and for the rest. |
 | `server_shards`, `producer_loop_thread` | Async only: how partitions are divided, and a thread of its own for new Flows. |

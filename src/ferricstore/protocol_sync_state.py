@@ -53,6 +53,7 @@ from ferricstore.protocol_push import (
 )
 from ferricstore.protocol_sync_pending import SyncPendingRequestRegistry
 from ferricstore.protocol_tls import ProtocolTLSContextMixin
+from ferricstore.protocol_waiting_lanes import WaitingLanes
 
 _StateAdapter = TypeVar("_StateAdapter", bound="_SyncProtocolStateMixin")
 
@@ -175,6 +176,7 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._deadline_context = threading.local()
         self._request_id = 0
         self._lane_cursor = 0
+        self._waiting_lanes = WaitingLanes()
         self._sock: socket.socket | ssl.SSLSocket | None = None
         self._reader_thread: threading.Thread | None = None
         self._pending_lock = threading.Lock()
@@ -198,6 +200,7 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._auth_required = False
         self._authenticated = False
         self._negotiated_capabilities: Any = None
+        self._compact_pipeline = True
         self._compact_pubsub_publish = self._compact_stream_xadd = False
         self._claim_preference = False
         self._pending_transport_bindings: dict[

@@ -95,7 +95,7 @@ def invoice(ctx):
 
 | Setting | Default | What it is for |
 | --- | --- | --- |
-| `lease_ms` | 30,000 | How long a worker holds the Flow. Take more than a batch of handlers needs, or extend it with `ctx.flow.extend_lease`. |
+| `lease_ms` | 30,000 | How long the Flow of a crashed worker waits for another one. A worker that lives [renews it](worker.md#long-work) until the handler is done. |
 | `claim_values` | none | Named values to load together with the Flow. |
 | `retry_policy` | the workflow's | How often to try again. Sent to the server by `orders.install_policy()`. |
 | `exception_policy` | `"retry"` | What an error in the handler does: `"retry"`, `"fail"` or `"raise"`. |
@@ -280,7 +280,7 @@ worker = orders.worker(states=["charge", "ship"], batch_size=20, block_ms=5_000)
 | `batch_size` | 10 | How many Flows to take at once. They are handled one after the other. |
 | `block_ms` | off | With nothing to do, let the server answer the moment there is work. |
 | `partition_key` | none | One partition, or `"ANY"` for all. Without it the worker sees only Flows made without a partition. |
-| `priority` | 0 | Only this priority. `None` takes all, highest first. |
+| `priority` | all, highest first | Only this priority. |
 | `apply_async_depth` | 0 | Handle this many batches at the same time as the next is claimed. |
 
 A workflow worker runs its handlers one after the other. For more at once, start more

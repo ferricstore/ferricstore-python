@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, cast
 
 from ferricstore.client_state import _ClientMixinBase
@@ -37,8 +38,7 @@ class _ClientPushMixin(_ClientMixinBase):
                 credit is one Flow.
             max_batch: At most this many Flows in one ``recv``.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
-                from. Give ``include_attributes=True`` with it: this release cannot read what
-                the server sends for the state alone, and the connection closes.
+                from.
             include_attributes: ``True`` asks for the attributes too. ferricstore2 up to
                 0.2.13 sends them empty: read them with ``get``.
             **options: ``state`` (every state when left out; Flows whose lease ran out come
@@ -88,7 +88,7 @@ class _ClientPushMixin(_ClientMixinBase):
                 initial_credits=initial_credits,
                 max_batch=max_batch,
                 return_mode=return_mode,
-                decoder=ClaimedFlow.from_compact_rows,
+                decoder=partial(ClaimedFlow.from_compact_rows, type=type),
                 **options,
             ),
         )

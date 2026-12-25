@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from collections.abc import Iterable
 from typing import Any
 
 from ferricstore.client_helpers import (
@@ -22,6 +23,18 @@ from ferricstore.client_helpers import (
 from ferricstore.codecs import Codec
 from ferricstore.config_validation import normalize_optional_max_active_ms
 from ferricstore.types import CreateItem
+
+
+def create_items(items: Iterable[CreateItem | tuple[str, Any] | str]) -> list[CreateItem]:
+    """Read ids and ``(id, payload)`` pairs as items."""
+    return [
+        item
+        if isinstance(item, CreateItem)
+        else CreateItem(*item)
+        if isinstance(item, tuple)
+        else CreateItem(item)
+        for item in items
+    ]
 
 
 def _create_many_args(
@@ -114,4 +127,4 @@ def _create_many_args(
     return args
 
 
-__all__ = ["_create_many_args"]
+__all__ = ["_create_many_args", "create_items"]

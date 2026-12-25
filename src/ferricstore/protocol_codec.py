@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import io
+import math
 import struct
 from collections.abc import Callable
 from typing import Any, Final
 
 from ferricstore.config_validation import validate_optional_nonnegative_int
-from ferricstore.errors import FerricStoreError
+from ferricstore.errors import FerricStoreError, InvalidCommandError
 
 #: How deeply lists and maps may lie within each other in one value.
 MAX_VALUE_NESTING: Final = 128
@@ -244,6 +245,10 @@ def _write_value(stream: _ValueWriter, value: Any, *, depth: int) -> None:
             _write_value(stream, item, depth=depth + 1)
         return
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise InvalidCommandError(
+                f"{value!r} cannot be sent: the protocol has no infinity and NaN"
+            )
         stream.write(b"\x07")
         stream.write(_F64.pack(value))
         return
@@ -360,15 +365,15 @@ def _decode_value_at(
         map_values: dict[bytes, Any] = {}
         for _ in range(count):
             key, offset = _read_binary(data, offset)
-            if key in map_values:
-                raise DuplicateProtocolMapKeyError("duplicate protocol map key while decoding")
             value, offset = _decode_value_at(
                 data,
                 offset,
                 depth=depth + 1,
                 budget=budget,
             )
-            map_values[key] = value
+            # FerricStore up to 0.12.26 sends a governance refusal with its "code" twice. The
+            # first one says why; the second is a general "error".
+            map_values.setdefault(key, value)
         return map_values, offset
     if tag == 7:
         _require_available(data, offset, _F64.size)

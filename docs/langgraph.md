@@ -211,8 +211,8 @@ mail sent
   `recover_existing=False` begins again each time.
 - The `thread_id` is made from the type, partition and id of the Flow. `thread_id=lambda ctx:
   ...` chooses another.
-- The graph runs within the [lease](worker.md#long-work) of the Flow. Give the state a
-  `lease_ms` that is longer than the graph takes.
+- The graph may take as long as it needs: the worker renews the
+  [lease](worker.md#long-work) of the Flow until it is done.
 
 `AsyncLangGraphFlow` is the same for `AsyncWorkflowClient`: `return await think(ctx)`.
 
@@ -271,8 +271,7 @@ refunds.signal(
 while flows.get("refund-1").state != "completed":
     worker.run_once()
 
-done = flows.get("refund-1")
-[refund] = flows.value_mget([done.raw[b"result_ref"].decode()])
+refund = flows.get("refund-1", payload=True).result
 print(refund["approved"], refund["euro"])
 ```
 

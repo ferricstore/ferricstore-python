@@ -85,6 +85,8 @@ class AutobatchFlowClient:
         >>> batching.close()
     """
 
+    _pending_flushes: int = 0
+
     def __init__(
         self,
         client: FlowClient,
@@ -1119,6 +1121,7 @@ class AutobatchFlowClient:
                 if not immediate:
                     op.queued = True
                     self._pending.append(op)
+                    self._pending_flushes += op.kind == "flush"
                     op.future.add_done_callback(partial(pending_future_done, self, op))
                     self._condition.notify()
                     break
@@ -1151,6 +1154,7 @@ class AutobatchFlowClient:
                 len(self._pending) < self.max_batch
                 and not self._closed
                 and not self.__dict__.get("_cancelled_pending", 0)
+                and not self._pending_flushes
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

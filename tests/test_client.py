@@ -1989,6 +1989,21 @@ def test_autobatch_delegates_no_partition_creates_to_auto_batch():
     client.close()
 
 
+@pytest.mark.parametrize("waiting", [0, 1, 64])
+def test_autobatch_flush_does_not_wait_for_more_work(waiting: int) -> None:
+    client = FlowClient(PerItemAckExecutor()).autobatch(max_batch=64, max_delay_ms=60_000)
+    futures = [
+        client.create_async(f"flow-{idx}", type="order", now_ms=100) for idx in range(waiting)
+    ]
+    flushing = threading.Thread(target=client.flush, daemon=True)
+    flushing.start()
+    flushing.join(5)
+    done = not flushing.is_alive()
+    client.close()
+    assert done
+    assert [future.result(timeout=0) for future in futures] == [b"OK"] * waiting
+
+
 def test_claim_due_decodes_resp3_maps_and_payload():
     executor = FakeExecutor()
     client = FlowClient(executor, codec=JsonCodec())
@@ -2633,6 +2648,7 @@ def test_claim_flows_can_request_compact_state_items():
             fencing_token=7,
             run_state="ready",
             attributes={"tenant": "acme"},
+            type="order",
         )
     ]
     assert executor.calls[0] == (
@@ -2646,8 +2662,6 @@ def test_claim_flows_can_request_compact_state_items():
         10,
         "PARTITION",
         "tenant:1",
-        "PRIORITY",
-        0,
         "RETURN",
         "JOBS_COMPACT_STATE_ATTRS",
         "BLOCK",
@@ -2675,6 +2689,7 @@ def test_claim_flows_future_uses_protocol_submit_and_decodes_items():
             lease_token=b"lease",
             fencing_token=7,
             attributes={"tenant": "acme"},
+            type="order",
         )
     ]
     assert executor.calls[0] == (
@@ -2688,8 +2703,6 @@ def test_claim_flows_future_uses_protocol_submit_and_decodes_items():
         10,
         "PARTITION",
         "tenant:1",
-        "PRIORITY",
-        0,
         "RETURN",
         "JOBS_COMPACT_ATTRS",
         "BLOCK",
@@ -2711,10 +2724,7 @@ def test_claim_future_cannot_drop_a_lease_after_wire_submission():
     source.set_result([[b"f1", b"tenant:1", b"lease", 7]])
     assert future.result(timeout=1) == [
         ClaimedFlow(
-            id="f1",
-            partition_key="tenant:1",
-            lease_token=b"lease",
-            fencing_token=7,
+            id="f1", partition_key="tenant:1", lease_token=b"lease", fencing_token=7, type="order"
         )
     ]
 
@@ -2785,8 +2795,6 @@ def test_claim_flows_can_scan_multiple_partitions():
         2,
         "p1",
         "p2",
-        "PRIORITY",
-        0,
         "RETURN",
         "JOBS_COMPACT_ATTRS",
     )
@@ -2842,8 +2850,6 @@ def test_claim_flows_and_complete_jobs_hide_hot_path_options():
         100,
         "PARTITION",
         "tenant:1",
-        "PRIORITY",
-        0,
         "RETURN",
         "JOBS_COMPACT_ATTRS",
     )
@@ -2883,10 +2889,7 @@ def test_complete_flows_and_claim_flows_batches_ack_then_next_claim():
 
     assert next_jobs == [
         ClaimedFlow(
-            id="f2",
-            partition_key="tenant:1",
-            lease_token=b"lease-2",
-            fencing_token=8,
+            id="f2", partition_key="tenant:1", lease_token=b"lease-2", fencing_token=8, type="order"
         )
     ]
     assert executor.calls == []
@@ -2954,10 +2957,7 @@ def test_submit_complete_flows_and_claim_flows_returns_independent_futures():
     assert complete_future.result(timeout=1.0) == 1
     assert claim_future.result(timeout=1.0) == [
         ClaimedFlow(
-            id="f2",
-            partition_key="tenant:1",
-            lease_token=b"lease-2",
-            fencing_token=8,
+            id="f2", partition_key="tenant:1", lease_token=b"lease-2", fencing_token=8, type="order"
         )
     ]
     assert executor.submitted[0][0][0] == "FLOW.COMPLETE_MANY"
@@ -3168,6 +3168,9 @@ def test_spawn_children_mixed_uses_one_mixed_marker():
         ],
         partition_key="parent-p",
         group_id="g1",
+        wait_state="waiting",
+        success="done",
+        failure="failed",
     )
 
     assert executor.calls[0].count("MIXED") == 1
@@ -3558,6 +3561,9 @@ def test_spawn_children_uses_extended_items_for_per_child_named_values():
         group_id="g1",
         values={"shared": b"shared-bytes"},
         now_ms=100,
+        wait_state="waiting",
+        success="done",
+        failure="failed",
     )
 
     assert executor.calls[0] == (
@@ -3571,6 +3577,12 @@ def test_spawn_children_uses_extended_items_for_per_child_named_values():
         100,
         "PARTITION",
         "parent-p",
+        "WAIT_STATE",
+        "waiting",
+        "SUCCESS",
+        "done",
+        "FAILURE",
+        "failed",
         "ITEMS_EXT",
         2,
         "c1",
@@ -3610,6 +3622,9 @@ def test_spawn_children_sends_child_attributes_as_item_maps():
         values={"shared": b"shared-bytes"},
         value_refs={"profile": "profile-ref"},
         now_ms=100,
+        wait_state="waiting",
+        success="done",
+        failure="failed",
     )
 
     call = executor.calls[0]
@@ -3623,6 +3638,12 @@ def test_spawn_children_sends_child_attributes_as_item_maps():
         "all",
         "NOW",
         100,
+        "WAIT_STATE",
+        "waiting",
+        "SUCCESS",
+        "done",
+        "FAILURE",
+        "failed",
     )
     assert call[marker + 1 :] == (
         2,
@@ -3669,6 +3690,9 @@ def test_extended_many_items_preserve_explicit_empty_partition_keys():
             ChildSpec("c2", "audit", b"p2", partition_key="tenant:2"),
         ],
         now_ms=100,
+        wait_state="waiting",
+        success="done",
+        failure="failed",
     )
     spawn_call = executor.calls[-1]
     spawn_items = spawn_call.index("ITEMS_EXT") + 2

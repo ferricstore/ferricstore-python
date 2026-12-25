@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, cast
 
 from ferricstore.batch_core import (
+    refused_batch_results,
     require_batch_items,
 )
 from ferricstore.client_claim_options import (
@@ -20,11 +21,10 @@ from ferricstore.client_claim_options import (
     _resolve_include_record,
 )
 from ferricstore.client_helpers import (
-    _append,
     _complete_jobs_command_args,
     _complete_many_args,
+    _extend_lease_command_args,
     _flow_return,
-    _now_ms,
     _step_continue_args,
     _transition_command_args,
 )
@@ -55,9 +55,10 @@ from ferricstore.lifecycle_core import (
 from ferricstore.omitted_payloads import fill_omitted_from, settle_claim_future
 from ferricstore.types import (
     ClaimedFlow,
+    FencedItem,
     FlowRecord,
 )
-from ferricstore.worker_core import validate_many_result
+from ferricstore.worker_core import claims_after_completion, validate_many_result
 
 
 class _ClientClaimsMixin(_ClientMixinBase):
@@ -126,7 +127,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             limit: At most this many Flows, up to 10,000.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -211,7 +212,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             include_attributes=include_attributes,
             fork=fork,
         )
-        records = self._decode_claim_due_response(self._execute_claim_command(args), include_record)
+        records = self._decode_claim_due_response(
+            self._execute_claim_command(args), include_record, type
+        )
         return fill_omitted_from(
             self.executor.execute_command,
             records,
@@ -267,7 +270,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             limit: At most this many Flows, up to 10,000.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -351,7 +354,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             if future.cancelled():
                 return
             try:
-                value = self._decode_claim_due_response(done.result(), include_record)
+                value = self._decode_claim_due_response(done.result(), include_record, type)
             except Exception as exc:
                 mapped = map_exception(exc)
                 error = mapped if mapped is not exc else exc
@@ -401,10 +404,11 @@ class _ClientClaimsMixin(_ClientMixinBase):
         self,
         response: Any,
         include_record: bool,
+        type: str,
     ) -> builtins.list[FlowRecord] | builtins.list[ClaimedFlow]:
         if include_record:
             return self._records(response)
-        return ClaimedFlow.from_compact_rows(response)
+        return ClaimedFlow.from_compact_rows(response, type=type)
 
     def claim_flows(
         self,
@@ -417,7 +421,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -447,9 +451,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -549,7 +553,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -575,9 +579,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for something
                 and return as soon as there is. ``0`` waits without end. When left out,
@@ -691,7 +695,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             limit: At most this many Flows, up to 10,000.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             include_record: ``False`` returns small :class:`ClaimedFlow` rows in place of
                 whole records.
@@ -753,7 +757,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             prefer_window_ms=prefer_window_ms,
         )
         response = self._execute_claim_command(args)
-        records = self._decode_claim_due_response(response, include_record)
+        records = self._decode_claim_due_response(response, include_record, type)
         return fill_omitted_from(
             self.executor.execute_command,
             records,
@@ -776,7 +780,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
 
         Call it now and then during long work, such as every 10 seconds with a lease of
         30. A short lease then finds a crash quickly, and long work still finishes. The
-        SDK's workers do this only when you ask them to.
+        SDK's workers do this by themselves; call it for Flows that you claimed yourself.
 
         Args:
             id: The Flow's id.
@@ -784,7 +788,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             fencing_token: The fencing token the claim gave you.
             lease_ms: Hold it for this many milliseconds from now.
             partition_key: The Flow's partition: ``job.partition_key`` from the claim.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -810,18 +814,14 @@ class _ClientClaimsMixin(_ClientMixinBase):
             >>> held.lease_token == job.lease_token
             True
         """
-        args: builtins.list[Any] = [
-            "FLOW.EXTEND_LEASE",
+        args = _extend_lease_command_args(
             id,
             lease_token,
-            "FENCING",
-            fencing_token,
-            "LEASE_MS",
-            lease_ms,
-            "NOW",
-            now_ms if now_ms is not None else _now_ms(),
-        ]
-        _append(args, "PARTITION", partition_key)
+            fencing_token=fencing_token,
+            lease_ms=lease_ms,
+            partition_key=partition_key,
+            now_ms=now_ms,
+        )
         response = self.executor.execute_command(*args)
         return self._record_or_get(response, id, partition_key)
 
@@ -877,7 +877,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             state_meta: Facts about the state it goes to.
             run_at_ms: Not to be claimed in the new state before this time, in
                 milliseconds since 1970.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             priority: A new priority, 0, 1 or 2.
             return_record: ``True`` returns the Flow as it now is, at the cost of one more
@@ -984,7 +984,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             attributes_merge: Attributes to set. The others stay as they are.
             attributes_delete: Names of attributes to take away.
             state_meta: Facts about the step it goes to.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             worker: A new owner's name.
             return_job: ``True`` returns a small :class:`ClaimedFlow`, without
@@ -1067,7 +1067,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             to_state: The next step. After a crash the Flow waits there, so some worker
                 must know how to go on from it.
             lease_ms: Hold it for this many milliseconds from now.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -1159,7 +1159,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 there, so some worker must know how to go on from it.
             lease_ms: Hold the Flow for this many milliseconds, from the start of the
                 step and again from its end. Choose longer than ``run`` takes.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -1267,7 +1267,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
     def complete_many(
         self,
         partition_key: str | bytes | None,
-        items: builtins.list[ClaimedFlow],
+        items: Sequence[ClaimedFlow | FencedItem],
         *,
         result: Any = None,
         payload: Any = None,
@@ -1316,7 +1316,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
 
         Returns:
             ``b"OK"`` when the whole batch was accepted. With ``independent=True`` a list in
-            the order of ``items``: ``b"OK"`` or ``b"ok"``, or ``[b"error", reason]`` for a
+            the order of ``items``: ``b"OK"``, or ``[b"error", reason]`` for a
             refused one.
             ``[]`` when ``items`` is empty.
 
@@ -1386,7 +1386,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 worked.
 
         Returns:
-            A list in the order of ``jobs``: ``b"OK"`` or ``b"ok"``, or ``[b"error",
+            A list in the order of ``jobs``: ``b"OK"``, or ``[b"error",
             reason]`` for one that was refused, for example because its lease ran out. A
             refused one does not raise. ``[]`` when ``jobs`` is empty.
 
@@ -1456,7 +1456,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         claim_now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -1494,8 +1494,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.
@@ -1509,8 +1509,11 @@ class _ClientClaimsMixin(_ClientMixinBase):
             include_attributes: ``False`` leaves the attributes out, to save bytes.
 
         Returns:
-            The new claims, empty when nothing is due. It does not say which Flows were
-            refused: use ``complete_jobs`` and ``claim_flows`` when you must know.
+            The new claims, empty when nothing is due.
+
+        Raises:
+            FerricStoreError: A Flow could not be completed. Its ``results`` say what became
+                of each, and its ``claimed`` has the new claims: do not lose them.
 
         Example:
             >>> from ferricstore import CreateItem
@@ -1572,17 +1575,17 @@ class _ClientClaimsMixin(_ClientMixinBase):
             include_state=include_state,
             include_attributes=include_attributes,
         )
-        complete_response, claim_response = self._execute_command_batch(
-            [tuple(complete_args), tuple(claim_args)]
-        )
-        validate_many_result(
-            complete_response,
+        try:
+            answers = self._execute_command_batch([tuple(complete_args), tuple(claim_args)])
+        except FerricStoreError as error:
+            answers = refused_batch_results(error, 2)
+        return claims_after_completion(
+            answers,
             len(jobs),
-            operation="FLOW.COMPLETE_MANY",
-        )
-        return cast(
-            builtins.list[ClaimedFlow],
-            self._decode_claim_due_response(claim_response, False),
+            lambda claim: cast(
+                builtins.list[ClaimedFlow],
+                self._decode_claim_due_response(claim, False, type),
+            ),
         )
 
     def complete_jobs_and_claim_jobs(self, *args: Any, **kwargs: Any) -> builtins.list[ClaimedFlow]:
@@ -1622,7 +1625,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         partition_keys: Sequence[str | bytes] | None = None,
         lease_ms: int = 30_000,
         limit: int = 100,
-        priority: int | None = 0,
+        priority: int | None = None,
         claim_now_ms: int | None = None,
         block_ms: int | None = None,
         reclaim_expired: bool | None = None,
@@ -1659,8 +1662,8 @@ class _ClientClaimsMixin(_ClientMixinBase):
             lease_ms: How long you hold them, in milliseconds. Choose longer than the work
                 usually takes, or call ``extend_lease`` while you work.
             limit: At most this many Flows, up to 10,000.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
+                left out.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
                 something.
@@ -1751,7 +1754,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             try:
                 value = cast(
                     builtins.list[ClaimedFlow],
-                    self._decode_claim_due_response(source.result(), False),
+                    self._decode_claim_due_response(source.result(), False, type),
                 )
             except Exception as exc:
                 mapped = map_exception(exc)

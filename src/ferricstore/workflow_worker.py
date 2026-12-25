@@ -9,8 +9,10 @@ from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
+from ferricstore.claim_limits import claim_within_limit
 from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, own_partition_scope
 from ferricstore.config_validation import (
+    validate_bool,
     validate_bounded_nonnegative_int,
     validate_nonnegative_int,
     validate_optional_bool,
@@ -31,6 +33,7 @@ from ferricstore.worker_core import (
     SyncWorkerRunGate,
     WorkerInvocationTracker,
     WorkerTerminalState,
+    add_counts,
     validate_worker_idle_timing,
 )
 from ferricstore.worker_drain import (
@@ -42,7 +45,9 @@ from ferricstore.worker_drain import (
     release_settled_on_error,
 )
 from ferricstore.worker_execution import wait_for_worker
-from ferricstore.workflow_execution import apply_taken_batch
+from ferricstore.worker_lease import LeaseKeeper, keeps_leases
+from ferricstore.worker_recovery import ServerPauses, Settlement, concerns_one_batch
+from ferricstore.workflow_execution import apply_taken_batch, handle_held_batch, settled_result
 from ferricstore.workflow_routing import claims_same, put_back, route_jobs, stamp_jobs
 from ferricstore.workflow_runtime import Workflow
 from ferricstore.workflow_types import WorkflowWorkerResult
@@ -81,7 +86,8 @@ class WorkflowWorker:
         state: str | None = None,
         states: Sequence[str] | None = None,
         batch_size: int = 10,
-        priority: int | None = 0,
+        lease_renewal: bool = True,
+        priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
@@ -104,8 +110,11 @@ class WorkflowWorker:
             states: Work on these states only. Give this or ``state``. All states of the
                 workflow when both are left out.
             batch_size: How many Flows to claim at once.
-            priority: Only Flows of this priority: 0, 1 or 2. ``None`` takes every one,
-                highest first. The default is 0: give ``None`` when you use priorities.
+            lease_renewal: ``False`` does not renew the leases of Flows while their handlers
+                run. Another worker then starts the same work when a handler takes longer
+                than the lease.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when left
+                out.
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of a claim goes to those first, in percent.
@@ -151,6 +160,7 @@ class WorkflowWorker:
             name="claim_partition_batch_size",
         )
         block_ms = validate_optional_nonnegative_int(block_ms, name="block_ms")
+        lease_renewal = validate_bool(lease_renewal, name="lease_renewal")
         priority = validate_optional_flow_priority(priority)
         reclaim_expired = validate_optional_bool(
             reclaim_expired,
@@ -186,6 +196,7 @@ class WorkflowWorker:
             raise ValueError(f"unknown workflow states: {unknown_states!r}")
 
         self.batch_size = batch_size
+        self.lease_renewal = lease_renewal
         self.priority = priority
         self.reclaim_expired = reclaim_expired
         self.reclaim_ratio = reclaim_ratio
@@ -215,6 +226,8 @@ class WorkflowWorker:
         self._invocations = WorkerInvocationTracker()
         self._close_operations = SyncCloseTaskRegistry()
         self._drain = WorkerDrain()
+        if keeps_leases(workflow.client, lease_renewal):
+            self._drain.keeper = LeaseKeeper(workflow.client, self._drain, workflow.lease_ms)
         self._totals = WorkflowWorkerResult()
         self._apply_executor = (
             ThreadPoolExecutor(max_workers=apply_async_depth) if apply_async_depth > 0 else None
@@ -225,10 +238,10 @@ class WorkflowWorker:
         """Work until ``stop()`` or ``drain()`` is called, in this thread.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: It runs already, or is closed.
 
         Example:
@@ -242,10 +255,10 @@ class WorkflowWorker:
         """The same as ``run``.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: It runs already, or is closed.
 
         Example:
@@ -392,9 +405,17 @@ class WorkflowWorker:
 
         self._run_gate.synchronized(enter_loop)
         idle_sleep_s = self.idle_sleep_s
+        pauses = ServerPauses(self.worker)
         try:
             while self._running and not self._stop_event.is_set():
-                result = self.run_once()
+                try:
+                    result = self.run_once()
+                except Exception as error:
+                    if self._stop_event.is_set():
+                        raise
+                    self._stop_event.wait(pauses.after(error))
+                    continue
+                pauses.reached()
                 self._totals = self._merge_results(self._totals, result)
                 if result.claimed == 0:
                     self._stop_event.wait(idle_sleep_s)
@@ -496,12 +517,10 @@ class WorkflowWorker:
         except CloseTimeoutError:
 
             def settle(held: HeldJobs) -> None:
-                def record(applied: int, released: int) -> None:
-                    self._totals = self._merge_results(
-                        self._totals, WorkflowWorkerResult(applied=applied, released=released)
-                    )
+                def record(settled: WorkflowWorkerResult) -> None:
+                    self._totals = self._merge_results(self._totals, settled)
 
-                apply_taken_batch(self.workflow, held, record=record)
+                apply_taken_batch(self.workflow, held, Settlement(self.worker), record)
 
             progress.settle(self._drain, settle)
             terminal_error = self._terminal_state.error()
@@ -569,6 +588,8 @@ class WorkflowWorker:
         except BaseException as exc:
             if error is None:
                 error = exc
+        if isinstance(self._drain.keeper, LeaseKeeper):
+            self._drain.keeper.close()
         if self._apply_executor is not None:
             try:
                 deadline.check(timeout_message)
@@ -657,40 +678,46 @@ class WorkflowWorker:
             return self._merge_results(result, self._run_once_any_state())
 
         state_name, partition_key, partition_keys = self._next_claim_target()
-        jobs = self.workflow.claim_due(
-            state_name,
-            worker=self.worker,
-            partition_key=partition_key,
-            partition_keys=partition_keys,
-            limit=self.batch_size,
-            priority=self.priority,
-            reclaim_expired=self.reclaim_expired,
-            reclaim_ratio=self.reclaim_ratio,
-            **self._claim_preference.options_for_scope(
-                self._own_partitions, partition_key, partition_keys
+        jobs = claim_within_limit(
+            lambda limit: self.workflow.claim_due(
+                state_name,
+                worker=self.worker,
+                partition_key=partition_key,
+                partition_keys=partition_keys,
+                limit=limit,
+                priority=self.priority,
+                reclaim_expired=self.reclaim_expired,
+                reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference.options_for_scope(
+                    self._own_partitions, partition_key, partition_keys
+                ),
+                block_ms=self.block_ms,
             ),
-            block_ms=self.block_ms,
+            self.batch_size,
         )
         return self._merge_results(result, self._handle_claimed(jobs, state_name))
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
-        jobs = self.workflow.claim_client.claim_flows(
-            self.workflow.type,
-            states=list(self.states),
-            worker=self.worker,
-            partition_key=partition_key,
-            partition_keys=partition_keys,
-            lease_ms=self.workflow._states[self.states[0]].lease_ms,
-            limit=self.batch_size,
-            priority=self.priority,
-            reclaim_expired=self.reclaim_expired,
-            reclaim_ratio=self.reclaim_ratio,
-            **self._claim_preference.options_for_scope(
-                self._own_partitions, partition_key, partition_keys
+        jobs = claim_within_limit(
+            lambda limit: self.workflow.claim_client.claim_flows(
+                self.workflow.type,
+                states=list(self.states),
+                worker=self.worker,
+                partition_key=partition_key,
+                partition_keys=partition_keys,
+                lease_ms=self.workflow.lease_ms(self.states[0]),
+                limit=limit,
+                priority=self.priority,
+                reclaim_expired=self.reclaim_expired,
+                reclaim_ratio=self.reclaim_ratio,
+                **self._claim_preference.options_for_scope(
+                    self._own_partitions, partition_key, partition_keys
+                ),
+                block_ms=self.block_ms,
+                include_state=True,
             ),
-            block_ms=self.block_ms,
-            include_state=True,
+            self.batch_size,
         )
         stamp_jobs(jobs, self.workflow.type, None)
         return self._handle_claimed(jobs, None)
@@ -713,6 +740,7 @@ class WorkflowWorker:
             result, WorkflowWorkerResult(claimed=len(jobs), released=released)
         )
         batches = self._drain.hold_states(routed.here)
+        refusal: Exception | None = None
         for index, held in enumerate(batches):
             try:
                 executor = self._executor_for(held.state_name)
@@ -726,7 +754,10 @@ class WorkflowWorker:
                     self._pending_applies.append(executor.submit(self._handle_held, held))
                 else:
                     result = self._merge_results(result, self._handle_held(held))
-            except BaseException:
+            except BaseException as error:
+                if isinstance(error, Exception) and concerns_one_batch(error):
+                    refusal = refusal or error
+                    continue
                 for remaining in batches[index:]:
                     release_settled_on_error(
                         self.workflow.client,
@@ -736,6 +767,8 @@ class WorkflowWorker:
                     )
                 raise
 
+        if refusal is not None:
+            raise refusal
         return result
 
     def _executor_for(self, state_name: str) -> ThreadPoolExecutor | None:
@@ -746,16 +779,15 @@ class WorkflowWorker:
 
     def _handle_held(self, held: HeldJobs) -> WorkflowWorkerResult:
         """Handle claimed jobs, and hand back those a drain kept from starting."""
+        settlement = Settlement(self.worker)
         try:
-            if self.workflow._states[held.state_name].return_record:
-                applied = len(self.workflow.handle_claimed_batch(held.state_name, held))
-            else:
-                applied = self.workflow.handle_claimed_batch_count(held.state_name, held)
+            handle_held_batch(self.workflow, held, settlement)
         except BaseException:
             release_settled_on_error(self.workflow.client, self._drain, held)
             raise
         released = 0 if held.taken else release_held(self.workflow.client, held.unfinished())
-        return WorkflowWorkerResult(applied=applied, released=released)
+        settlement.raise_refusal()
+        return settled_result(settlement, released)
 
     def _should_claim_any_state(self) -> bool:
         if not self.block_ms or len(self.states) <= 1:
@@ -865,10 +897,4 @@ class WorkflowWorker:
     def _merge_results(
         left: WorkflowWorkerResult, right: WorkflowWorkerResult
     ) -> WorkflowWorkerResult:
-        return WorkflowWorkerResult(
-            claimed=left.claimed + right.claimed,
-            applied=left.applied + right.applied,
-            claim_calls=left.claim_calls + right.claim_calls,
-            empty_claims=left.empty_claims + right.empty_claims,
-            released=left.released + right.released,
-        )
+        return add_counts(left, right)

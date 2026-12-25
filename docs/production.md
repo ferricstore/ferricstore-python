@@ -64,25 +64,25 @@ them.
 
 ### Keep workers running
 
-`run()` ends with an error when something is wrong between it and the server. No work is
-lost: what it held comes back when the lease runs out. But nobody works until you start it
-again.
+A worker goes on by itself after most trouble:
+
+- The connection is lost, or the server starts again: it asks again, after a pause of 0.1
+  seconds at first and 5 at most, and writes a warning to the log `ferricstore`.
+- A Flow was taken by another worker: it is counted as `lost`.
+- An error that your *handler* raises: the Flow is [tried
+  again](retry.md#when-the-handler-raises).
+
+`run()` ends with an error in three cases:
 
 | It ends with | Because |
 | --- | --- |
-| `RequestOutcomeUnknownError` | The connection was lost, or the server was started again. |
-| `ConnectionRefusedError` or another `OSError` | The server cannot be reached. |
-| `StaleLeaseError` | A handler took longer than its lease, and another worker has the Flow. Take a longer lease, or [extend it](worker.md#long-work). |
-
-An error that your *handler* raises does not end the worker: the Flow is
-[tried again](retry.md#when-the-handler-raises).
+| `ConnectionRefusedError`, another `OSError` or `RequestOutcomeUnknownError` | The server could not be reached even once. The address may be wrong. |
+| `FerricStoreError` | The server refused what the worker asked, such as its password or its rights. |
+| the handler's own error | The worker has `exception_policy="raise"`. |
 
 Either start `run` again, as the program above does, or let the process end and have your
 service manager start it: `Restart=always` in systemd, a Deployment in Kubernetes. Do one of
-the two for every worker.
-
-Queue workers and workflow workers, and the async `AsyncQueueFlowWorker`, can run again.
-`AsyncQueue` and `AsyncWorkflow` objects cannot: make a new one, or let the process end.
+the two for every worker. The same worker object can run again until you close it.
 
 ### Stop without losing time
 
@@ -195,7 +195,7 @@ stuck = client.stuck("invoice", partition_key=shop, older_than_ms=60_000, count=
 print("waiting:", counts[b"queued"])
 print("failed:", counts[b"failed"])
 print("stuck:", len(stuck))
-oldest_ms = waiting[0].raw[b"updated_at_ms"]
+oldest_ms = waiting[0].updated_at_ms
 print("oldest waits for", int(time.time() - oldest_ms / 1_000) // 60, "minutes")
 ```
 

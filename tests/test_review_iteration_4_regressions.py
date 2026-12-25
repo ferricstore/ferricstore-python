@@ -105,11 +105,7 @@ def test_async_topology_endpoint_lifecycle_has_a_bounded_mixin() -> None:
 
 
 def test_async_worker_completion_has_a_bounded_domain_mixin() -> None:
-    completion_methods = {
-        "_finish_batch",
-        "_complete_successes",
-        "_handle_failures",
-    }
+    completion_methods = {"_finish_batch"}
 
     assert (
         _class_methods("async_worker_completion", "AsyncWorkerCompletionMixin")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ferricstore.batch_core import require_batch_items, run_async_fanout
+from ferricstore.batch_core import batch_results, require_batch_items, run_async_fanout
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_commands import (
     _compact_pipeline_payload_from_raw,
@@ -25,14 +25,15 @@ from ferricstore.protocol_lifecycle import (
     PendingRequestCapacityError,
     check_batch_item_limit,
 )
-from ferricstore.protocol_pipeline_codec import _blocks_forever, _pipeline_frame_supported
+from ferricstore.protocol_pipeline_codec import _command_wait_s, _pipeline_frame_supported
 from ferricstore.protocol_planning import PreparedCommand
 from ferricstore.protocol_push import (
     _is_complete_and_claim_pair,
     _try_complete_and_claim_payload,
     _unpack_complete_and_claim_value,
 )
-from ferricstore.protocol_responses import _flow_many_group_values, _pipeline_pair_list
+from ferricstore.protocol_response_values import _batch_answers, _flow_many_group_answers
+from ferricstore.protocol_responses import _pipeline_pair_list
 
 
 class AsyncProtocolBatchMixin:
@@ -56,6 +57,7 @@ class AsyncProtocolBatchMixin:
             timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
             exact_lane: bool = False,
             expected_collection_items: int | None = None,
+            wait_s: float = 0.0,
         ) -> ProtocolResponse: ...
 
         async def _request_on_lane(
@@ -67,6 +69,7 @@ class AsyncProtocolBatchMixin:
             *,
             timeout: float | object | None = _USE_ADAPTER_TIMEOUT,
             expected_collection_items: int | None = None,
+            wait_s: float = 0.0,
         ) -> ProtocolResponse: ...
 
         def _response_value(self, response: ProtocolResponse) -> Any: ...
@@ -106,7 +109,7 @@ class AsyncProtocolBatchMixin:
             pending_limit,
             getattr(self, "compression", "none"),
         )
-        if not enabled:
+        if not enabled or not getattr(self, "_compact_pipeline", True):
             return None
         try:
             return _compact_pipeline_payload_from_raw(
@@ -363,8 +366,7 @@ class AsyncProtocolBatchMixin:
                     payload,
                     _FLAG_CUSTOM_PAYLOAD,
                 )
-                group_values = self._response_value(response)
-                return _flow_many_group_values(group_values, count)
+                return _flow_many_group_answers(response, self._response_value, count)
 
             groups = await run_async_fanout(
                 flow_many_payloads,
@@ -372,7 +374,7 @@ class AsyncProtocolBatchMixin:
                 concurrent=concurrent_flow_many,
                 max_concurrency=_ASYNC_ADAPTER_FANOUT_LIMIT,
             )
-            return [value for group in groups for value in group]
+            return batch_results([answer for group in groups for answer in group])
 
         compact_payload = self._build_compact_raw_pipeline(
             commands,
@@ -392,7 +394,7 @@ class AsyncProtocolBatchMixin:
                 operation="protocol PIPELINE",
             )
             if _pipeline_pair_list(values):
-                return [self._batch_item_value(item) for item in values]
+                return batch_results(_batch_answers(values, self._batch_item_value))
             return values
 
         if protocol_commands is None:
@@ -405,18 +407,18 @@ class AsyncProtocolBatchMixin:
                 zip(commands, protocol_commands, strict=True)
             ):
                 command_lane = command.lane_id if routed_lane is None else routed_lane
-                blocks_forever = (
-                    prepared_commands[index].blocks_forever
+                wait_s = (
+                    prepared_commands[index].wait_s
                     if prepared_commands is not None
-                    else _blocks_forever(raw_command)
+                    else _command_wait_s(raw_command)
                 )
-                if blocks_forever:
+                if wait_s:
                     response = await request(
                         command.opcode,
                         command_lane,
                         command.payload,
                         command.flags,
-                        timeout=None,
+                        wait_s=wait_s,
                     )
                 else:
                     response = await request(
@@ -449,7 +451,7 @@ class AsyncProtocolBatchMixin:
             operation="protocol PIPELINE",
         )
 
-        return [self._batch_item_value(item) for item in values]
+        return batch_results(_batch_answers(values, self._batch_item_value))
 
 
 __all__ = ["AsyncProtocolBatchMixin"]

@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from types import TracebackType
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from ferricstore.async_client_core import AsyncFlowClient
 from ferricstore.async_ownership import (
@@ -37,6 +37,7 @@ from ferricstore.async_workflow_execution import (
 )
 from ferricstore.async_workflow_producer import _AsyncWorkflowProducerMixin
 from ferricstore.async_workflow_types import AsyncWorkflowWorkerResult
+from ferricstore.claim_limits import async_claim_within_limit
 from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, own_partition_scope
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
@@ -53,6 +54,7 @@ from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
 from ferricstore.mutation_core import JobMutation
+from ferricstore.policy_args import merge_state_policies
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -70,6 +72,7 @@ from ferricstore.types import (
 from ferricstore.worker_core import (
     AsyncWorkerInvocationTracker,
     CloseDeadline,
+    add_counts,
     task_terminal_error,
     validate_worker_idle_timing,
 )
@@ -79,6 +82,8 @@ from ferricstore.worker_drain import (
     WorkerDrain,
     drain_async_worker,
 )
+from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
+from ferricstore.worker_recovery import ServerPauses, Settlement
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
 from ferricstore.workflow_routing import put_back_async, route_jobs, stamp_jobs
@@ -90,6 +95,8 @@ from ferricstore.workflow_types import (
     Transition,
     complete,
 )
+
+_AsyncHandlerT = TypeVar("_AsyncHandlerT", bound=AsyncWorkflowHandler)
 
 
 class AsyncWorkflow(_AsyncWorkflowProducerMixin):
@@ -145,6 +152,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         command_connections: int | None = None,
         claim_connections: int | None = None,
         batch_size: int = 10,
+        lease_ms: int = 30_000,
+        lease_renewal: bool = True,
         claim_partition_batch_size: int = 1,
         server_shards: int = 16,
         idle_sleep_s: float = 0.1,
@@ -187,6 +196,11 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             claim_connections: How many connections to use for claims. Only when ``client`` or
                 ``claim_client`` is an address.
             batch_size: How many Flows to claim at once.
+            lease_ms: How long a worker holds a claimed Flow, in milliseconds. The worker
+                renews it until the handler is done, so this is how long the work of a
+                crashed worker waits for another one.
+            lease_renewal: ``False`` does not renew: another worker starts the same work when
+                a handler takes longer than ``lease_ms``.
             claim_partition_batch_size: How many of ``partition_keys`` one claim asks.
             server_shards: Kept for older programs; not used by workflows.
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
@@ -219,6 +233,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         server_shards = _validate_server_shards(server_shards)
         concurrency = validate_positive_int(concurrency, name="concurrency")
         batch_size = validate_positive_int(batch_size, name="batch_size")
+        lease_ms = validate_positive_int(lease_ms, name="lease_ms")
+        lease_renewal = validate_bool(lease_renewal, name="lease_renewal")
         claim_partition_batch_size = validate_positive_int(
             claim_partition_batch_size,
             name="claim_partition_batch_size",
@@ -298,6 +314,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self.workers = workers
         self.concurrency = concurrency
         self.batch_size = min(batch_size, FLOW_MANY_BATCH_LIMIT)
+        self.lease_ms = lease_ms
+        self.lease_renewal = lease_renewal
         self._claim_preference = claim_preference
         self.claim_partition_batch_size = claim_preference.page_size(
             claim_partition_batch_size, self.partition_keys, state_count=1
@@ -336,6 +354,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self._tasks: list[asyncio.Task[None]] = []
         self._task_phases: dict[asyncio.Task[Any], str] = {}
         self._drain = WorkerDrain()
+        if keeps_leases(self.client, self.lease_renewal):
+            self._drain.keeper = AsyncLeaseKeeper(
+                self.client, self._drain, lambda _state: self.lease_ms
+            )
         self._totals = AsyncWorkflowWorkerResult()
         self._close_started = False
         self._closed = False
@@ -352,7 +374,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         on_error: AsyncErrorMode | None = None,
         retry_policy: RetryPolicy | None = None,
         budget: BudgetPolicy | None = None,
-    ) -> Callable[[AsyncWorkflowHandler], AsyncWorkflowHandler]:
+    ) -> Callable[[_AsyncHandlerT], _AsyncHandlerT]:
         """Make a function the handler of a state. Use it as a decorator.
 
         Args:
@@ -405,7 +427,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         on_error: AsyncErrorMode | None = None,
         retry_policy: RetryPolicy | None = None,
         budget: BudgetPolicy | None = None,
-    ) -> Callable[[AsyncWorkflowHandler], AsyncWorkflowHandler]:
+    ) -> Callable[[_AsyncHandlerT], _AsyncHandlerT]:
         """The same as ``state``.
 
         Args:
@@ -446,7 +468,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         )
         resolved_mode = normalize_flow_state_mode(mode)
 
-        def decorate(handler: AsyncWorkflowHandler) -> AsyncWorkflowHandler:
+        def decorate(handler: _AsyncHandlerT) -> _AsyncHandlerT:
             if state_name in self.handlers:
                 raise ValueError(f"duplicate workflow state: {state_name!r}")
             self.handlers[state_name] = handler
@@ -472,6 +494,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         *,
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
+        states: Mapping[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -487,6 +513,14 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             retry_policy: How to retry failed work of this workflow. The workflow's own
                 ``retry_policy`` when left out.
             retry: The same thing under a shorter name. Give only one of the two.
+            states: Settings for single states that ``@workflow.state`` does not take, such as
+                ``FlowStatePolicy(max_running=5)``. They are added to those of the decorator.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created.
                 ``"infinity"`` never gives up.
@@ -527,8 +561,11 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             retry_policy=retry_policy,
             retry=retry,
             default_retry=self.retry_policy,
-            states=state_policies,
+            states=merge_state_policies(state_policies, states),
             include_states=True,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
@@ -660,13 +697,12 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         if state_name not in self.handlers:
             raise ValueError(f"no handler for workflow state: {state_name!r}")
         partition_key, partition_keys = self._next_claim_partition(worker_index)
-        limit = self.batch_size
         claim_kwargs = {
             "state": state_name,
             "worker": f"{self.type}:async-workflow:{worker_index}",
             "partition_key": partition_key,
             "partition_keys": partition_keys,
-            "limit": limit,
+            "lease_ms": self.lease_ms,
             "priority": self.priority,
             "reclaim_expired": None,
             "block_ms": self.block_ms,
@@ -674,43 +710,49 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
                 self._own_partitions, partition_key, partition_keys
             ),
         }
-        if self.claim_values is not None or self.claim_payload:
-            jobs = cast(
+
+        async def claim(limit: int) -> list[AsyncFlowJob]:
+            options = cast(Any, {**claim_kwargs, "limit": limit})
+            if self.claim_values is not None or self.claim_payload:
+                return cast(
+                    list[AsyncFlowJob],
+                    await self.claim_client.claim_due(
+                        self.type,
+                        **options,
+                        payload=self.claim_payload,
+                        values=self.claim_values,
+                        value_max_bytes=self.value_max_bytes,
+                    ),
+                )
+            return cast(
                 list[AsyncFlowJob],
-                await self.claim_client.claim_due(
-                    self.type,
-                    **cast(Any, claim_kwargs),
-                    payload=self.claim_payload,
-                    values=self.claim_values,
-                    value_max_bytes=self.value_max_bytes,
-                ),
+                await self.claim_client.claim_flows(self.type, **options, include_state=True),
             )
-        else:
-            jobs = cast(
-                list[AsyncFlowJob],
-                await self.claim_client.claim_flows(
-                    self.type, **cast(Any, claim_kwargs), include_state=True
-                ),
-            )
+
+        jobs = await async_claim_within_limit(claim, self.batch_size)
         return await self._handle_claimed(jobs, state_name)
 
     async def _run_once_any_state(self, worker_index: int) -> AsyncWorkflowWorkerResult:
         self._set_current_phase("claim")
         partition_key, partition_keys = self._next_claim_partition(worker_index)
-        jobs = await self.claim_client.claim_flows(
-            self.type,
-            states=list(self.states),
-            worker=f"{self.type}:async-workflow:{worker_index}",
-            partition_key=partition_key,
-            partition_keys=partition_keys,
-            limit=self.batch_size,
-            priority=self.priority,
-            reclaim_expired=None,
-            block_ms=self.block_ms,
-            include_state=True,
-            **self._claim_preference.options_for_scope(
-                self._own_partitions, partition_key, partition_keys
+        jobs = await async_claim_within_limit(
+            lambda limit: self.claim_client.claim_flows(
+                self.type,
+                states=list(self.states),
+                worker=f"{self.type}:async-workflow:{worker_index}",
+                partition_key=partition_key,
+                partition_keys=partition_keys,
+                lease_ms=self.lease_ms,
+                limit=limit,
+                priority=self.priority,
+                reclaim_expired=None,
+                block_ms=self.block_ms,
+                include_state=True,
+                **self._claim_preference.options_for_scope(
+                    self._own_partitions, partition_key, partition_keys
+                ),
             ),
+            self.batch_size,
         )
         return await self._handle_claimed(cast(list[AsyncFlowJob], jobs), None)
 
@@ -725,7 +767,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         routed = route_jobs(jobs, asked, self.handlers.__contains__)
         released = await put_back_async(self.client, routed.elsewhere)
         batches = self._drain.hold_states(routed.here)
-        handled = await handle_held_batches(self, self._drain, batches)
+        handled = await handle_held_batches(self, self._drain, batches, self.type)
         return self._merge(
             handled,
             AsyncWorkflowWorkerResult(claim_calls=1, claimed=len(jobs), released=released),
@@ -744,10 +786,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         """Work until ``stop()`` or ``drain()`` is called.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The loops have stopped, and this object
-                cannot run again: make a new one, or let the program end and start again.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: It runs already, or is closed.
 
         Example:
@@ -791,7 +833,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             1
         """
         self._ensure_open()
-        if self._tasks:
+        if any(not task.done() for task in self._tasks):
             raise RuntimeError("workflow already started")
         self._stop_event.clear()
         self._drain.reset()
@@ -961,12 +1003,10 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self._tasks = still_running
 
     async def _settle_drained(self, held: HeldJobs) -> None:
-        def record(applied: int, released: int) -> None:
-            self._totals = self._merge(
-                self._totals, AsyncWorkflowWorkerResult(applied=applied, released=released)
-            )
+        def record(settled: AsyncWorkflowWorkerResult) -> None:
+            self._totals = self._merge(self._totals, settled)
 
-        await apply_taken_batch(self, held, record=record)
+        await apply_taken_batch(self, held, Settlement(self.type), record)
 
     async def close(self, timeout: float | None = 5.0) -> None:
         """Stop, wait for the running handlers, and close the connections the workflow opened.
@@ -1007,6 +1047,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self.stop()
         await deadline.wait_tasks(self._tasks, timeout_message)
         await self._invocations.wait_for_idle(deadline, timeout_message)
+        if isinstance(self._drain.keeper, AsyncLeaseKeeper):
+            await self._drain.keeper.close()
         worker_error, worker_traceback = self._consume_worker_tasks()
         cleanup_error = await self._close_owned_resources(deadline, timeout_message)
 
@@ -1070,17 +1112,20 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         task = asyncio.current_task()
         if task is not None:
             self._task_phases[task] = "claim"
+        pauses = ServerPauses(f"{self.type}:async-workflow:{worker_index}")
         try:
             while self._running:
-                result = await self.run_once(worker_index=worker_index)
+                try:
+                    result = await self.run_once(worker_index=worker_index)
+                except Exception as error:
+                    if self._stop_event.is_set():
+                        raise
+                    await self._wait_idle(pauses.after(error))
+                    continue
+                pauses.reached()
                 self._totals = self._merge(self._totals, result)
                 if result.claimed == 0:
-                    self._set_current_phase("idle")
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(
-                            self._stop_event.wait(),
-                            timeout=self.idle_sleep_s,
-                        )
+                    await self._wait_idle(self.idle_sleep_s)
         except asyncio.CancelledError:
             if not self._stop_event.is_set():
                 raise
@@ -1091,6 +1136,11 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             if task is not None:
                 self._task_phases.pop(task, None)
             self._running = False
+
+    async def _wait_idle(self, timeout_s: float) -> None:
+        self._set_current_phase("idle")
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout_s)
 
     def _set_current_phase(self, phase: str) -> None:
         task = asyncio.current_task()
@@ -1182,13 +1232,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         left: AsyncWorkflowWorkerResult,
         right: AsyncWorkflowWorkerResult,
     ) -> AsyncWorkflowWorkerResult:
-        return AsyncWorkflowWorkerResult(
-            claimed=left.claimed + right.claimed,
-            applied=left.applied + right.applied,
-            claim_calls=left.claim_calls + right.claim_calls,
-            empty_claims=left.empty_claims + right.empty_claims,
-            released=left.released + right.released,
-        )
+        return add_counts(left, right)
 
 
 _ASYNC_WORKFLOW_CLIENT_EXPORTS = frozenset({"AsyncWorkflowClient"})

@@ -1,0 +1,414 @@
+"""Tells the server how the handlers of a claimed batch ended, for the workers.
+
+The steps are generators: they yield each request as a function and get its answer back, so
+sync and async workers share them. A Flow that the worker lost is counted, and any other
+refusal is raised only after all of the batch had its turn.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+from collections.abc import Callable, Generator, Iterable, Sequence
+from functools import partial
+from typing import Any, Protocol, TypeVar
+
+from ferricstore.batch_core import BatchValueMatcher
+from ferricstore.client_helpers import _job_mutation_command_args
+from ferricstore.errors import FerricStoreError
+from ferricstore.mutation_core import JobMutation, MutationBatchPlan, MutationKind
+from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_recovery import (
+    Settlement,
+    from_handler,
+    is_local_failure,
+    unstorable_message,
+)
+from ferricstore.workflow_applied import AppliedWorkflowStep
+from ferricstore.workflow_types import (
+    FLOW_MANY_BATCH_LIMIT,
+    Complete,
+    Fail,
+    Release,
+    Retry,
+    Transition,
+    complete,
+)
+
+_Result = TypeVar("_Result")
+
+#: One request: it gives the answer, or something to await for it.
+Request = Callable[[], Any]
+Steps = Generator[Request, Any, _Result]
+Handled = tuple[Any, Any]
+
+
+class HandledJobs(Protocol):
+    """The jobs of a batch by how their handlers ended."""
+
+    jobs: list[Any]
+    first_result: Any
+    mixed_results: list[tuple[Any, Any]] | None
+    failures: list[tuple[Any, Exception]] | None
+    released: list[tuple[Any, Release]] | None
+
+
+def run_steps(steps: Steps[_Result]) -> _Result:
+    """Send the requests one after the other."""
+    try:
+        request = next(steps)
+        while True:
+            try:
+                answer = request()
+            except BaseException as error:
+                request = steps.throw(error)
+            else:
+                request = steps.send(answer)
+    except StopIteration as done:
+        return done.value  # type: ignore[no-any-return]
+
+
+async def run_steps_async(steps: Steps[_Result]) -> _Result:
+    """Async counterpart to :func:`run_steps`."""
+    try:
+        request = next(steps)
+        while True:
+            try:
+                answer = request()
+                if inspect.isawaitable(answer):
+                    answer = await answer
+            except BaseException as error:
+                request = steps.throw(error)
+            else:
+                request = steps.send(answer)
+    except StopIteration as done:
+        return done.value  # type: ignore[no-any-return]
+
+
+def _ask(request: Request, count: int, settlement: Settlement, operation: str) -> Steps[int]:
+    """Send one request for ``count`` Flows, and say how many the server took."""
+    try:
+        response = yield request
+    except FerricStoreError as error:
+        response = settlement.answers(error, count)
+    if response is None:
+        return count
+    return settlement.count(response, count, operation=operation)
+
+
+def _refusal(client: Any, mutation: Callable[[], JobMutation]) -> Exception | None:
+    """Why the command that ends a Flow this way cannot be made, or ``None``."""
+    codec = getattr(client, "codec", None)
+    if codec is None:
+        return None
+    try:
+        _job_mutation_command_args(codec, mutation(), now_ms=0)
+    except Exception as error:
+        return error
+    return None
+
+
+def completed_or_lost(
+    worker: str, complete: Callable[[], int], count: int
+) -> QueueFlowWorkerResult:
+    """Complete ``count`` Flows and count those the worker lost. Raises any other refusal."""
+    settlement = Settlement(worker)
+    try:
+        completed = complete()
+    except FerricStoreError as error:
+        completed = settlement.count(
+            settlement.answers(error, count), count, operation="FLOW.COMPLETE_MANY"
+        )
+        settlement.raise_refusal()
+    return QueueFlowWorkerResult(completed=completed, lost=settlement.lost)
+
+
+def finish_queue_batch(
+    client: Any,
+    handled: HandledJobs,
+    *,
+    worker: str,
+    on_error: str,
+    independent: bool,
+    release: Callable[[Any, Sequence[tuple[Any, Release]]], Any],
+) -> Steps[QueueFlowWorkerResult]:
+    """Complete, retry, fail and release the jobs of a queue worker's batch."""
+    settlement = Settlement(worker)
+    released = handled.released or []
+    try:
+        results = handled.mixed_results
+        if results is None:
+            results = [(job, handled.first_result) for job in handled.jobs]
+        completed, failures = yield from _complete_jobs(
+            client,
+            results,
+            same=handled.mixed_results is None,
+            independent=independent,
+            settlement=settlement,
+        )
+        failed = 0
+        if failures:
+            if on_error == "raise":
+                raise from_handler(failures[0][1])
+            messages = [(job, unstorable_message(error)) for job, error in failures]
+            failed = yield from _end_failed(client, messages, "fail", independent, settlement)
+        retried = 0
+        errors = handled.failures or []
+        if errors:
+            if on_error == "raise":
+                raise from_handler(errors[0][1])
+            messages = [(job, str(error)) for job, error in errors]
+            ended = yield from _end_failed(client, messages, on_error, independent, settlement)
+            if on_error == "fail":
+                failed += ended
+            else:
+                retried = ended
+    except BaseException:
+        if released:
+            with contextlib.suppress(Exception):
+                yield lambda: release(client, released)
+        raise
+    given_back = (yield lambda: release(client, released)) if released else 0
+    settlement.raise_refusal()
+    return QueueFlowWorkerResult(
+        completed=completed,
+        retried=retried,
+        failed=failed,
+        released=given_back,
+        lost=settlement.lost,
+    )
+
+
+def _complete_jobs(
+    client: Any,
+    results: Sequence[Handled],
+    *,
+    same: bool,
+    independent: bool,
+    settlement: Settlement,
+) -> Steps[tuple[int, list[tuple[Any, Exception]]]]:
+    """Complete the jobs. Returns also those whose result cannot be stored."""
+    if not results:
+        return 0, []
+    try:
+        completed = yield from _complete_storable(
+            client, results, same=same, independent=independent, settlement=settlement
+        )
+        return completed, []
+    except Exception as error:
+        if not is_local_failure(error):
+            raise
+        refusals = [_refusal(client, partial(_completion, *each)) for each in results]
+        if not any(refusals):
+            raise
+    storable = [each for each, refusal in zip(results, refusals, strict=True) if refusal is None]
+    completed = 0
+    if storable:
+        completed = yield from _complete_storable(
+            client, storable, same=False, independent=independent, settlement=settlement
+        )
+    return completed, [
+        (job, refusal)
+        for (job, _result), refusal in zip(results, refusals, strict=True)
+        if refusal is not None
+    ]
+
+
+def _completion(job: Any, result: Any) -> JobMutation:
+    return JobMutation(MutationKind.COMPLETE, job, {"result": result})
+
+
+def _complete_storable(
+    client: Any,
+    results: Sequence[Handled],
+    *,
+    same: bool,
+    independent: bool,
+    settlement: Settlement,
+) -> Steps[int]:
+    if same:
+        jobs = [job for job, _result in results]
+        return (
+            yield from _ask(
+                lambda: client.complete_jobs(jobs, result=results[0][1], independent=independent),
+                len(jobs),
+                settlement,
+                "FLOW.COMPLETE_MANY",
+            )
+        )
+    complete_job_results = getattr(client, "complete_job_results", None)
+    if callable(complete_job_results):
+        return (
+            yield from _ask(
+                lambda: complete_job_results(list(results)),
+                len(results),
+                settlement,
+                "FLOW.COMPLETE batch",
+            )
+        )
+    completed = 0
+    for job, result in results:
+        completed += yield from _ask(
+            partial(
+                client.complete,
+                job.id,
+                lease_token=job.lease_token,
+                fencing_token=job.fencing_token,
+                partition_key=job.partition_key,
+                result=result,
+                return_record=False,
+            ),
+            1,
+            settlement,
+            "FLOW.COMPLETE",
+        )
+    return completed
+
+
+def _end_failed(
+    client: Any,
+    failures: Sequence[tuple[Any, str]],
+    how: str,
+    independent: bool,
+    settlement: Settlement,
+) -> Steps[int]:
+    """Fail the jobs, or give them back to be tried again. Each keeps its message."""
+    grouped: dict[str, list[Any]] = {}
+    for job, message in failures:
+        grouped.setdefault(message, []).append(job)
+    kind = MutationKind.FAIL if how == "fail" else MutationKind.RETRY
+    apply_job_mutations = getattr(client, "apply_job_mutations", None)
+    if len(grouped) > 1 and callable(apply_job_mutations):
+        plan = MutationBatchPlan.build(
+            JobMutation(kind, job, {"error": message}) for job, message in failures
+        )
+        return (
+            yield from _ask(
+                lambda: apply_job_mutations(plan.mutations),
+                len(plan),
+                settlement,
+                "Flow failure mutation batch",
+            )
+        )
+    many = client.fail_many if how == "fail" else client.retry_many
+    ended = 0
+    for message, jobs in grouped.items():
+        ended += yield from _ask(
+            partial(many, None, jobs, error=message, independent=independent),
+            len(jobs),
+            settlement,
+            "FLOW.FAIL_MANY" if how == "fail" else "FLOW.RETRY_MANY",
+        )
+    return ended
+
+
+def settle_workflow_batch(
+    client: Any,
+    jobs: Iterable[Any],
+    outcomes: Iterable[Any],
+    *,
+    on_error: str,
+    uniform: Callable[[Sequence[Any], Any], Any],
+    mutation: Callable[[Any, Any], JobMutation],
+    settlement: Settlement,
+) -> Steps[None]:
+    """Move the Flows of a workflow worker's batch on, as their handlers answered.
+
+    ``uniform`` sends one answer for several Flows, and ``mutation`` describes one Flow's.
+    """
+    open_jobs: list[Handled] = []
+    for job, outcome in zip(jobs, outcomes, strict=True):
+        if not isinstance(outcome, AppliedWorkflowStep):
+            open_jobs.append((job, _as_outcome(outcome)))
+        elif outcome.error is not None:
+            settlement.failed_after_step(outcome.error, ends_worker=on_error == "raise")
+        elif outcome.parked:
+            settlement.taken += 1
+        elif outcome.has_continuation:
+            open_jobs.append((outcome.job, _as_outcome(outcome.continuation)))
+        else:
+            raise FerricStoreError("applied workflow step lost its handler continuation")
+    if not open_jobs:
+        return
+    send = _Outcomes(client, uniform, mutation, settlement)
+    try:
+        yield from send.all(open_jobs)
+        return
+    except Exception as error:
+        if not is_local_failure(error):
+            raise
+        refusals = [_refusal(client, partial(mutation, *each)) for each in open_jobs]
+        if not any(refusals):
+            raise
+    storable = [each for each, refusal in zip(open_jobs, refusals, strict=True) if refusal is None]
+    unstored = [
+        (job, refusal)
+        for (job, _outcome), refusal in zip(open_jobs, refusals, strict=True)
+        if refusal is not None
+    ]
+    if storable:
+        yield from send.all(storable)
+    if on_error == "raise":
+        raise from_handler(unstored[0][1])
+    yield from send.all([(job, Fail(error=unstorable_message(error))) for job, error in unstored])
+
+
+def _as_outcome(value: Any) -> Any:
+    if isinstance(value, (Transition, Complete, Retry, Fail, Release)):
+        return value
+    return complete(result=value)
+
+
+class _Outcomes:
+    """Sends the outcomes of a batch in as few requests as it can."""
+
+    def __init__(
+        self,
+        client: Any,
+        uniform: Callable[[Sequence[Any], Any], Any],
+        mutation: Callable[[Any, Any], JobMutation],
+        settlement: Settlement,
+    ) -> None:
+        self._client = client
+        self._uniform = uniform
+        self._mutation = mutation
+        self._settlement = settlement
+
+    def all(self, handled: Sequence[Handled]) -> Steps[None]:
+        first = handled[0][1]
+        matcher = BatchValueMatcher(first)
+        if all(matcher.matches(outcome) for _job, outcome in handled):
+            jobs = [job for job, _outcome in handled]
+            for start in range(0, len(jobs), FLOW_MANY_BATCH_LIMIT):
+                yield from self._same(jobs[start : start + FLOW_MANY_BATCH_LIMIT], first)
+            return
+        apply_job_mutations = getattr(self._client, "apply_job_mutations", None)
+        if not callable(apply_job_mutations):
+            for job, outcome in handled:
+                yield from self._same([job], outcome)
+            return
+        plan = MutationBatchPlan.build(self._mutation(job, outcome) for job, outcome in handled)
+        self._settlement.taken += yield from _ask(
+            lambda: apply_job_mutations(plan.mutations),
+            len(plan),
+            self._settlement,
+            "Flow workflow mutation batch",
+        )
+
+    def _same(self, jobs: Sequence[Any], outcome: Any) -> Steps[None]:
+        self._settlement.taken += yield from _ask(
+            lambda: self._uniform(jobs, outcome),
+            len(jobs),
+            self._settlement,
+            "Flow workflow batch",
+        )
+
+
+__all__ = [
+    "Steps",
+    "completed_or_lost",
+    "finish_queue_batch",
+    "run_steps",
+    "run_steps_async",
+    "settle_workflow_batch",
+]

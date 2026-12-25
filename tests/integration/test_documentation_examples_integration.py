@@ -115,11 +115,15 @@ def test_comments_on_ferricstore2(tmp_path: Path) -> None:
 
 @_on_ferricstore2
 @pytest.mark.parametrize("path", _GUIDES, ids=lambda path: path.name)
-def test_guides_on_ferricstore2(path: Path, tmp_path: Path) -> None:
+def test_guides_on_ferricstore2(
+    path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if guide_server(path) == "ferricstore":
         return
     https = any(DOCUMENTED_HTTP_URL in example.code for example in _GUIDES[path] if example.runs)
     with _node(_certificate(tmp_path) if https else None) as (url, http_url):
+        # Programs of the guides read the address from here. It may name another server.
+        monkeypatch.setenv("FERRICSTORE_URL", url)
         assert run_guide(_GUIDES[path], url, http_url=http_url) is None
 
 

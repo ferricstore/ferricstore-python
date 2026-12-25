@@ -162,6 +162,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "HttpAdapter": ("ferricstore.http_adapter", "HttpAdapter"),
     "HttpError": ("ferricstore.errors", "HttpError"),
     "InvalidCommandError": ("ferricstore.errors", "InvalidCommandError"),
+    "JobMutation": ("ferricstore.mutation_core", "JobMutation"),
     "JsonCodec": ("ferricstore.codecs", "JsonCodec"),
     "KeyInfo": ("ferricstore.types", "KeyInfo"),
     "LockHeldError": ("ferricstore.errors", "LockHeldError"),
@@ -170,6 +171,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ferricstore.protocol_negotiation",
         "MINIMUM_SERVER_VERSION",
     ),
+    "MutationKind": ("ferricstore.mutation_core", "MutationKind"),
     "OverloadedError": ("ferricstore.errors", "OverloadedError"),
     "PartitionKey": ("ferricstore.types", "PartitionKey"),
     "PolicySnapshot": ("ferricstore.policy_types", "PolicySnapshot"),
@@ -199,6 +201,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ScheduleFireResult": ("ferricstore.schedule_types", "ScheduleFireResult"),
     "ScheduleRecord": ("ferricstore.schedule_types", "ScheduleRecord"),
     "StaleLeaseError": ("ferricstore.errors", "StaleLeaseError"),
+    "TransactionAbortedError": ("ferricstore.errors", "TransactionAbortedError"),
+    "GovernanceError": ("ferricstore.errors", "GovernanceError"),
     "StalePolicyGenerationError": (
         "ferricstore.errors",
         "StalePolicyGenerationError",
@@ -286,6 +290,7 @@ if TYPE_CHECKING:
         FlowAlreadyExistsError,
         FlowNotFoundError,
         FlowWrongStateError,
+        GovernanceError,
         HttpError,
         InvalidCommandError,
         LockHeldError,
@@ -294,6 +299,7 @@ if TYPE_CHECKING:
         RequestOutcomeUnknownError,
         StaleLeaseError,
         StalePolicyGenerationError,
+        TransactionAbortedError,
     )
     from ferricstore.flow_query_dsl import FlowQuery
     from ferricstore.flow_query_dsl_types import (
@@ -326,6 +332,7 @@ if TYPE_CHECKING:
         FlowQueryUsage,
     )
     from ferricstore.http_adapter import AsyncHttpAdapter, HttpAdapter
+    from ferricstore.mutation_core import JobMutation, MutationKind
     from ferricstore.policy_types import PolicySnapshot
     from ferricstore.protocol import (
         AsyncProtocolAdapter,
@@ -340,6 +347,7 @@ if TYPE_CHECKING:
         TopologyProtocolAdapterPool,
     )
     from ferricstore.protocol_negotiation import MINIMUM_SERVER_VERSION
+    from ferricstore.queue_api import Queue, QueueClient
     from ferricstore.retry_policy import RetryPolicy
     from ferricstore.schedule_types import ScheduleFireDueResult, ScheduleFireResult, ScheduleRecord
     from ferricstore.types import (
@@ -364,8 +372,6 @@ if TYPE_CHECKING:
         RateLimitResult,
     )
     from ferricstore.worker import (
-        Queue,
-        QueueClient,
         QueueFlowWorker,
         QueueFlowWorkerResult,
         Worker,
@@ -482,14 +488,17 @@ __all__ = [
     "FlowStatePolicy",
     "FlowWorkflow",
     "FlowWrongStateError",
+    "GovernanceError",
     "GovernanceOverview",
     "HttpAdapter",
     "HttpError",
     "InvalidCommandError",
+    "JobMutation",
     "JsonCodec",
     "KeyInfo",
     "LockHeldError",
     "LockNotOwnedError",
+    "MutationKind",
     "OverloadedError",
     "PartitionKey",
     "PolicySnapshot",
@@ -518,6 +527,7 @@ __all__ = [
     "StaleLeaseError",
     "StalePolicyGenerationError",
     "TopologyProtocolAdapterPool",
+    "TransactionAbortedError",
     "TransactionSession",
     "Transition",
     "ValueConfig",

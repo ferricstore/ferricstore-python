@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import logging
+import math
 import socket
 import struct
 import threading
@@ -57,7 +58,7 @@ from ferricstore.protocol import (
 from ferricstore.protocol_codec import MAX_VALUE_NESTING
 from ferricstore.protocol_lifecycle import PendingRequestCapacityError
 from ferricstore.protocol_pipeline_codec import (
-    _blocks_forever,
+    _command_wait_s,
     _expected_command_collection_items,
     _expected_payload_collection_items,
 )
@@ -3601,7 +3602,7 @@ def test_protocol_blocking_zero_timeout_disables_adapter_request_deadline(monkey
     adapter._request = request
 
     assert adapter.execute_command("BLPOP", "jobs", 0) is None
-    assert captured["timeout"] is None
+    assert captured["wait_s"] == math.inf
 
 
 def test_async_protocol_blocking_zero_timeout_disables_adapter_request_deadline():
@@ -3620,7 +3621,7 @@ def test_async_protocol_blocking_zero_timeout_disables_adapter_request_deadline(
         adapter._request = request
 
         assert await adapter.execute_command("BLPOP", "jobs", 0) is None
-        assert captured["timeout"] is None
+        assert captured["wait_s"] == math.inf
 
     asyncio.run(run())
 
@@ -3749,7 +3750,7 @@ def test_protocol_submit_flow_many_payload_expands_scalar_ok_response(monkeypatc
         )
     )
 
-    assert future.result(timeout=1) == ["OK", "OK", "OK"]
+    assert future.result(timeout=1) == [b"OK", b"OK", b"OK"]
 
 
 def test_protocol_submit_flow_transition_many_payload_sends_preencoded_custom_flow_frame(
@@ -4745,7 +4746,7 @@ def test_protocol_create_many_cardinality_uses_grammar_item_marker() -> None:
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        (("XREADGROUP", "GROUP", "BLOCK", 0, "STREAMS", "orders", ">"), False),
+        (("XREADGROUP", "GROUP", "BLOCK", 0, "STREAMS", "orders", ">"), 0.0),
         (
             (
                 "XREADGROUP",
@@ -4758,20 +4759,26 @@ def test_protocol_create_many_cardinality_uses_grammar_item_marker() -> None:
                 "orders",
                 ">",
             ),
-            True,
+            math.inf,
         ),
-        (("XREAD", "STREAMS", "BLOCK", 0), False),
-        (("XREAD", "BLOCK", 0, "STREAMS", "orders", "$"), True),
-        (("BZPOPMIN", "jobs", 0), True),
-        (("BZPOPMAX", "a", "b", 1), False),
-        (("BZMPOP", 0, 1, "jobs", "MIN"), True),
-        (("BZMPOP", 2, 1, "jobs", "MAX"), False),
+        (("XREAD", "STREAMS", "BLOCK", 0), 0.0),
+        (("XREAD", "BLOCK", 0, "STREAMS", "orders", "$"), math.inf),
+        (("BZPOPMIN", "jobs", 0), math.inf),
+        (("BZPOPMAX", "a", "b", 1), 1.0),
+        (("BZMPOP", 0, 1, "jobs", "MIN"), math.inf),
+        (("BZMPOP", 2, 1, "jobs", "MAX"), 2.0),
+        (("BLPOP", "jobs", "7.5"), 7.5),
+        (("XREAD", "BLOCK", 2500, "STREAMS", "orders", "$"), 2.5),
+        (("COMMAND_EXEC", "BRPOP", "jobs", 3), 3.0),
+        (("FLOW.CLAIM_DUE", "mail", "WORKER", "w1", "BLOCK", 45_000), 45.0),
+        (("FLOW.CLAIM_DUE", "mail", "WORKER", "w1", "BLOCK", 0), 0.0),
+        (("GET", "BLPOP"), 0.0),
     ],
 )
 def test_protocol_blocking_timeout_uses_stream_command_grammar(
-    args: tuple[Any, ...], expected: bool
+    args: tuple[Any, ...], expected: float
 ) -> None:
-    assert _blocks_forever(args) is expected
+    assert _command_wait_s(args) == expected
 
 
 def test_protocol_trace_and_submit_preserve_infinite_blocking_timeout() -> None:
@@ -4786,14 +4793,14 @@ def test_protocol_trace_and_submit_preserve_infinite_blocking_timeout() -> None:
     trace_adapter._response_value = lambda response: response.value
 
     assert trace_adapter.execute_command_with_trace("BLPOP", "jobs", 0)["value"] == b"value"
-    assert trace_call["timeout"] is None
+    assert trace_call["wait_s"] == math.inf
     trace_call.clear()
     trace_adapter._request_on_lane = request
     assert (
         trace_adapter.execute_command_with_trace_on_lane(("BLPOP", "jobs", 0), 7)["value"]
         == b"value"
     )
-    assert trace_call["timeout"] is None
+    assert trace_call["wait_s"] == math.inf
 
     submit_adapter = object.__new__(ProtocolAdapter)
     submit_call: dict[str, Any] = {}
@@ -4807,11 +4814,11 @@ def test_protocol_trace_and_submit_preserve_infinite_blocking_timeout() -> None:
     submit_adapter._value_future = lambda future: future
 
     assert submit_adapter.submit_command("BLPOP", "jobs", 0) is response_future
-    assert submit_call["_expire_at_adapter_timeout"] is False
+    assert submit_call["wait_s"] == math.inf
     submit_call.clear()
     submit_adapter._submit_request_on_lane = submit
     assert submit_adapter.submit_command_on_lane(("BLPOP", "jobs", 0), 7) is response_future
-    assert submit_call["_expire_at_adapter_timeout"] is False
+    assert submit_call["wait_s"] == math.inf
 
 
 def test_async_protocol_trace_preserves_infinite_blocking_timeout() -> None:
@@ -4829,12 +4836,12 @@ def test_async_protocol_trace_preserves_infinite_blocking_timeout() -> None:
         result = await adapter.execute_command_with_trace("BLPOP", "jobs", 0)
 
         assert result["value"] == b"value"
-        assert call["timeout"] is None
+        assert call["wait_s"] == math.inf
         call.clear()
         adapter._request_on_lane = request
         result = await adapter.execute_command_with_trace_on_lane(("BLPOP", "jobs", 0), 7)
         assert result["value"] == b"value"
-        assert call["timeout"] is None
+        assert call["wait_s"] == math.inf
 
     asyncio.run(run())
 
@@ -5406,7 +5413,8 @@ def test_protocol_decodes_compact_flow_record_response():
     }
 
 
-def test_protocol_rejects_duplicate_generic_map_keys_while_decoding():
+def test_protocol_keeps_the_first_of_two_equal_map_keys():
+    """FerricStore sends a governance refusal with its code twice, the true one first."""
     payload = (
         b"\x06"
         + struct.pack(">I", 2)
@@ -5418,8 +5426,7 @@ def test_protocol_rejects_duplicate_generic_map_keys_while_decoding():
         + encode_value(b"second")
     )
 
-    with pytest.raises(FerricStoreError, match="duplicate protocol map key"):
-        decode_value(payload)
+    assert decode_value(payload) == ({b"same": b"first"}, b"")
 
 
 def test_protocol_rejects_duplicate_compact_flow_record_keys():
@@ -6526,6 +6533,25 @@ def test_protocol_fast_decodes_custom_claim_jobs_with_attributes():
     ]
 
 
+@pytest.mark.parametrize("state", [b"ready", None])
+def test_protocol_fast_decodes_custom_claim_jobs_with_the_state_alone(state: bytes | None):
+    def bin_field(value: bytes | None) -> bytes:
+        if value is None:
+            return struct.pack(">I", 0xFFFFFFFF)
+        return struct.pack(">I", len(value)) + value
+
+    rows = [
+        bin_field(id) + bin_field(None) + bin_field(b"lease") + struct.pack(">q", 7)
+        for id in (b"f1", b"f2")
+    ]
+    body = b"\x80" + struct.pack(">I", 2) + b"".join(row + bin_field(state) for row in rows)
+
+    assert _try_fast_response_value_at(0x0203, body, 0) == [
+        [b"f1", None, b"lease", 7, state],
+        [b"f2", None, b"lease", 7, state],
+    ]
+
+
 def test_protocol_fast_decodes_custom_claim_jobs_with_state_and_attributes():
     def bin_field(value: bytes | None) -> bytes:
         if value is None:
@@ -7114,7 +7140,10 @@ def test_compact_flow_many_request_exposes_exact_response_cardinality():
     assert protocol_module._expected_payload_collection_items(opcode, payload) == 2
 
 
-def test_protocol_adapter_trace_command_returns_client_and_server_timings():
+@pytest.mark.parametrize("answer_comes_first", [False, True])
+def test_protocol_adapter_trace_command_returns_client_and_server_timings(
+    answer_comes_first: bool,
+):
     header = struct.Struct(">4sBBIHQI")
     status = struct.Struct(">H")
     trace_flag = 0x01
@@ -7178,7 +7207,16 @@ def test_protocol_adapter_trace_command_returns_client_and_server_timings():
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     adapter = ProtocolAdapter("127.0.0.1", port, client_name="pytest", timeout=1.0)
+    send = adapter._send
+
+    def slow_send(*args: Any, **kwargs: Any) -> Any:
+        sent = send(*args, **kwargs)
+        time.sleep(0.05)
+        return sent
+
     try:
+        if answer_comes_first:
+            adapter._send = slow_send  # type: ignore[method-assign]
         result = adapter.execute_command_with_trace("GET", "a")
     finally:
         adapter.close()
@@ -7520,7 +7558,10 @@ def test_async_protocol_adapter_waits_for_authenticated_handshake_before_command
     assert observed_opcodes == [0x0001, 0x000C, 0x0002, 0x0101, 0x0101]
 
 
-def test_async_protocol_adapter_trace_command_returns_client_and_server_timings():
+@pytest.mark.parametrize("answer_comes_first", [False, True])
+def test_async_protocol_adapter_trace_command_returns_client_and_server_timings(
+    answer_comes_first: bool,
+):
     header = struct.Struct(">4sBBIHQI")
     status = struct.Struct(">H")
     trace_flag = 0x01
@@ -7587,6 +7628,15 @@ def test_async_protocol_adapter_trace_command_returns_client_and_server_timings(
         server = await asyncio.start_server(handle, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         adapter = AsyncProtocolAdapter("127.0.0.1", port, client_name="pytest", timeout=1.0)
+        send = adapter._send
+
+        async def slow_send(*args: Any, **kwargs: Any) -> Any:
+            sent = await send(*args, **kwargs)
+            await asyncio.sleep(0.05)
+            return sent
+
+        if answer_comes_first:
+            adapter._send = slow_send  # type: ignore[method-assign]
         try:
             return await asyncio.wait_for(
                 adapter.execute_command_with_trace("GET", "a"), timeout=1.0
@@ -9982,6 +10032,7 @@ def test_high_level_spawn_children_uses_protocol_command():
         success="done",
         failure="failed",
         now_ms=100,
+        wait_state="waiting",
     )
 
     command = build_protocol_command(*executor.calls[0])

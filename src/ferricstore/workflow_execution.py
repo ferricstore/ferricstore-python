@@ -12,7 +12,9 @@ from ferricstore.errors import FerricStoreError
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan
 from ferricstore.types import ClaimedFlow, FencedItem, FlowRecord
 from ferricstore.worker_core import validate_many_result
-from ferricstore.worker_drain import HeldJobs, is_finished, release_held
+from ferricstore.worker_drain import HeldJobs, finished_jobs, release_held
+from ferricstore.worker_recovery import Settlement
+from ferricstore.worker_settle import run_steps, settle_workflow_batch
 from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_mutations import complete_mutation_options
 from ferricstore.workflow_routing import route_jobs
@@ -26,6 +28,7 @@ from ferricstore.workflow_types import (
     Retry,
     StateConfig,
     Transition,
+    WorkflowWorkerResult,
     complete,
 )
 
@@ -207,28 +210,17 @@ def handle_known_state_batch(
         return [] if materialize else 0
 
     handler = self._handler_for(state_name)
-    held = jobs if isinstance(jobs, HeldJobs) else None
     mixed_outcomes: builtins.list[Outcome] | None = None
     outcomes_with_applied: builtins.list[Outcome | AppliedWorkflowStep] | None = None
     first_matcher: BatchValueMatcher | None = None
     first_outcome: Outcome | None = None
 
     for idx, job in enumerate(jobs):
-        if held is not None and not held.start(idx):
-            break
         ctx = self.context(job, state_name)
-        if held is not None:
-            held.follow(job, ctx)
         try:
-            if held is not None:
-                with held.drain.track_handler_thread():
-                    outcome = self._run_handler_with_context(handler, ctx, state_name, job)
-            else:
-                outcome = self._run_handler_with_context(handler, ctx, state_name, job)
+            outcome = self._run_handler_with_context(handler, ctx, state_name, job)
         except Exception as exc:
             outcome = self._exception_outcome(job, exc, state_name=state_name)
-        if held is not None:
-            held.answer(idx, outcome)
 
         if isinstance(outcome, AppliedWorkflowStep) or outcomes_with_applied is not None:
             if outcomes_with_applied is None:
@@ -254,14 +246,6 @@ def handle_known_state_batch(
             mixed_outcomes = [first for _ in range(idx)]
 
         mixed_outcomes.append(outcome)
-
-    if held is not None:
-        outcomes = held.settle()
-        if outcomes is None:
-            return [] if materialize else 0
-        jobs = held[: sum(map(is_finished, outcomes))]
-        if not jobs:
-            return [] if materialize else 0
 
     if outcomes_with_applied is not None:
         if materialize:
@@ -357,8 +341,6 @@ def handle_claimed_jobs(
     materialize: bool = True,
 ) -> builtins.list[FlowRecord | bytes] | int:
     """Handle jobs of a claim for ``asked``, each in the state it is in."""
-    if isinstance(jobs, HeldJobs):
-        return handle_known_state_batch(self, asked, jobs, materialize=materialize)
     grouped = route_jobs(jobs, asked, lambda _state: True).here
     for state_name in grouped:
         self._handler_for(state_name)
@@ -373,39 +355,65 @@ def handle_claimed_jobs(
     return [answers[id(job)] for job in jobs] if materialize else len(jobs)
 
 
+def handle_held_batch(
+    self: WorkflowExecutionHost,
+    held: HeldJobs,
+    settlement: Settlement,
+) -> None:
+    """Handle and settle a batch of one state that a worker claimed."""
+    state_name = held.state_name
+    handler = self._handler_for(state_name)
+    for idx, job in enumerate(held):
+        if not held.start(idx):
+            break
+        ctx = self.context(job, state_name)
+        held.follow(job, ctx)
+        try:
+            with held.drain.track_handler_thread():
+                outcome = self._run_handler_with_context(handler, ctx, state_name, job)
+        except Exception as exc:
+            outcome = self._exception_outcome(job, exc, state_name=state_name)
+        held.answer(idx, outcome)
+    if held.settle() is not None:
+        _settle_finished(self, held, settlement)
+
+
+def _settle_finished(self: WorkflowExecutionHost, held: HeldJobs, settlement: Settlement) -> None:
+    jobs, outcomes = finished_jobs(held)
+    run_steps(
+        settle_workflow_batch(
+            self.client,
+            jobs,
+            outcomes,
+            on_error=self._states[held.state_name].on_error,
+            uniform=lambda same, outcome: self._apply_uniform_batch(same, held.state_name, outcome),
+            mutation=self._job_mutation,
+            settlement=settlement,
+        )
+    )
+
+
+def settled_result(settlement: Settlement, released: int) -> WorkflowWorkerResult:
+    """What became of a batch, in numbers."""
+    return WorkflowWorkerResult(applied=settlement.taken, released=released, lost=settlement.lost)
+
+
 def apply_taken_batch(
     self: WorkflowExecutionHost,
     held: HeldJobs,
-    *,
-    record: Callable[[int, int], None] | None = None,
-) -> tuple[int, int]:
-    """Apply what a drain took from its handlers, and hand the rest back."""
-    applied = 0
+    settlement: Settlement,
+    record: Callable[[WorkflowWorkerResult], None],
+) -> None:
+    """Settle what finished of a batch a drain took, and hand the rest back."""
     released = 0
-    error: BaseException | None = None
     try:
-        for job, outcome in zip(held, held.outcomes, strict=True):
-            if not is_finished(outcome):
-                continue
-            try:
-                if isinstance(outcome, AppliedWorkflowStep):
-                    _apply_continuation(self, outcome, state_name=held.state_name)
-                    if outcome.error is not None:
-                        error = error or outcome.error
-                    else:
-                        applied += 1
-                else:
-                    self.apply(job, outcome, state_name=held.state_name)
-                    applied += 1
-            except Exception as exc:
-                error = error or exc
-        released = release_held(self.client, held.unfinished())
+        try:
+            _settle_finished(self, held, settlement)
+        finally:
+            released = release_held(self.client, held.unfinished())
     finally:
-        if record is not None:
-            record(applied, released)
-    if error is not None:
-        raise error
-    return applied, released
+        record(settled_result(settlement, released))
+    settlement.raise_refusal()
 
 
 def apply_uniform_batch(
@@ -581,5 +589,7 @@ __all__ = [
     "apply_taken_batch",
     "apply_uniform_batch",
     "handle_claimed_jobs",
+    "handle_held_batch",
     "handle_known_state_batch",
+    "settled_result",
 ]

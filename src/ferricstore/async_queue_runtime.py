@@ -28,6 +28,7 @@ from ferricstore.async_worker_completion import (
     _AsyncHandledBatch,
 )
 from ferricstore.batch_core import run_async_fanout
+from ferricstore.claim_limits import async_claim_within_limit, limit_is_full
 from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
 from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.lifecycle_core import (
@@ -45,6 +46,7 @@ from ferricstore.worker_core import (
     CloseDeadline,
     CloseTimeoutError,
     WorkerIdleScheduler,
+    add_counts,
     can_fuse_complete_claim,
     task_terminal_error,
 )
@@ -54,8 +56,11 @@ from ferricstore.worker_drain import (
     WorkerDrain,
     drain_async_worker,
 )
+from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
+from ferricstore.worker_settle import completed_or_lost
 
 if TYPE_CHECKING:
     from ferricstore.client_core import FlowClient
@@ -70,7 +75,7 @@ AsyncFlowBatchHandler = Callable[[list[AsyncFlowJob]], Any | Awaitable[Any]]
 AsyncErrorMode = ExceptionPolicy | str
 
 #: A function that handles one Flow in one state. It may be ``async`` or plain.
-AsyncWorkflowHandler = Callable[[Any], Any | Awaitable[Any]]
+AsyncWorkflowHandler = Callable[..., Any]
 
 #: How many Flows one batch of an ``async`` worker finishes or moves at most.
 FLOW_MANY_BATCH_LIMIT = 1000
@@ -85,6 +90,9 @@ ASYNC_QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "command_connections",
         "claim_connections",
         "batch_size",
+        "lease_ms",
+        "lease_renewal",
+        "priority",
         "claim_partition_batch_size",
         "complete_independent",
         "server_shards",
@@ -136,6 +144,8 @@ ASYNC_WORKFLOW_CONFIG_KEYS = frozenset(
         "command_connections",
         "claim_connections",
         "batch_size",
+        "lease_ms",
+        "lease_renewal",
         "claim_partition_batch_size",
         "server_shards",
         "idle_sleep_s",
@@ -205,7 +215,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         concurrency: int = 1,
         batch_size: int = 10,
         lease_ms: int = 30_000,
-        priority: int | None = 0,
+        lease_renewal: bool = True,
+        priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
@@ -244,11 +255,13 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             states: Several states to claim from. Give this or ``state``.
             concurrency: How many handlers run at the same time.
             batch_size: How many Flows to claim at once.
-            lease_ms: How long the worker holds a claimed Flow, in milliseconds. Choose
-                longer than a whole batch takes, or call ``extend_lease`` in the handler:
-                when it runs out, another worker starts the same work.
-            priority: Only Flows of this priority. The default is 0; ``None`` takes all,
-                highest first.
+            lease_ms: How long the worker holds a claimed Flow, in milliseconds. The worker
+                renews it until the handler is done, so this is how long the work of a
+                crashed worker waits for another one.
+            lease_renewal: ``False`` does not renew: another worker starts the same work when
+                a handler takes longer than ``lease_ms``.
+            priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when left
+                out.
             reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
                 worker.
             reclaim_ratio: How much of a claim goes to those first, in percent.
@@ -268,7 +281,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
                 server only; with ferricstore2 use ``block_ms`` or a push subscription.
             fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
-                request. Only without payloads and named values, and when no handler failed.
+                request. It needs ``claim_payload=False`` and no ``claim_values``; a batch in
+                which a handler failed is finished on its own.
             exception_policy: What to do when the handler raises: ``"retry"`` (the default)
                 tries the Flow again later, ``"fail"`` ends it, ``"raise"`` lets the error out
                 of the worker. See :class:`ExceptionPolicy`.
@@ -310,6 +324,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             exception_policy=exception_policy,
             on_error=on_error,
             lease_ms=lease_ms,
+            lease_renewal=lease_renewal,
             priority=priority,
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
@@ -358,6 +373,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.concurrency = runtime_config.concurrency
         self.batch_size = runtime_config.batch_size
         self.lease_ms = runtime_config.lease_ms
+        self.lease_renewal = runtime_config.lease_renewal
         self.priority = runtime_config.priority
         self.reclaim_expired = runtime_config.reclaim_expired
         self.reclaim_ratio = runtime_config.reclaim_ratio
@@ -393,8 +409,13 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._active_task: asyncio.Task[None] | None = None
         self._phase = "stopped"
         self._drain = WorkerDrain()
+        if keeps_leases(self.client, self.lease_renewal):
+            self._drain.keeper = AsyncLeaseKeeper(
+                self.client, self._drain, lambda _state: self.lease_ms
+            )
         self._totals = QueueFlowWorkerResult()
         self._prefetched_jobs: list[AsyncFlowJob] = []
+        self._refusal: Exception | None = None
         self._protocol_wake_hints_enabled = False
         self._protocol_wake_hints_subscribed = False
         self._protocol_wake_generation = 0
@@ -430,10 +451,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             handler: The function, async or not.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -457,10 +478,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             handler: The function, async or not.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -482,10 +503,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             handler: The function, async or not. It gets a list of Flows.
 
         Raises:
-            FerricStoreError: The connection was lost, or a handler took longer than its
-                lease (``StaleLeaseError``). The worker has stopped: call this again to go
-                on.
-            OSError: The server cannot be reached.
+            FerricStoreError: The server refused the worker, such as its password or its rights,
+                or could not be asked even once. A connection that is lost later does not
+                end the worker: it asks again until the server is back.
+            OSError: The server could not be reached when the worker began.
             RuntimeError: The worker is closed, or runs already.
 
         Example:
@@ -589,33 +610,38 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
     ) -> None:
         self._active_task = asyncio.current_task()
         idle = WorkerIdleScheduler(self.idle_sleep_s, self.max_idle_sleep_s)
+        pauses = ServerPauses(self.worker)
         try:
             self._phase = "subscribe"
             await self._subscribe_protocol_wake_hints()
             while self._running or self._prefetched_jobs:
-                result = (
-                    await self._run_batch_once(
-                        cast(AsyncFlowBatchHandler, handler), allow_fusion=True
+                try:
+                    result = (
+                        await self._run_batch_once(
+                            cast(AsyncFlowBatchHandler, handler), allow_fusion=True
+                        )
+                        if batch_handler
+                        else await self._run_once(
+                            cast(AsyncFlowHandler, handler), allow_fusion=True
+                        )
                     )
-                    if batch_handler
-                    else await self._run_once(cast(AsyncFlowHandler, handler), allow_fusion=True)
-                )
-                self._totals = QueueFlowWorkerResult(
-                    claimed=self._totals.claimed + result.claimed,
-                    completed=self._totals.completed + result.completed,
-                    retried=self._totals.retried + result.retried,
-                    failed=self._totals.failed + result.failed,
-                    claim_calls=self._totals.claim_calls + result.claim_calls,
-                    released=self._totals.released + result.released,
-                )
+                except Exception as error:
+                    if self._stop_event.is_set():
+                        raise
+                    pause_s = pauses.after(error)
+                    self._phase = "idle"
+                    await self._wait_for_stop(pause_s)
+                    continue
+                pauses.reached()
+                self._totals = add_counts(self._totals, result)
                 if result.claimed == 0:
                     delay = idle.after_batch(0)
                     self._phase = "idle"
                     if not await self._wait_for_protocol_wake_hint(delay):
-                        with contextlib.suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                        await self._wait_for_stop(delay)
                 else:
                     idle.after_batch(result.claimed)
+            self._raise_refusal()
         except asyncio.CancelledError:
             if not self._stop_event.is_set():
                 raise
@@ -623,6 +649,15 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             self._running = False
             self._phase = "stopped"
             self._active_task = None
+
+    async def _wait_for_stop(self, timeout_s: float) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout_s)
+
+    def _raise_refusal(self) -> None:
+        refusal, self._refusal = self._refusal, None
+        if refusal is not None:
+            raise refusal
 
     def stop(self) -> None:
         """Ask the worker to end. Handlers that run may finish.
@@ -698,13 +733,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
 
     async def _settle_drained(self, held: HeldJobs) -> None:
         finished = await self._finish_batch(_AsyncHandledBatch.of(held, held.outcomes))
-        self._totals = replace(
-            self._totals,
-            completed=self._totals.completed + finished.completed,
-            retried=self._totals.retried + finished.retried,
-            failed=self._totals.failed + finished.failed,
-            released=self._totals.released + finished.released,
-        )
+        self._totals = add_counts(self._totals, finished)
 
     async def close(self, timeout: float | None = 5.0) -> None:
         """Stop, wait for the handlers, and close the connections this worker opened.
@@ -755,6 +784,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.stop()
         await deadline.wait_tasks(tasks, timeout_message)
         await self._invocations.wait_for_idle(deadline, timeout_message)
+        if isinstance(self._drain.keeper, AsyncLeaseKeeper):
+            await self._drain.keeper.close()
         error: BaseException | None = None
         for task in tasks:
             task_error = task_terminal_error(task)
@@ -864,18 +895,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._phase = "handle"
         handled = await self._run_handlers(jobs, handler)
         self._phase = "finish"
-        finished, fused_claims = await self._finish_or_fuse(
-            handled,
-            allow_fusion=allow_fusion,
-        )
-        return QueueFlowWorkerResult(
-            claimed=len(jobs),
-            completed=finished.completed,
-            retried=finished.retried,
-            failed=finished.failed,
-            claim_calls=claim_calls + fused_claims,
-            released=finished.released,
-        )
+        finished = await self._finish_or_fuse(handled, allow_fusion=allow_fusion)
+        return add_counts(replace(result, claimed=len(jobs)), finished)
 
     async def run_batch_once(self, handler: AsyncFlowBatchHandler) -> QueueFlowWorkerResult:
         """Claim one batch, call the handler once with all of it, and return.
@@ -923,24 +944,15 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._phase = "handle"
         handled = await self._run_batch_handler(jobs, handler)
         self._phase = "finish"
-        finished, fused_claims = await self._finish_or_fuse(
-            handled,
-            allow_fusion=allow_fusion,
-        )
-        return QueueFlowWorkerResult(
-            claimed=len(jobs),
-            completed=finished.completed,
-            retried=finished.retried,
-            failed=finished.failed,
-            claim_calls=claim_calls + fused_claims,
-            released=finished.released,
-        )
+        finished = await self._finish_or_fuse(handled, allow_fusion=allow_fusion)
+        return add_counts(replace(result, claimed=len(jobs)), finished)
 
     async def _next_jobs(self) -> tuple[list[AsyncFlowJob], int]:
         if self._prefetched_jobs:
             jobs = self._prefetched_jobs
             self._prefetched_jobs = []
             return jobs, 0
+        self._raise_refusal()
 
         partition_key, partition_keys = self._next_claim_partition()
         jobs = await self._claim_flows(
@@ -955,7 +967,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         handled: _AsyncHandledBatch,
         *,
         allow_fusion: bool,
-    ) -> tuple[QueueFlowWorkerResult, int]:
+    ) -> QueueFlowWorkerResult:
         fuse = getattr(self.claim_client, "complete_flows_and_claim_flows", None)
         if can_fuse_complete_claim(
             enabled=(
@@ -972,33 +984,60 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             supported=callable(fuse),
         ):
             if not callable(fuse):
-                return await self._finish_batch(handled), 0
+                return await self._finish_batch(handled)
             partition_key, partition_keys = self._next_claim_partition()
             self._phase = "claim"
-            next_jobs = await fuse(
-                cast(list[ClaimedFlow], handled.jobs),
-                result=handled.first_result,
-                independent=self.complete_independent,
-                type=self.type,
-                state=self.state,
-                states=self.states,
-                worker=self.worker,
-                partition_key=partition_key,
-                partition_keys=partition_keys,
-                lease_ms=self.lease_ms,
-                limit=self.batch_size,
-                priority=self.priority,
-                block_ms=self.block_ms,
-                reclaim_expired=self.reclaim_expired,
-                reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference.options_for_scope(
-                    self._own_partitions, partition_key, partition_keys
-                ),
-            )
-            self._prefetched_jobs = list(next_jobs)
-            return QueueFlowWorkerResult(completed=len(handled.jobs)), 1
+            refusal: Exception | None = None
+            try:
+                claimed = await fuse(
+                    cast(list[ClaimedFlow], handled.jobs),
+                    result=handled.first_result,
+                    independent=self.complete_independent,
+                    type=self.type,
+                    state=self.state,
+                    states=self.states,
+                    worker=self.worker,
+                    partition_key=partition_key,
+                    partition_keys=partition_keys,
+                    lease_ms=self.lease_ms,
+                    limit=self.batch_size,
+                    priority=self.priority,
+                    block_ms=self.block_ms,
+                    reclaim_expired=self.reclaim_expired,
+                    reclaim_ratio=self.reclaim_ratio,
+                    **self._claim_preference.options_for_scope(
+                        self._own_partitions, partition_key, partition_keys
+                    ),
+                )
+            except Exception as error:
+                if is_local_failure(error):
+                    return await self._finish_batch(handled)
+                full = limit_is_full(error)
+                claimed = [] if full else getattr(error, "claimed", None)
+                if claimed is None:
+                    raise
+                refusal = None if full else error
+            self._prefetched_jobs = self._drain.hold(claimed)
+            return self._completed_before_claims(len(handled.jobs), refusal)
 
-        return await self._finish_batch(handled), 0
+        return await self._finish_batch(handled)
+
+    def _completed_before_claims(
+        self, count: int, refusal: Exception | None
+    ) -> QueueFlowWorkerResult:
+        """Count a completed batch. The new claims have their turn before a refusal is raised."""
+
+        def completed() -> int:
+            if refusal is not None:
+                raise refusal
+            return count
+
+        try:
+            finished = completed_or_lost(self.worker, completed, count)
+        except Exception as error:
+            self._refusal = error
+            finished = QueueFlowWorkerResult()
+        return replace(finished, claim_calls=1)
 
     async def _claim_flows(
         self,
@@ -1010,10 +1049,34 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         preference = self._claim_preference.options_for_scope(
             self._own_partitions, partition_key, partition_keys
         )
-        if self.claim_values or self.claim_payload:
+
+        async def claim(limit: int) -> list[AsyncFlowJob]:
+            if self.claim_values or self.claim_payload:
+                return cast(
+                    list[AsyncFlowJob],
+                    await self.claim_client.claim_due(
+                        self.type,
+                        state=self.state,
+                        states=self.states,
+                        worker=self.worker,
+                        partition_key=partition_key,
+                        partition_keys=partition_keys,
+                        lease_ms=self.lease_ms,
+                        limit=limit,
+                        priority=self.priority,
+                        reclaim_expired=self.reclaim_expired,
+                        reclaim_ratio=self.reclaim_ratio,
+                        **preference,
+                        block_ms=self.block_ms,
+                        payload=self.claim_payload,
+                        values=self.claim_values,
+                        value_max_bytes=self.value_max_bytes,
+                    ),
+                )
+
             return cast(
                 list[AsyncFlowJob],
-                await self.claim_client.claim_due(
+                await self.claim_client.claim_flows(
                     self.type,
                     state=self.state,
                     states=self.states,
@@ -1027,30 +1090,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     reclaim_ratio=self.reclaim_ratio,
                     **preference,
                     block_ms=self.block_ms,
-                    payload=self.claim_payload,
-                    values=self.claim_values,
-                    value_max_bytes=self.value_max_bytes,
                 ),
             )
 
-        return cast(
-            list[AsyncFlowJob],
-            await self.claim_client.claim_flows(
-                self.type,
-                state=self.state,
-                states=self.states,
-                worker=self.worker,
-                partition_key=partition_key,
-                partition_keys=partition_keys,
-                lease_ms=self.lease_ms,
-                limit=limit,
-                priority=self.priority,
-                reclaim_expired=self.reclaim_expired,
-                reclaim_ratio=self.reclaim_ratio,
-                **preference,
-                block_ms=self.block_ms,
-            ),
-        )
+        return await async_claim_within_limit(claim, limit)
 
     async def _run_handlers(
         self,

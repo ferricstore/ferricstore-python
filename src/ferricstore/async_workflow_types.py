@@ -16,6 +16,8 @@ class AsyncWorkflowWorkerResult:
         claim_calls: How many times it asked for work.
         empty_claims: How many of those found nothing.
         released: How many Flows it gave back unworked, for example in ``drain``.
+        lost: How many it no longer held when their handler was done, so the server kept
+            nothing of the answer. The lease ran out, or someone cancelled the Flow.
 
     Example:
         >>> from ferricstore import AsyncWorkflowClient
@@ -36,6 +38,7 @@ class AsyncWorkflowWorkerResult:
     claim_calls: int = 0
     empty_claims: int = 0
     released: int = 0
+    lost: int = 0
 
 
 AsyncWorkflowWorkerResult.__module__ = "ferricstore.async_worker"

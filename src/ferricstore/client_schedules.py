@@ -85,7 +85,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
             end_at_ms: End at this time.
             overwrite: ``True`` replaces a schedule of this id, so a deploy can send its
                 schedules every time.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             extra_options: More server options by name, for ones this SDK does not know,
                 such as ``{"expected_version": 3}`` with ``overwrite``.
@@ -190,7 +190,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
         Args:
             id: The schedule's name.
             fire_at_ms: Make it as if it were this time, in milliseconds since 1970.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -224,7 +224,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
 
         Args:
             id: The schedule's name.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -250,7 +250,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
 
         Args:
             id: The schedule's name.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -279,7 +279,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
 
         Args:
             id: The schedule's name.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Raises:
@@ -315,7 +315,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
         and the Flow is there all the same.
 
         Args:
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
             worker: Your name, for the record. The server's own when left out.
             lease_ms: How long one schedule may take to make its Flow, in milliseconds;

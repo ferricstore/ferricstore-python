@@ -528,13 +528,6 @@ def test_convenience_queries_compile_fql_and_require_a_partition() -> None:
     with pytest.raises(ValueError, match=r"concrete flow type|attribute predicate"):
         client.failures("any", partition_key="tenant-a")
 
-    with pytest.raises(ValueError, match="attribute"):
-        client.by_parent(
-            "parent-1",
-            partition_key="tenant-a",
-            attributes={"tenant": "acme"},
-        )
-
     assert len(executor.calls) == 2
 
 

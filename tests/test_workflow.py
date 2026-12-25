@@ -202,7 +202,10 @@ class ContextChildrenWorkflow(Workflow):
     @state("created", return_record=False)
     def created(self, ctx: WorkflowContext):
         ctx.flow.spawn_children(
-            [ChildSpec(id="child-1", type="child", payload=b"payload")], wait_state="done"
+            [ChildSpec(id="child-1", type="child", payload=b"payload")],
+            wait_state="done",
+            success="done",
+            failure="failed",
         )
         return transition("waiting")
 

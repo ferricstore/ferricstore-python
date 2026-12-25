@@ -11,7 +11,8 @@ from concurrent.futures import Future
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ferricstore.batch_core import require_batch_items
+from ferricstore.batch_core import batch_results, require_batch_items
+from ferricstore.command_waits import timeout_with_wait
 from ferricstore.errors import FerricStoreError
 from ferricstore.lifecycle_core import (
     DeferredCallbackFuture,
@@ -44,7 +45,7 @@ from ferricstore.protocol_lifecycle import (
     check_batch_item_limit,
 )
 from ferricstore.protocol_pipeline_codec import (
-    _blocks_forever,
+    _command_wait_s,
     _compact_pipeline_payload,
     _expected_command_collection_items,
     _pipeline_frame_supported,
@@ -56,13 +57,11 @@ from ferricstore.protocol_push import (
     _try_execute_complete_and_claim,
     _unpack_complete_and_claim_value,
 )
-from ferricstore.protocol_responses import (
-    _flow_many_group_values,
-    _ok_scalar,
-    _pipeline_pair_list,
-)
+from ferricstore.protocol_response_values import _batch_answers, _flow_many_group_answers
+from ferricstore.protocol_responses import _ok_scalar, _pipeline_pair_list
 from ferricstore.protocol_retry import request_may_mutate
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
+from ferricstore.protocol_waiting_lanes import select_lane
 
 
 class SyncProtocolBatchHost(Protocol):
@@ -146,6 +145,7 @@ class SyncProtocolBatchHost(Protocol):
         timeout: float | object | None = ...,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse: ...
 
     def _request_on_lane(
@@ -157,6 +157,7 @@ class SyncProtocolBatchHost(Protocol):
         *,
         timeout: float | object | None = ...,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
     ) -> ProtocolResponse: ...
 
     def _submit_request(
@@ -168,6 +169,7 @@ class SyncProtocolBatchHost(Protocol):
         *,
         exact_lane: bool = False,
         expected_collection_items: int | None = None,
+        wait_s: float = 0.0,
         _deadline: float | None = None,
         _expire_at_adapter_timeout: bool = True,
     ) -> tuple[int, Future[ProtocolResponse]]: ...
@@ -180,7 +182,7 @@ class SyncProtocolBatchHost(Protocol):
         flags: int = 0,
         *,
         expected_collection_items: int | None = None,
-        _expire_at_adapter_timeout: bool = True,
+        wait_s: float = 0.0,
     ) -> tuple[int, Future[ProtocolResponse]]: ...
 
     def _response_value(self, response: ProtocolResponse) -> Any: ...
@@ -260,7 +262,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             pending_limit,
             getattr(self, "compression", "none"),
         )
-        if not enabled:
+        if not enabled or not getattr(self, "_compact_pipeline", True):
             return None
         try:
             return _compact_pipeline_payload_from_raw(
@@ -280,9 +282,8 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
 
         Use it when different parts of your program wait for different answers.
 
-        The commands usually travel as one request. When the server refuses one of them, every
-        future of that request raises the error, although the others were carried out: look before
-        you send them again. To learn the fate of each, call ``submit_command`` for each.
+        The commands usually travel as one request. Each future has the answer to its own
+        command: when the server refuses one, only that future raises.
 
         Args:
             commands: The commands, each a tuple of its name and arguments.
@@ -618,8 +619,9 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         def complete(index: int, response_future: Future[ProtocolResponse], count: int) -> None:
             nonlocal remaining
             try:
-                value = self._response_value(response_future.result())
-                group_values = _flow_many_group_values(value, count)
+                group_values = _flow_many_group_answers(
+                    response_future.result(), self._response_value, count
+                )
             except Exception as exc:
                 try_set_future_exception(future, exc)
                 return
@@ -639,7 +641,10 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                             ),
                         )
                     else:
-                        try_set_future_result(future, merged)
+                        try:
+                            try_set_future_result(future, batch_results(merged))
+                        except Exception as exc:
+                            try_set_future_exception(future, exc)
 
         for index, (response_future, count) in enumerate(pending):
             response_future.add_done_callback(partial(complete, index, count=count))
@@ -659,12 +664,12 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             try:
                 value = self._response_value(source_future.result())
                 if allow_scalar_ok and _ok_scalar(value):
-                    try_set_future_result(future, [value] * expected_count)
+                    try_set_future_result(future, [b"OK"] * expected_count)
                     return
                 if not isinstance(value, list) or len(value) != expected_count:
                     raise FerricStoreError("protocol PIPELINE returned invalid result", raw=value)
                 if _pipeline_pair_list(value):
-                    result = [self._batch_item_value(item) for item in value]
+                    result = batch_results(_batch_answers(value, self._batch_item_value))
                 else:
                     result = value
                 try_set_future_result(future, result)
@@ -722,9 +727,12 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                 value = self._response_value(source_future.result())
                 if not isinstance(value, list) or len(value) != len(futures):
                     raise FerricStoreError("protocol PIPELINE returned invalid result", raw=value)
-                decoded = [self._batch_item_value(item) for item in value]
-                for target, item in zip(futures, decoded, strict=True):
-                    try_set_future_result(target, item)
+                answers = _batch_answers(value, self._batch_item_value)
+                for target, answer in zip(futures, answers, strict=True):
+                    if isinstance(answer, BaseException):
+                        try_set_future_exception(target, answer)
+                    else:
+                        try_set_future_result(target, answer)
             except Exception as exc:
                 for target in futures:
                     try_set_future_exception(target, exc)
@@ -942,7 +950,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                 operation="protocol PIPELINE",
             )
             if _pipeline_pair_list(values):
-                return [self._batch_item_value(item) for item in values]
+                return batch_results(_batch_answers(values, self._batch_item_value))
             return values
 
         if protocol_commands is None:
@@ -955,18 +963,18 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                 zip(commands, protocol_commands, strict=True)
             ):
                 command_lane = command.lane_id if routed_lane is None else routed_lane
-                blocks_forever = (
-                    prepared_commands[index].blocks_forever
+                wait_s = (
+                    prepared_commands[index].wait_s
                     if prepared_commands is not None
-                    else _blocks_forever(raw_command)
+                    else _command_wait_s(raw_command)
                 )
-                if blocks_forever:
+                if wait_s:
                     response = request(
                         command.opcode,
                         command_lane,
                         command.payload,
                         command.flags,
-                        timeout=None,
+                        wait_s=wait_s,
                     )
                 else:
                     response = request(
@@ -999,7 +1007,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             operation="protocol PIPELINE",
         )
 
-        return [self._batch_item_value(item) for item in values]
+        return batch_results(_batch_answers(values, self._batch_item_value))
 
 
 def _try_execute_fast_flow_pipeline(
@@ -1015,11 +1023,15 @@ def _try_execute_fast_flow_pipeline(
     flow_many_payloads = host._compact_flow_many_payloads(commands, protocol_commands)
     if flow_many_payloads is None:
         return None
-    values: list[Any] = []
+    answers: list[Any] = []
     for opcode, payload, count in flow_many_payloads:
         response = request(opcode, lane_id, payload, _FLAG_CUSTOM_PAYLOAD)
-        values.extend(_flow_many_group_values(host._response_value(response), count))
-    return values
+        answers.extend(_flow_many_group_answers(response, host._response_value, count))
+    return batch_results(answers)
+
+
+def _answered(give_back: Callable[[], None], _future: Future[ProtocolResponse]) -> None:
+    give_back()
 
 
 def _submit_commands_on_host(
@@ -1043,10 +1055,10 @@ def _submit_commands_on_host(
         host._ensure_connected()
         fused_payload = _try_complete_and_claim_payload(host, commands, protocol_commands)
         if fused_payload is not None:
-            blocks_forever = (
-                prepared_commands[1].blocks_forever
+            wait_s = (
+                prepared_commands[1].wait_s
                 if prepared_commands is not None and len(prepared_commands) == 2
-                else _blocks_forever(commands[1])
+                else _command_wait_s(commands[1])
             )
             if routed_lane is None:
                 _req_id, fused_response_future = host._submit_request(
@@ -1054,7 +1066,7 @@ def _submit_commands_on_host(
                     1,
                     fused_payload,
                     _FLAG_CUSTOM_PAYLOAD,
-                    _expire_at_adapter_timeout=not blocks_forever,
+                    wait_s=wait_s,
                 )
             else:
                 _req_id, fused_response_future = host._submit_request_on_lane(
@@ -1062,7 +1074,7 @@ def _submit_commands_on_host(
                     routed_lane,
                     fused_payload,
                     _FLAG_CUSTOM_PAYLOAD,
-                    _expire_at_adapter_timeout=not blocks_forever,
+                    wait_s=wait_s,
                 )
             complete_future: Future[Any] = DeferredCallbackFuture()
             claim_future: Future[Any] = DeferredCallbackFuture()
@@ -1118,23 +1130,25 @@ def _submit_commands_on_host(
     frames: list[bytes] = []
     host._ensure_connected()
     with host._lock:
-        expires_at = None if host.timeout is None else time.monotonic() + max(0.0, host.timeout)
+        started = time.monotonic()
         binding = host._current_transport_binding()
         try:
             for index, (raw_command, command) in enumerate(
                 zip(commands, protocol_commands, strict=True)
             ):
                 request_id = host._next_request_id()
-                lane_id = (
-                    host._next_lane_id(command.lane_id) if routed_lane is None else routed_lane
-                )
                 response_future: Future[ProtocolResponse] = Future()
                 prepared = prepared_commands[index] if prepared_commands is not None else None
-                blocks_forever = (
-                    prepared.blocks_forever
-                    if prepared is not None
-                    else _blocks_forever(raw_command)
+                wait_s = prepared.wait_s if prepared is not None else _command_wait_s(raw_command)
+                timeout = timeout_with_wait(host.timeout, wait_s)
+                lane_id, give_back = select_lane(
+                    host,
+                    command.lane_id if routed_lane is None else routed_lane,
+                    exact_lane=routed_lane is not None,
+                    wait_s=wait_s,
                 )
+                if give_back is not None:
+                    response_future.add_done_callback(partial(_answered, give_back))
                 expected_collection_items = (
                     prepared.expected_collection_items
                     if prepared is not None
@@ -1151,7 +1165,7 @@ def _submit_commands_on_host(
                     response_future,
                     expected_collection_items=expected_collection_items,
                     binding=binding,
-                    expires_at=None if blocks_forever else expires_at,
+                    expires_at=None if timeout is None else started + max(0.0, timeout),
                     response_identity=ResponseIdentity(
                         lane_id=lane_id,
                         opcode=command.opcode,

@@ -8,11 +8,14 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from ferricstore.batch_core import run_sync_fanout_on_executor
+from ferricstore.claim_limits import claim_within_limit, limit_is_full
 from ferricstore.claim_preference import ClaimPreference
 from ferricstore.client_core import FlowClient
+from ferricstore.errors import GovernanceError
 from ferricstore.worker_completion import FlowJob, _HandledBatch
 from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
 from ferricstore.worker_drain import HeldJobs, WorkerDrain
@@ -31,6 +34,8 @@ class _PendingClaim:
     partition_keys: list[str | bytes] | None
     handler: FlowHandler | FlowBatchHandler
     batch_handler: bool
+    #: Takes the claim's answer, and asks for less when the state has not that much room.
+    claimed: Callable[[Future[list[FlowJob]]], list[FlowJob]]
     held: HeldJobs | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -38,7 +43,7 @@ class _PendingClaim:
         """Hold what the claim answered, once for the worker and a drain together."""
         with self._lock:
             if self.held is None:
-                self.held = drain.hold(self.future.result())
+                self.held = drain.hold(self.claimed(self.future))
             return self.held
 
 
@@ -132,20 +137,45 @@ class SyncWorkerClaimMixin:
             return
         while len(self._pending_claims) < self.claim_prefetch:
             partition_key, partition_keys = self._next_claim_partition()
-            self._pending_claims.append(
-                _PendingClaim(
-                    future=self._claim_flows_future(
-                        claim_partition_key=partition_key,
-                        claim_partition_keys=partition_keys,
-                        limit=self.batch_size,
-                        block_ms=self.block_ms,
-                    ),
-                    partition_key=partition_key,
-                    partition_keys=partition_keys,
-                    handler=handler,
-                    batch_handler=batch_handler,
-                )
+            pending = _PendingClaim(
+                future=self._claim_flows_future(
+                    claim_partition_key=partition_key,
+                    claim_partition_keys=partition_keys,
+                    limit=self.batch_size,
+                    block_ms=self.block_ms,
+                ),
+                partition_key=partition_key,
+                partition_keys=partition_keys,
+                handler=handler,
+                batch_handler=batch_handler,
+                claimed=partial(self._claimed_ahead, partition_key, partition_keys),
             )
+            self._pending_claims.append(pending)
+            pending.future.add_done_callback(partial(self._hold_claimed_ahead, pending))
+
+    def _claimed_ahead(
+        self,
+        partition_key: str | bytes | None,
+        partition_keys: list[str | bytes] | None,
+        ahead: Future[list[FlowJob]],
+    ) -> list[FlowJob]:
+        try:
+            return ahead.result()
+        except GovernanceError as error:
+            if limit_is_full(error) and self._stop_event.is_set():
+                return []
+        return self._claim_flows(
+            claim_partition_key=partition_key,
+            claim_partition_keys=partition_keys,
+            limit=self.batch_size,
+            block_ms=self.block_ms,
+            ahead=ahead,
+        )
+
+    def _hold_claimed_ahead(self, pending: _PendingClaim, future: Future[list[FlowJob]]) -> None:
+        """Keep the leases of these Flows from the moment they are claimed."""
+        if not future.cancelled() and future.exception() is None:
+            pending.hold(self._drain)
 
     def _take_pending_claim(self, *, block: bool) -> _PendingClaim | None:
         if not self._pending_claims:
@@ -278,11 +308,37 @@ class SyncWorkerClaimMixin:
         claim_partition_keys: list[str | bytes] | None,
         limit: int,
         block_ms: int | None,
+        ahead: Future[list[FlowJob]] | None = None,
     ) -> list[FlowJob]:
-        if self.claim_values or self.claim_payload:
+        """Claim up to ``limit`` Flows. ``ahead`` is that claim when it was sent before."""
+
+        def claim(limit: int) -> list[FlowJob]:
+            if self.claim_values or self.claim_payload:
+                return cast(
+                    list[FlowJob],
+                    self.claim_client.claim_due(
+                        self.type,
+                        state=self.state,
+                        states=self.states,
+                        worker=self.worker,
+                        partition_key=claim_partition_key,
+                        partition_keys=claim_partition_keys,
+                        lease_ms=self.lease_ms,
+                        limit=limit,
+                        priority=self.priority,
+                        reclaim_expired=self.reclaim_expired,
+                        reclaim_ratio=self.reclaim_ratio,
+                        **self._claim_preference_options(claim_partition_key, claim_partition_keys),
+                        block_ms=block_ms,
+                        payload=self.claim_payload,
+                        values=self.claim_values,
+                        value_max_bytes=self.value_max_bytes,
+                    ),
+                )
+
             return cast(
                 list[FlowJob],
-                self.claim_client.claim_due(
+                self.claim_client.claim_flows(
                     self.type,
                     state=self.state,
                     states=self.states,
@@ -296,30 +352,10 @@ class SyncWorkerClaimMixin:
                     reclaim_ratio=self.reclaim_ratio,
                     **self._claim_preference_options(claim_partition_key, claim_partition_keys),
                     block_ms=block_ms,
-                    payload=self.claim_payload,
-                    values=self.claim_values,
-                    value_max_bytes=self.value_max_bytes,
                 ),
             )
 
-        return cast(
-            list[FlowJob],
-            self.claim_client.claim_flows(
-                self.type,
-                state=self.state,
-                states=self.states,
-                worker=self.worker,
-                partition_key=claim_partition_key,
-                partition_keys=claim_partition_keys,
-                lease_ms=self.lease_ms,
-                limit=limit,
-                priority=self.priority,
-                reclaim_expired=self.reclaim_expired,
-                reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference_options(claim_partition_key, claim_partition_keys),
-                block_ms=block_ms,
-            ),
-        )
+        return claim_within_limit(claim, limit, ahead=ahead)
 
     def _should_scan_owned_partitions_before_blocking(self) -> bool:
         return (

@@ -13,7 +13,6 @@ from ferricstore.client_helpers import (
     _append_payload_read,
     _append_priority,
     _append_value_return,
-    _now_ms,
 )
 from ferricstore.config_validation import (
     validate_bool,
@@ -173,9 +172,8 @@ def _reclaim_command_args(
         lease_ms,
         "LIMIT",
         limit,
-        "NOW",
-        now_ms if now_ms is not None else _now_ms(),
     ]
+    _append(args, "NOW", now_ms)
     _append(args, "PARTITION", partition_key)
     if resolved_partition_keys is not None:
         args.extend(["PARTITIONS", len(resolved_partition_keys), *resolved_partition_keys])

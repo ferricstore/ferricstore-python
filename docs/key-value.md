@@ -225,7 +225,8 @@ print(client.zrevrange("scores", 0, 1))
 - A **set** holds each thing once: `sismember` asks for one, `sinter` finds what two have in
   common.
 - A **sorted set** keeps a number with each member, in order: rankings, or "everything due
-  before noon".
+  before noon". `zadd(..., gt=True)` keeps the higher of two scores; `nx`, `xx` and `lt` are
+  the other conditions.
 - `geoadd` and `geosearch` find places by distance.
 
 For very large amounts there are structures that estimate and stay small: `pfadd` counts
@@ -295,8 +296,8 @@ print(pipe.results)
 
 ```python
 with client.transaction("{acme}:from") as tx:
-    tx.command("DECRBY", "{acme}:from", 30)
-    tx.command("INCRBY", "{acme}:to", 30)
+    tx.decrby("{acme}:from", 30)
+    tx.incrby("{acme}:to", 30)
 print(client.kv_get("{acme}:to"))
 ```
 
@@ -307,21 +308,39 @@ b'30'
 - All keys of a transaction must be in one **slot**, and so must the keys of one command,
   such as `mget`, on a cluster. Keys with the same text in braces are: `{acme}:from` and
   `{acme}:to`.
-- Inside the block use `command`. Each answers `QUEUED`, so methods such as `incr`, which
-  turn the answer into a number, fail there.
-- To see the answers, keep the session, and call `execute()` at the end of the block:
+- Inside the block every method answers `QUEUED`, because nothing is done before the block
+  ends. The answers are in `results` of the session afterwards:
 
 ```python
 session = client.transaction("{acme}:to")
 with session as tx:
-    tx.command("INCRBY", "{acme}:to", 5)
-    answers = session.execute()
-print(answers)
+    tx.incrby("{acme}:to", 5)
+print(session.results)
 ```
 
 ```text
 [35]
 ```
+
+**To decide by what a key holds**, watch it, read it, and call `multi()` when you start to
+write:
+
+```python
+client.incrby("stock", 3)
+
+with client.transaction(watch=["stock"], multi=False) as tx:
+    if int(tx.kv_get("stock")) > 0:
+        tx.multi()
+        tx.decr("stock")
+print(client.kv_get("stock"))
+```
+
+```text
+b'2'
+```
+
+When somebody changed `stock` in between, nothing is done, and the block raises
+`TransactionAbortedError`. Read again and repeat the block.
 
 ## Any other command
 

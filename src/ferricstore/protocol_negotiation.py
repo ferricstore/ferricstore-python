@@ -13,6 +13,9 @@ MINIMUM_SERVER_VERSION = "0.11.4"
 #: The largest request a server reads before the connection has signed in, in bytes.
 UNAUTHENTICATED_MAX_FRAME_BYTES = 64 * 1024
 
+#: How a server says that it reads a batch in the compact layout. ferricstore2 does not.
+_COMPACT_PIPELINE_CONTRACT = "pipeline_v1"
+
 _FLOW_QUERY_CAPABILITIES = frozenset(
     {
         "flow_query_v1",
@@ -59,6 +62,7 @@ class NegotiatedProtocolCapabilities:
     auth_required: bool
     flow_policy_set_fields: frozenset[str]
     flow_query: FlowQueryCapabilities
+    compact_pipeline: bool
     compact_pubsub_publish: bool
     compact_stream_xadd: bool
     claim_preference: bool
@@ -90,6 +94,10 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         raise _incompatible_server(f"FLOW.POLICY.SET schema is missing required fields: {missing}")
     flow_query = _parse_flow_query_capabilities(capabilities, schemas)
     pipeline = _map_get(capabilities, "pipeline")
+    compact_pipeline = (
+        isinstance(pipeline, dict)
+        and _text(_map_get(pipeline, "compact_request")) == _COMPACT_PIPELINE_CONTRACT
+    )
     modes = _map_get(pipeline, "modes") if isinstance(pipeline, dict) else None
     compact_stream_xadd = (
         isinstance(modes, dict) and _plain_int(_map_get(modes, "stream_xadd_auto")) == 34
@@ -120,6 +128,7 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         auth_required=auth_required,
         flow_policy_set_fields=frozenset(policy_set_fields),
         flow_query=flow_query,
+        compact_pipeline=compact_pipeline,
         compact_pubsub_publish=compact_pubsub_publish,
         compact_stream_xadd=compact_stream_xadd,
         claim_preference=_map_get(capabilities, "claim_preference") is True,
@@ -146,6 +155,7 @@ def apply_hello_negotiation(adapter: Any, value: Any) -> NegotiatedProtocolCapab
     adapter._auth_required = negotiated.auth_required
     adapter._authenticated = not negotiated.auth_required
     adapter._negotiated_capabilities = negotiated
+    adapter._compact_pipeline = negotiated.compact_pipeline
     adapter._compact_pubsub_publish = negotiated.compact_pubsub_publish
     adapter._compact_stream_xadd = negotiated.compact_stream_xadd
     adapter._claim_preference = negotiated.claim_preference
@@ -164,6 +174,7 @@ def reset_hello_negotiation(adapter: Any) -> None:
     adapter._auth_required = False
     adapter._authenticated = False
     adapter._negotiated_capabilities = None
+    adapter._compact_pipeline = False
     adapter._compact_pubsub_publish = False
     adapter._compact_stream_xadd = False
     adapter._claim_preference = False

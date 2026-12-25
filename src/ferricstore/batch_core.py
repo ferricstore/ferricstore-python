@@ -105,6 +105,24 @@ class SyncFanoutExecutor:
                 self._condition.notify_all()
 
 
+def batch_results(results: list[Any]) -> list[Any]:
+    """The answers of a batch, or its first refusal with all the answers in ``results``."""
+    refused = next((item for item in results if isinstance(item, BaseException)), None)
+    if refused is None:
+        return results
+    if isinstance(refused, FerricStoreError):
+        refused.results = results
+    raise refused
+
+
+def refused_batch_results(error: FerricStoreError, expected_count: int) -> list[Any]:
+    """What became of each item of a refused batch. Raises the error when that is not known."""
+    results = error.results
+    if results is None or len(results) != expected_count:
+        raise error
+    return results
+
+
 def ordered_batch_executor(executor: Any) -> Callable[..., Any] | None:
     """Prefer ordered batching without bypassing a legacy subclass override."""
     ordered = getattr(executor, "execute_batch_ordered", None)

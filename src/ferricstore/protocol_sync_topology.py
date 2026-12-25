@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 
 from ferricstore.batch_core import (
     SyncFanoutExecutor,
+    batch_results,
+    refused_batch_results,
 )
 from ferricstore.config_validation import (
     validate_optional_positive_int,
@@ -77,6 +79,14 @@ from ferricstore.topology_security import (
     validate_seed_credential_consistency,
     validate_topology_configuration,
 )
+
+
+def _group_answers(source: Future[list[Any]], count: int) -> list[Any]:
+    """What one server answered to its part of a batch, a refusal as its error."""
+    try:
+        return list(source.result())
+    except FerricStoreError as error:
+        return refused_batch_results(error, count)
 
 
 class TopologyProtocolAdapterPool(
@@ -767,7 +777,7 @@ class TopologyProtocolAdapterPool(
                     command.payload,
                     command.flags,
                     expected_collection_items=prepared.expected_collection_items,
-                    _expire_at_adapter_timeout=not prepared.blocks_forever,
+                    wait_s=prepared.wait_s,
                 )
                 return cast(Future[Any], adapter._value_future(response_future))
             return cast(Future[Any], adapter.submit_command(*args))
@@ -785,9 +795,8 @@ class TopologyProtocolAdapterPool(
 
         Use it when different parts of your program wait for different answers.
 
-        The commands usually travel as one request. When the server refuses one of them, every
-        future of that request raises the error, although the others were carried out: look before
-        you send them again. To learn the fate of each, call ``submit_command`` for each.
+        The commands usually travel as one request. Each future has the answer to its own
+        command: when the server refuses one, only that future raises.
 
         Args:
             commands: The commands, each a tuple of its name and arguments.
@@ -939,7 +948,7 @@ class TopologyProtocolAdapterPool(
         def complete_group(index: int, source: Future[list[Any]]) -> None:
             nonlocal remaining
             try:
-                values = list(source.result())
+                values = _group_answers(source, len(plan.groups[index].commands))
             except Exception as exc:
                 with lock:
                     try_set_future_exception(future, exc)
@@ -951,7 +960,7 @@ class TopologyProtocolAdapterPool(
                 remaining -= 1
                 if remaining == 0:
                     try:
-                        merged = plan.merge(cast(list[list[Any]], group_values))
+                        merged = batch_results(plan.merge(cast(list[list[Any]], group_values)))
                     except Exception as exc:
                         try_set_future_exception(future, exc)
                     else:
@@ -1230,6 +1239,12 @@ class TopologyProtocolAdapterPool(
                 else [target.adapter.execute_command(*args) for args in raw_commands]
             )
 
+        def group_answers(group: Any) -> list[Any]:
+            try:
+                return execute_group(group)
+            except FerricStoreError as error:
+                return refused_batch_results(error, len(group.commands))
+
         leases: list[EndpointAdapterLease[tuple[str, int]]] = []
         try:
             routed_commands, leases = self._prepare_routed_batch(commands)
@@ -1239,10 +1254,10 @@ class TopologyProtocolAdapterPool(
             )
             group_values = self._batch_fanout.run(
                 plan.groups,
-                execute_group,
+                group_answers,
                 concurrent=True,
             )
-            return plan.merge(group_values)
+            return batch_results(plan.merge(group_values))
         except Exception as exc:
             if _is_retryable_route_error(exc):
                 with contextlib.suppress(Exception):

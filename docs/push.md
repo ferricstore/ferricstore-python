@@ -93,10 +93,8 @@ out is given to somebody else, and your `complete` is then refused with `StaleLe
   another worker of the type claim them.
 - **Partitions:** without `partition_key` you get the Flows that were created without a
   partition. `"ANY"` gives you all.
-- **To get the state as well**, pass `include_state=True` together with
-  `include_attributes=True`. The state alone ends the subscription at the first batch in
-  this release. The attributes come empty from ferricstore2 up to 0.2.13; `client.get` has
-  them.
+- **To get the state as well**, pass `include_state=True`, and `include_attributes=True` for
+  the attributes. These come empty from ferricstore2 up to 0.2.13; `client.get` has them.
 - One connection carries up to 64 subscriptions. `AsyncFlowClient.open_push_subscription`
   is the same with `async with` and `await`.
 

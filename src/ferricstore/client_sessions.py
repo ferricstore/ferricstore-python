@@ -12,11 +12,12 @@ from ferricstore.batch_core import (
     require_batch_items,
 )
 from ferricstore.config_validation import validate_string_sequence
-from ferricstore.errors import map_exception
+from ferricstore.errors import TransactionAbortedError, map_exception
 from ferricstore.flow_query_request import _with_flow_query_command_options
 from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
+from ferricstore.transaction_core import transaction_client
 from ferricstore.types import (
     PubSubMessage,
 )
@@ -425,8 +426,9 @@ class TransactionSession:
     """Several key-value commands that happen as one. Made by ``client.transaction()``.
 
     Use it as a ``with`` block: the end of the block does everything that was queued in
-    it, and an exception in the block does nothing. For a program that must see the
-    answers, call ``execute`` yourself before the block ends.
+    it, and an exception in the block does nothing. The answers are in ``results``
+    afterwards. When a watched key changed, nothing is done, and the end of the block raises
+    ``TransactionAbortedError``.
 
     Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
@@ -435,12 +437,13 @@ class TransactionSession:
 
         >>> client.set("{order-7}:state", "open")
         b'OK'
-        >>> session = client.transaction(watch=["{order-7}:state"])
+        >>> session = client.transaction(watch=["{order-7}:state"], multi=False)
         >>> with session as tx:
-        ...     queued = tx.command("SET", "{order-7}:state", "paid")
-        ...     queued = tx.command("INCR", "{order-7}:payments")
-        ...     answers = session.execute()
-        >>> answers
+        ...     if tx.kv_get("{order-7}:state") == b"open":
+        ...         started = tx.multi()
+        ...         queued = tx.kv_set("{order-7}:state", "paid")
+        ...         queued = tx.incr("{order-7}:payments")
+        >>> session.results
         [b'OK', 1]
     """
 
@@ -450,6 +453,7 @@ class TransactionSession:
         *,
         key: str | bytes | None = None,
         watch: Sequence[str] | None = None,
+        multi: bool = True,
     ) -> None:
         """Prepare a transaction. Use ``client.transaction()`` instead.
 
@@ -457,6 +461,8 @@ class TransactionSession:
             client: The client whose connection settings and codec to use.
             key: One of the keys you will use.
             watch: Keys that must not change before the commands are done.
+            multi: ``False`` leaves it to you to call ``multi``, after you read the watched
+                keys.
         """
         self.client = client
         self.key = key
@@ -465,7 +471,10 @@ class TransactionSession:
         )
         self._active_client: FlowClient | None = None
         self._owns_client = False
+        self._multi = multi
         self.closed = False
+        #: The answers, once the transaction ended. ``None`` when nothing was done.
+        self.results: Any = None
 
     def __enter__(self) -> FlowClient:
         """Watch the keys, start to queue commands, and return the client to queue them with."""
@@ -475,12 +484,14 @@ class TransactionSession:
             raise RuntimeError("transaction session is already active")
         session_keys = ((self.key,) if self.key is not None else ()) + tuple(self.watch_keys)
         session_client, owns_client = self.client._acquire_session_client(session_keys)
+        session_client, calls = transaction_client(session_client)
         self._active_client = session_client
         self._owns_client = owns_client
         try:
             if self.watch_keys:
                 session_client.watch(*self.watch_keys)
-            session_client.multi()
+            if self._multi:
+                session_client.multi()
         except BaseException as primary:
             if self.watch_keys:
                 with contextlib.suppress(BaseException):
@@ -491,14 +502,15 @@ class TransactionSession:
             except BaseException as cleanup:
                 cleanup_error = cleanup
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
-        return session_client
+        return calls
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Do the queued commands, or drop them when the block raised."""
         if self.closed:
             return
-        if exc_type is None:
-            self.execute()
+        if exc_type is None and self._queueing():
+            if self.execute() is None:
+                raise TransactionAbortedError("a watched key changed, so nothing was done")
         else:
             try:
                 self.discard()
@@ -525,6 +537,8 @@ class TransactionSession:
         """
         if self._active_client is None:
             raise RuntimeError("transaction session is not active")
+        if not self._queueing():
+            raise RuntimeError("call multi() before execute(): nothing was queued yet")
         self.closed = True
         session_client = self._active_client
         try:
@@ -542,6 +556,7 @@ class TransactionSession:
                     cleanup_error = cleanup
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
         self._release()
+        self.results = result
         return result
 
     def discard(self) -> Any:
@@ -566,7 +581,7 @@ class TransactionSession:
         self.closed = True
         session_client = self._active_client
         try:
-            result = session_client.discard()
+            result = session_client.discard() if self._queueing() else session_client.unwatch()
         except BaseException as primary:
             cleanup_error: BaseException | None = None
             try:
@@ -576,6 +591,9 @@ class TransactionSession:
             raise_primary_with_cleanup(primary, primary.__traceback__, cleanup_error)
         self._release()
         return result
+
+    def _queueing(self) -> bool:
+        return self._active_client is not None and self._active_client._transaction_mode
 
     def _release(self, *, invalidate: bool = False) -> None:
         active_client = self._active_client

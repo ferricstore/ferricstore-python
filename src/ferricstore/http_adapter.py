@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any, cast
 
 import ferricstore.http_command_policy as _http_command_policy
+from ferricstore.batch_core import batch_results
 from ferricstore.command_grammar import split_flow_value_mget
 from ferricstore.errors import (
     FerricStoreError,
@@ -396,7 +397,7 @@ class HttpAdapter:
         try:
             for result in results:
                 _validate_json_value(result)
-            return [_command_result(result, binary=binary) for result in results]
+            return batch_results([_command_answer(result, binary=binary) for result in results])
         except (
             MemoryError,
             RecursionError,
@@ -1085,6 +1086,14 @@ def _validate_json_value(value: Any) -> None:
     elif isinstance(value, dict):
         for item in value.values():
             _validate_json_value(item)
+
+
+def _command_answer(result: Any, *, binary: bool) -> Any:
+    """The command's value, or the error it was refused with."""
+    try:
+        return _command_result(result, binary=binary)
+    except FerricStoreError as error:
+        return error
 
 
 def _command_result(result: Any, *, binary: bool = False) -> Any:

@@ -230,7 +230,7 @@ class AsyncWorkflowClient:
         *,
         type: str,
         states: Sequence[str] | None = None,
-        initial_state: str = "queued",
+        initial_state: str | None = None,
         partition_by: Sequence[str] = (),
         retry_policy: RetryPolicy | None = None,
         worker_config: WorkerConfig | None = None,
@@ -244,8 +244,8 @@ class AsyncWorkflowClient:
         Args:
             type: The type of Flow that belongs to this workflow.
             states: The states that get a handler. ``[initial_state]`` when left out.
-            initial_state: The state a new Flow starts in; ``"queued"`` when left out. It
-                must be one of ``states``.
+            initial_state: The state a new Flow starts in, one of ``states``. When left out
+                ``"queued"``, or the first of ``states`` when that is not among them.
             partition_by: Names of facts that decide the partition, such as
                 ``("customer",)``. Pass ``customer="ann"`` when you start a Flow: all Flows of
                 that customer then share a partition, so they can be found together and can
@@ -288,6 +288,8 @@ class AsyncWorkflowClient:
             else {}
         )
         workflow_kwargs.update(kwargs)
+        if initial_state is None and (states is None or "queued" in states):
+            initial_state = "queued"
         return AsyncWorkflow(
             self.flow,
             claim_client=self._claim_flow_for_worker_config(resolved_worker_config),
@@ -309,6 +311,9 @@ class AsyncWorkflowClient:
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
         states: dict[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -325,6 +330,12 @@ class AsyncWorkflowClient:
             retry_policy: How to retry failed work of this type. The client's when left out.
             retry: The same thing under a shorter name. Give only one of the two.
             states: Settings for single states: a :class:`FlowStatePolicy` for each name.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created.
                 ``"infinity"`` never gives up.
@@ -353,6 +364,9 @@ class AsyncWorkflowClient:
             default_retry=self.retry_policy,
             states=states,
             include_states=True,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,

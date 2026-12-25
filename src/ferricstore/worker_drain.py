@@ -19,9 +19,13 @@ from ferricstore.worker_core import (
     AsyncWorkerInvocationTracker,
     CloseDeadline,
     CloseTimeoutError,
+    many_item_error,
     raise_task_errors,
     task_terminal_error,
 )
+from ferricstore.worker_lease import Keeper
+from ferricstore.worker_recovery import lost_the_server
+from ferricstore.workflow_applied import AppliedWorkflowStep
 from ferricstore.workflow_types import FLOW_MANY_BATCH_LIMIT, Release
 
 #: How long ``drain`` waits for running handlers by default, in seconds.
@@ -45,6 +49,11 @@ def is_finished(outcome: Any) -> bool:
     return not isinstance(outcome, _Unfinished)
 
 
+def _left_its_lease(answer: Any) -> bool:
+    """Whether the Flow waits for something else than the worker after a step."""
+    return isinstance(answer, AppliedWorkflowStep) and (answer.parked or answer.error is not None)
+
+
 class HeldJobs(list[HeldJob]):
     """Jobs claimed together, with what their handler answered for each.
 
@@ -65,6 +74,12 @@ class HeldJobs(list[HeldJob]):
         self._contexts: dict[int, Any] = {}
         self.settled = False
         self.taken = False
+        # For the worker's lease keeper.
+        self.lease_ms = 0
+        self.renew_at = 0.0
+        self.renewing = False
+        self._refused_leases: dict[int, bytes] = {}
+        self._lost_leases: set[int] = set()
 
     def start(self, index: int) -> bool:
         """Whether the job's handler may start."""
@@ -97,6 +112,36 @@ class HeldJobs(list[HeldJob]):
     def follow(self, job: HeldJob, context: Any) -> None:
         """Take the job's lease from its handler's context, where a step renews it."""
         self._contexts[id(job)] = context
+
+    def leases(self) -> list[tuple[int, HeldJob]]:
+        """The leases to renew, by the index of their job."""
+        with self.drain.lock:
+            if self.settled:
+                return []
+            return [
+                (index, self._contexts[id(job)].job if id(job) in self._contexts else job)
+                for index, (job, answer) in enumerate(zip(self, self._answers, strict=True))
+                if index not in self._lost_leases
+                and answer is not _Unfinished.HANDED_BACK
+                and not _left_its_lease(answer)
+            ]
+
+    def renewed(self, jobs: Sequence[tuple[int, HeldJob]], answers: Sequence[Any]) -> None:
+        """Take note of what the server said to a renewal.
+
+        A lease is lost when it was refused twice: the first time a step may just have
+        given the Flow a new one.
+        """
+        for (index, job), answer in zip(jobs, answers, strict=True):
+            refusal = answer if isinstance(answer, Exception) else many_item_error(answer)
+            if refusal is None:
+                self._refused_leases.pop(index, None)
+            elif lost_the_server(refusal):
+                continue
+            elif self._refused_leases.get(index) == job.lease_token:
+                self._lost_leases.add(index)
+            else:
+                self._refused_leases[index] = job.lease_token
 
     def answer(self, index: int, outcome: Any) -> None:
         self._answers[index] = outcome
@@ -183,6 +228,7 @@ class WorkerDrain:
         self._held: dict[int, HeldJobs] = {}
         self._handler_threads: dict[int, int] = {}
         self._handler_tasks: dict[asyncio.Task[Any], int] = {}
+        self.keeper: Keeper | None = None
 
     @contextlib.contextmanager
     def track_handler_thread(self) -> Iterator[None]:
@@ -234,9 +280,18 @@ class WorkerDrain:
             return jobs
         held = HeldJobs(self, jobs, state_name)
         if held:
+            keeper = self.keeper
+            if keeper is not None:
+                keeper.keep(held)
             with self.lock:
                 self._held[id(held)] = held
+            if keeper is not None:
+                keeper.wake(held)
         return held
+
+    def batches(self) -> list[HeldJobs]:
+        """What is held now. Take the lock first."""
+        return list(self._held.values())
 
     def hold_states(self, grouped: Mapping[str, Sequence[HeldJob]]) -> list[HeldJobs]:
         """Hold every state's jobs before the first of them runs."""

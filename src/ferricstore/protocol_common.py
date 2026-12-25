@@ -374,7 +374,7 @@ def _flow_wake_payload(
     states: list[str] | None = None,
     partition_key: str | bytes | None = None,
     partition_keys: Sequence[str | bytes] | None = None,
-    priority: int | None = 0,
+    priority: int | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
     if state is not None and states is not None:

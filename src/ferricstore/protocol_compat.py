@@ -22,7 +22,7 @@ _GROUPS = (
             "_supported_compact_response_codec_names "
             "_try_decode_binary_list _try_decode_claim_jobs_compact "
             "_try_decode_custom_binary_list_list _try_decode_custom_binary_map_list "
-            "_try_decode_custom_claim_jobs _try_decode_custom_claim_jobs_width "
+            "_try_decode_custom_claim_jobs _try_decode_custom_claim_jobs_columns "
             "_try_decode_custom_flow_record _try_decode_custom_flow_record_list "
             "_try_decode_custom_integer_list _try_decode_custom_kv_get "
             "_try_decode_custom_kv_mget _try_decode_custom_kv_mget_fixed "
@@ -33,7 +33,7 @@ _GROUPS = (
     (
         "ferricstore.protocol_pipeline_codec",
         (
-            "_CompactPayloadBudget _binary_wire_size _blocks_forever "
+            "_CompactPayloadBudget _binary_wire_size _command_wait_s "
             "_compact_flow_get_pipeline_payload "
             "_compact_flow_get_pipeline_payload_from_raw "
             "_compact_flow_history_pipeline_payload_from_raw _compact_kv_keys_payload "

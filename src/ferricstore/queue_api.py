@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ferricstore.client_core import FlowClient
 from ferricstore.lifecycle_core import SyncCloseCoordinator, close_resources_sync
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
+from ferricstore.producer_commands import create_items
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
+    CreateItem,
     FlowRecord,
     FlowStatePolicyLike,
     ValueConfig,
@@ -99,8 +101,7 @@ class Queue:
             max_active_ms: Give up on it this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: Anything else ``create`` takes, such as ``partition_key``,
-                ``run_at_ms``, ``priority`` or ``idempotent``. A worker takes a ``priority``
-                of 1 or 2 only when it was made with ``worker(priority=None)``.
+                ``run_at_ms``, ``priority`` or ``idempotent``.
 
         Returns:
             ``b"OK"``, or the :class:`FlowRecord` with ``return_record=True``.
@@ -133,7 +134,7 @@ class Queue:
 
     def enqueue_many(
         self,
-        items: list[Any],
+        items: Sequence[CreateItem | tuple[str, Any] | str],
         *,
         max_active_ms: int | float | str | None = None,
         **attrs: Any,
@@ -141,7 +142,7 @@ class Queue:
         """Put many pieces of work in the queue with one request.
 
         Args:
-            items: One :class:`CreateItem` for each.
+            items: One :class:`CreateItem`, ``(id, payload)`` or id for each.
             max_active_ms: Give up on them this many milliseconds from now, or
                 ``"infinity"``.
             **attrs: Anything else ``create_many`` takes, for all of them, such as
@@ -163,7 +164,7 @@ class Queue:
         if max_active_ms is not None:
             attrs["max_active_ms"] = max_active_ms
         return self.client.enqueue_many(
-            items,
+            create_items(items),
             type=self.type,
             state=attrs.pop("state", self.state),
             **attrs,
@@ -218,6 +219,9 @@ class Queue:
         *,
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -233,6 +237,12 @@ class Queue:
             retry_policy: How to retry failed work of this type.
             retry: The same thing under a shorter name. Give only one of the two.
                 The queue's own when both are left out.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
@@ -264,6 +274,9 @@ class Queue:
             retry_policy=retry_policy,
             retry=retry,
             default_retry=self.retry_policy,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
@@ -509,6 +522,9 @@ class QueueClient:
         retry_policy: RetryPolicy | None = None,
         retry: RetryPolicy | None = None,
         states: dict[str, FlowStatePolicyLike] | None = None,
+        retention_ttl_ms: int | None = None,
+        history_max_events: int | None = None,
+        indexed_attributes: Sequence[str] | None = None,
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
@@ -524,6 +540,12 @@ class QueueClient:
                 This client's when both are left out.
             states: Policies for single states: a :class:`RetryPolicy` or
                 :class:`FlowStatePolicy` for each name.
+            retention_ttl_ms: How long to keep a Flow after it ended, in milliseconds, up to
+                a year. The server's default is a week.
+            history_max_events: How many events of each Flow's history to keep. The server's
+                default is 100,000.
+            indexed_attributes: Up to three attributes that ``attributes``,
+                ``attribute_values`` and ``stats`` can count. An empty list takes them away.
             indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created, or
                 ``"infinity"``.
@@ -550,6 +572,9 @@ class QueueClient:
             default_retry=self.retry_policy,
             states=states,
             include_states=True,
+            retention_ttl_ms=retention_ttl_ms,
+            history_max_events=history_max_events,
+            indexed_attributes=indexed_attributes,
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,

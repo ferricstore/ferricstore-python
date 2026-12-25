@@ -87,4 +87,13 @@ def _is_ok_scalar(value: Any) -> bool:
     return False
 
 
-__all__ = ["require_compact_collection_count", "validate_response_cardinality"]
+def uniform_ok(opcode: int, value: Any) -> Any:
+    """Write each ``ok`` of a batch as ``b"OK"``, as the answer to a single command has it."""
+    if _RESPONSE_CARDINALITY_POLICIES.get(opcode) is not _CardinalityPolicy.OK_OR_EXACT_COLLECTION:
+        return value
+    if isinstance(value, list):
+        return [b"OK" if _is_ok_scalar(item) else item for item in value]
+    return b"OK" if _is_ok_scalar(value) else value
+
+
+__all__ = ["require_compact_collection_count", "uniform_ok", "validate_response_cardinality"]

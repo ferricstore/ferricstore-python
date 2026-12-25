@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from dataclasses import replace
 from typing import Any, cast
 
 from ferricstore.async_client_state import _AsyncClientMixinBase
@@ -51,7 +52,7 @@ class _AsyncClientEffectsMixin(_AsyncClientMixinBase):
                 amount.
             idempotency_key: The key you give the outside system. The server requires it.
             governance_scope: The scope to record the effect under.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -104,12 +105,13 @@ class _AsyncClientEffectsMixin(_AsyncClientMixinBase):
         _append(args, "IDEMPOTENCY_KEY", idempotency_key)
         _append(args, "GOVERNANCE_SCOPE", governance_scope)
         _append(args, "NOW", now_ms)
-        return EffectResult.from_resp(
+        reserved = EffectResult.from_resp(
             cast(
                 dict[str, Any],
                 _normalize_admin_response(await self.executor.execute_command(*args)),
             )
         )
+        return reserved if reserved.scope else replace(reserved, scope=governance_scope)
 
     async def effect_confirm(
         self,
@@ -133,7 +135,7 @@ class _AsyncClientEffectsMixin(_AsyncClientMixinBase):
             partition_key: The Flow's partition: ``job.partition_key`` from the claim.
             external_id: What the outside system calls it, such as the charge's id.
             latency_ms: How long it took, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -208,7 +210,7 @@ class _AsyncClientEffectsMixin(_AsyncClientMixinBase):
             error: What went wrong.
             reason: Why, in words of your own.
             latency_ms: How long it took, in milliseconds.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
@@ -280,7 +282,7 @@ class _AsyncClientEffectsMixin(_AsyncClientMixinBase):
             partition_key: The Flow's partition: ``job.partition_key`` from the claim.
             external_id: What the outside system calls it.
             reason: Why it was undone.
-            now_ms: The time to use as "now", in milliseconds since 1970. The client's
+            now_ms: The time to use as "now", in milliseconds since 1970. The server's
                 clock when left out; set it in tests only.
 
         Returns:
