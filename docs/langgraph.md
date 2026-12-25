@@ -1,143 +1,38 @@
-# LangGraph and LangChain Persistence
+<!-- examples run on: ferricstore -->
+# LangGraph and LangChain
 
-FerricStore can act as the checkpoint database for a locally compiled
-LangGraph graph. The integration implements LangGraph's `BaseCheckpointSaver`
-contract; it does not store the graph definition or run model/tool code inside
-FerricStore.
+A LangGraph agent forgets everything when its process ends. With this part of the SDK the
+server keeps its threads: a conversation goes on after a restart, on any machine. The server
+can also keep what an agent learned about a user, and run the agent as a step of a workflow
+that waits, retries and asks a person.
 
-```text
-application code                FerricStore
---------------------------      ---------------------------------
-nodes and edges                 thread checkpoints
-model and tool functions   ->   checkpoint metadata
-graph invocation                pending task writes
-                                interrupt/resume state
-```
+**This needs a FerricStore (Elixir) server**, version 0.11.4 or newer. ferricstore2 and an
+[embedded node](embedded.md) do not have the commands it uses.
 
-For durable business orchestration, `LangGraphFlow` adds a second layer: a
-FerricFlow state handler invokes the graph while FerricFlow owns leases,
-retries, schedules, signals, and governance.
+| You want | Use |
+| --- | --- |
+| A conversation that goes on after a restart | [`FerricStoreSaver`](#keep-a-conversation), LangGraph's "checkpointer" |
+| Facts that all conversations of a user share | [`FerricStoreStore`](#remember-facts-about-a-user), LangGraph's "store" |
+| The agent as a step of a larger job, with retries | [`LangGraphFlow`](#run-a-graph-as-a-step-of-a-workflow) |
+| A question to a person in the middle of a graph | [`interrupt_state`](#ask-a-person-and-go-on) |
 
-## Install
+Your nodes, tools and model calls run in your program. The server only keeps the state.
 
 ```bash
 pip install "ferricstore[langgraph]"
 ```
 
-The optional extra currently supports LangGraph `1.2.x`. The base FerricStore
-SDK does not import or depend on LangGraph unless this integration is used.
+For LangChain's `create_agent` install `ferricstore[langchain]`. The extras need LangGraph 1.2
+or newer.
 
-For LangChain's `create_agent` API, install the LangChain extra plus the model
-provider integration used by the application:
+## Keep a conversation
 
-```bash
-pip install "ferricstore[langchain]" langchain-openai
-```
-
-## LangChain agent memory
-
-Modern LangChain agents are compiled LangGraph graphs. Pass the same
-`FerricStoreSaver` directly to `create_agent`:
+Give the saver to `compile`. From then on LangGraph stores the state after every step, under
+the `thread_id` that you choose:
 
 ```python
-from langchain.agents import create_agent
-
-from ferricstore import FlowClient
-from ferricstore.langgraph import FerricStoreSaver, FerricStoreStore
-
-client = FlowClient.from_url("ferric://127.0.0.1:6388")
-checkpointer = FerricStoreSaver(client)
-memory_store = FerricStoreStore(client)
-agent = create_agent(
-    model="openai:gpt-5.4",
-    tools=[search_tool],
-    checkpointer=checkpointer,
-    store=memory_store,
-)
-
-config = {"configurable": {"thread_id": "conversation-123"}}
-first = agent.invoke(
-    {"messages": [{"role": "user", "content": "My name is Bob."}]},
-    config,
-)
-second = agent.invoke(
-    {"messages": [{"role": "user", "content": "What is my name?"}]},
-    config,
-)
-```
-
-The second invocation loads the first invocation's messages from FerricStore.
-This is LangChain's thread-level short-term memory. `FerricStoreStore` implements
-LangGraph's separate `BaseStore` contract for long-term data shared across
-threads.
-
-Tools access shared memory through LangChain's runtime:
-
-```python
-from langchain.tools import ToolRuntime, tool
-
-
-@tool
-def remember_user(user_id: str, name: str, runtime: ToolRuntime) -> str:
-    """Remember a user's name."""
-    runtime.store.put(("users", user_id), "profile", {"name": name})
-    return "saved"
-
-
-@tool
-def recall_user(user_id: str, runtime: ToolRuntime) -> str:
-    """Recall a user's name."""
-    item = runtime.store.get(("users", user_id), "profile")
-    return str(item.value["name"]) if item is not None else "unknown"
-```
-
-The same `("users", user_id)` namespace is available from every conversation
-thread. Include tenant or user identity in the namespace so unrelated users
-cannot read each other's memories.
-
-## Long-term store operations
-
-`FerricStoreStore` and `AsyncFerricStoreStore` support:
-
-- synchronous and native asynchronous `BaseStore` APIs;
-- batched get, put, and delete operations;
-- hierarchical namespaces and namespace-prefix search;
-- namespace listing with prefix, suffix, wildcard, depth, limit, and offset;
-- exact, nested, and `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte` filters;
-- stable creation timestamps and updated timestamps;
-- deterministic pagination ordered by namespace and key.
-
-```python
-from ferricstore.langgraph import FerricStoreStore
-
-store = FerricStoreStore(client)
-namespace = ("tenant-a", "user-123", "memories")
-
-store.put(namespace, "food", {"preference": "pizza", "confidence": 0.9})
-item = store.get(namespace, "food")
-matches = store.search(
-    ("tenant-a", "user-123"),
-    filter={"confidence": {"$gte": 0.8}},
-)
-store.delete(namespace, "food")
-```
-
-For a high-concurrency async service, construct `AsyncFerricStoreStore` with an
-`AsyncFlowClient` and use `aget`, `aput`, `asearch`, `adelete`, and
-`alist_namespaces`. The synchronous store also provides async methods by moving
-its client work to worker threads.
-
-The initial store intentionally has no embedding index and advertises
-`supports_ttl = False`. A `query=` search therefore returns normal scoreless
-filtered results rather than semantic similarity, `index=` is ignored, and a
-non-null TTL raises `NotImplementedError`. Semantic/vector search and sliding
-per-memory TTL require dedicated storage and index lifecycle support and can be
-added later without changing the basic store API.
-
-## Synchronous graph
-
-```python
-from typing import TypedDict
+import operator
+from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -145,205 +40,255 @@ from ferricstore import FlowClient
 from ferricstore.langgraph import FerricStoreSaver
 
 
-class State(TypedDict):
-    value: int
+class Chat(TypedDict):
+    messages: Annotated[list[str], operator.add]
 
 
-builder = StateGraph(State)
-builder.add_node("increment", lambda state: {"value": state["value"] + 1})
-builder.add_edge(START, "increment")
-builder.add_edge("increment", END)
+def answer(state):
+    return {"messages": [f"reply {len(state['messages'])}"]}  # call your model here
+
+
+builder = StateGraph(Chat)
+builder.add_node("answer", answer)
+builder.add_edge(START, "answer")
+builder.add_edge("answer", END)
 
 client = FlowClient.from_url("ferric://127.0.0.1:6388")
-checkpointer = FerricStoreSaver(client)
-graph = builder.compile(checkpointer=checkpointer)
+chat = builder.compile(checkpointer=FerricStoreSaver(client))
 
-config = {"configurable": {"thread_id": "counter-1"}}
-assert graph.invoke({"value": 4}, config) == {"value": 5}
-assert graph.get_state(config).values == {"value": 5}
+ann = {"configurable": {"thread_id": "chat-ann"}}
+chat.invoke({"messages": ["hello"]}, ann)
+print(chat.invoke({"messages": ["are you there?"]}, ann)["messages"])
 ```
 
-`thread_id` identifies one persistent LangGraph execution thread. Reusing it
-loads that thread's latest checkpoint. Use a new ID for an independent thread.
-LangGraph assigns `checkpoint_ns` when it needs separate subgraph namespaces;
-the saver keeps those namespaces isolated.
+```text
+['hello', 'reply 1', 'are you there?', 'reply 3']
+```
 
-`FerricStoreSaver` also implements LangGraph's async checkpoint methods. When
-it is used with `graph.ainvoke`, synchronous FerricStore work runs in worker
-threads.
+The second call knew the first one, and it could have run on another machine. Use a new
+`thread_id` for each conversation, and never one for two users.
 
-## Native asynchronous graph
+When a conversation is over, remove it. Checkpoints stay until you do:
 
-For high-concurrency async services, use an async client and saver:
+```python
+FerricStoreSaver(client).delete_thread("chat-ann")
+print(chat.get_state(ann).values)
+```
+
+```text
+{}
+```
+
+### In asyncio programs
+
+Use the async client and saver with `ainvoke`:
 
 ```python
 from ferricstore import AsyncFlowClient
 from ferricstore.langgraph import AsyncFerricStoreSaver
 
-client = AsyncFlowClient.from_url("ferric://127.0.0.1:6388")
-checkpointer = AsyncFerricStoreSaver(client)
-graph = builder.compile(checkpointer=checkpointer)
 
-config = {"configurable": {"thread_id": "counter-1"}}
-result = await graph.ainvoke({"value": 4}, config)
+async def main():
+    client = AsyncFlowClient.from_url("ferric://127.0.0.1:6388")
+    chat = builder.compile(checkpointer=AsyncFerricStoreSaver(client))
+    ben = {"configurable": {"thread_id": "chat-ben"}}
+    print((await chat.ainvoke({"messages": ["hi"]}, ben))["messages"])
+    await client.close()
+
+
+await main()
 ```
 
-The native async saver intentionally rejects synchronous `get`, `put`, and
-`list` calls. Use it with LangGraph's asynchronous APIs.
+```text
+['hi', 'reply 1']
+```
 
-## Run a graph from FerricFlow
+`AsyncFerricStoreSaver` refuses the sync methods `invoke`, `get` and `put`. The sync saver works
+with `ainvoke` too, from a thread.
 
-`LangGraphFlow` turns a compiled graph into a normal synchronous FerricFlow
-handler. The graph must still be compiled with a persistent checkpointer:
+## Remember facts about a user
+
+The store is for what should outlive a conversation: a name, a preference, a past order. The
+first argument is the *namespace*, the place where the facts of one user are:
 
 ```python
-from typing import TypedDict
+from ferricstore.langgraph import FerricStoreStore
 
-from langgraph.graph import END, START, StateGraph
+memory = FerricStoreStore(client)
+about_ann = ("users", "ann")
 
-from ferricstore import JsonCodec, WorkflowClient
-from ferricstore.langgraph import FerricStoreSaver, LangGraphFlow
+memory.put(about_ann, "food", {"likes": "pizza", "sure": 0.9})
+memory.put(about_ann, "music", {"likes": "jazz", "sure": 0.4})
+
+print(memory.get(about_ann, "food").value)
+print([fact.key for fact in memory.search(about_ann, filter={"sure": {"$gte": 0.8}})])
+```
+
+```text
+{'likes': 'pizza', 'sure': 0.9}
+['food']
+```
+
+Give it to the graph with `builder.compile(checkpointer=..., store=memory)`. Put the user's
+id, and the tenant's, into the namespace: then nobody reads the facts of somebody else.
+
+What it does not do yet: search by meaning (`query=` and `index=` are ignored) and forget by
+itself (`ttl=` raises `NotImplementedError`). `AsyncFerricStoreStore` has the same calls with
+`await`: `aget`, `aput`, `asearch`, `adelete`.
+
+## LangChain agents
+
+An agent of `create_agent` is a LangGraph graph, so it takes the same two:
+
+<!-- not run: needs a model and its key -->
+```python
+from langchain.agents import create_agent
+from langchain.tools import ToolRuntime, tool
 
 
-class State(TypedDict):
-    value: int
+@tool
+def remember_name(user_id: str, name: str, runtime: ToolRuntime) -> str:
+    """Remember the user's name."""
+    if runtime.store is not None:
+        runtime.store.put(("users", user_id), "name", {"name": name})
+    return "saved"
 
 
-builder = StateGraph(State)
-builder.add_node("increment", lambda state: {"value": state["value"] + 1})
-builder.add_edge(START, "increment")
-builder.add_edge("increment", END)
-
-client = WorkflowClient.from_url(
-    "ferric://127.0.0.1:6388",
-    codec=JsonCodec(),
+agent = create_agent(
+    model="openai:gpt-5.4",
+    tools=[remember_name],
+    checkpointer=FerricStoreSaver(client),
+    store=memory,
 )
-checkpointer = FerricStoreSaver(client.flow)
-graph = builder.compile(checkpointer=checkpointer)
-graph_flow = LangGraphFlow(graph)
-
-workflow = client.workflow(type="agent", initial_state="run_graph")
-
-
-@workflow.state("run_graph")
-def run_graph(ctx):
-    return graph_flow(ctx)
-
-
-workflow.start("agent-1", payload={"value": 4})
-workflow.run_once("run_graph", worker="agent-worker")
-```
-
-By default, the Flow payload is the graph input and graph completion becomes
-`complete(result=graph_output)`. Graph exceptions propagate to the workflow
-runtime, so the state's existing `exception_policy` and `retry_policy` decide
-whether FerricFlow retries or fails the job.
-
-The bridge is retry-safe at the graph boundary by default. Before submitting
-the initial input, it checks for an existing checkpoint. A reclaimed or retried
-Flow handler continues that checkpoint with `None`, which returns an already
-completed result, preserves an interrupt, or retries pending graph work without
-starting a second graph run. Passing an explicit input to `handle()` or
-`invoke()` deliberately starts a new run. Set `recover_existing=False` only
-when every Flow handler attempt should submit fresh graph input.
-
-The default LangGraph `thread_id` is a deterministic SHA-256 identity derived
-from Flow type, partition key, and Flow ID. This avoids collisions when two
-partitions or workflow types reuse the same Flow ID. Override it only when an
-application needs an existing thread naming scheme:
-
-```python
-graph_flow = LangGraphFlow(
-    graph,
-    thread_id=lambda ctx: f"tenant-agent:{ctx.id}",
-    checkpoint_ns="business-agent",
+agent.invoke(
+    {"messages": [{"role": "user", "content": "My name is Ann."}]},
+    {"configurable": {"thread_id": "chat-ann"}},
 )
 ```
 
-### Run a LangChain agent from FerricFlow
+## Run a graph as a step of a workflow
 
-A LangChain agent returned by `create_agent` can be passed directly to
-`LangGraphFlow`. Map the Flow payload into LangChain's message input and map the
-agent's final message into a result supported by the Flow payload codec:
+A graph by itself does not start again when its process dies. A workflow does. `LangGraphFlow`
+makes a compiled graph the handler of a state:
 
 ```python
-from ferricstore import complete
+from ferricstore import JsonCodec, WorkflowClient, complete, transition
 from ferricstore.langgraph import LangGraphFlow
 
-agent_flow = LangGraphFlow(
-    agent,
-    input_factory=lambda ctx: {"messages": [{"role": "user", "content": ctx.payload["prompt"]}]},
-    on_complete=lambda run, _ctx: complete(result=run.value["messages"][-1].content),
-)
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+graph = builder.compile(checkpointer=FerricStoreSaver(flows.flow))
+
+replies = flows.workflow(type="reply", initial_state="think")
+think = LangGraphFlow(graph, on_complete=lambda run, ctx: transition("send"))
 
 
-@workflow.state("run_agent")
-def run_agent(ctx):
-    return agent_flow(ctx)
-```
-
-The explicit `on_complete` mapping is recommended when the workflow uses
-`JsonCodec`, because the full LangChain output contains message objects. Those
-objects remain safely serialized in the LangGraph checkpoint; the Flow result
-only needs the application-facing value.
-
-## Interrupt, signal, and resume
-
-Map LangGraph interrupts to a durable waiting Flow state:
-
-```python
-graph_flow = LangGraphFlow(graph, interrupt_state="waiting_review")
-
-
-@workflow.state("run_graph")
+@replies.state("think")
 def run_graph(ctx):
-    return graph_flow(ctx)
+    return think(ctx)
 
 
-@workflow.state("resume_graph", claim_values=["decision"])
-def resume_graph(ctx):
-    return graph_flow.resume(ctx, ctx.value("decision"))
+@replies.state("send")
+def send(ctx):
+    print("mail sent")
+    return complete()
+
+
+replies.start("reply-1", payload={"messages": ["where is my parcel?"]})
+worker = replies.worker(block_ms=1_000)
+while flows.get("reply-1").state != "completed":
+    worker.run_once()
 ```
 
-An external approval endpoint resumes the Flow first. When the worker claims
-`resume_graph`, the bridge sends a LangGraph `Command(resume=decision)` to the
-same checkpointed thread:
+```text
+mail sent
+```
+
+- The payload of the Flow is the input of the graph. `input_factory` makes another one.
+- Without `on_complete` the Flow is completed with the graph's output as its result. That must
+  be something your codec can write: LangChain messages are not JSON, so take the text out.
+- An error in the graph means another attempt, as the state's [retry policy](retry.md) says.
+  The next attempt goes on from the last checkpoint and does not begin again.
+  `recover_existing=False` begins again each time.
+- The `thread_id` is made from the type, partition and id of the Flow. `thread_id=lambda ctx:
+  ...` chooses another.
+- The graph runs within the [lease](worker.md#long-work) of the Flow. Give the state a
+  `lease_ms` that is longer than the graph takes.
+
+`AsyncLangGraphFlow` is the same for `AsyncWorkflowClient`: `return await think(ctx)`.
+
+## Ask a person, and go on
+
+A node can stop with `interrupt(question)`. `interrupt_state` lets the Flow wait in that state,
+without a worker, until a [signal](signals.md) brings the answer:
 
 ```python
-workflow.signal(
-    "agent-1",
-    signal="approved",
-    if_state="waiting_review",
-    transition_to="resume_graph",
-    values={"decision": True},
+from langgraph.types import interrupt
+
+
+class Refund(TypedDict):
+    euro: int
+    approved: bool
+
+
+def ask(state):
+    return {"approved": interrupt(f"refund {state['euro']} euro?")}
+
+
+asking = StateGraph(Refund)
+asking.add_node("ask", ask)
+asking.add_edge(START, "ask")
+asking.add_edge("ask", END)
+
+decide = LangGraphFlow(
+    asking.compile(checkpointer=FerricStoreSaver(flows.flow)), interrupt_state="waiting"
 )
+refunds = flows.workflow(type="refund", initial_state="decide")
+
+
+@refunds.state("decide")
+def start_graph(ctx):
+    return decide(ctx)
+
+
+@refunds.state("decided", claim_values=["answer"])
+def go_on(ctx):
+    return decide.resume(ctx, ctx.value("answer"))
+
+
+refunds.start("refund-1", payload={"euro": 140})
+worker = refunds.worker(block_ms=1_000)
+while flows.get("refund-1").state != "waiting":
+    worker.run_once()
+
+# Later, when the manager clicks:
+refunds.signal(
+    "refund-1",
+    signal="answered",
+    if_state="waiting",
+    transition_to="decided",
+    values={"answer": True},
+)
+while flows.get("refund-1").state != "completed":
+    worker.run_once()
+
+done = flows.get("refund-1")
+[refund] = flows.value_mget([done.raw[b"result_ref"].decode()])
+print(refund["approved"], refund["euro"])
 ```
 
-If a graph interrupts without `interrupt_state` or `on_interrupt`, the bridge
-returns a terminal `Fail` outcome instead of creating an immediate retry loop.
-Use callback mappers when the Flow should persist an interrupt prompt or map a
-completed graph into another business state:
-
-```python
-from ferricstore import complete, transition
-
-
-graph_flow = LangGraphFlow(
-    graph,
-    on_interrupt=lambda run, ctx: transition(
-        "waiting_review",
-        values={"question": run.interrupt_values[0]},
-    ),
-    on_complete=lambda run, ctx: complete(result=run.value["answer"]),
-)
+```text
+True 140
 ```
 
-## Use FerricFlow abilities inside nodes
+To keep the question for your screen, give `on_interrupt=lambda run, ctx:
+transition("waiting", values={"question": run.interrupt_values[0]})` in place of
+`interrupt_state`. Without either, a graph that asks ends the Flow as `failed`.
 
-Compile the graph with `LangGraphFlowContext` as its context schema. Nodes can
-then use the current Flow handler context for governed effects, budgets, child
-flows, values, or other Flow commands without placing clients or lease tokens
-inside checkpointed state:
+## Use the Flow inside a node
+
+A tool that sends a mail or spends money can use the Flow's [effects and
+budgets](governance.md). Compile the graph with `LangGraphFlowContext`, and the node finds the
+handler's context in its runtime:
 
 ```python
 from langgraph.runtime import Runtime
@@ -351,143 +296,51 @@ from langgraph.runtime import Runtime
 from ferricstore.langgraph import LangGraphFlowContext
 
 
-def call_tool(state, runtime: Runtime[LangGraphFlowContext]):
-    flow = runtime.context.flow
+def notify(state, runtime: Runtime[LangGraphFlowContext]):
+    ctx = runtime.context.flow
 
-    @flow.effect(
-        "search",
-        "tool.search",
-        idempotency_key=f"{flow.id}:search",
-    )
-    def search():
-        return search_api(state["query"])
+    @ctx.effect("mail", "mail.send", idempotency_key=f"{ctx.id}:mail")
+    def send_mail():
+        print("one mail for", ctx.id)
+        return "sent"
 
-    return {"search_result": search()}
+    send_mail()
+    return {"approved": True}
 
 
-builder = StateGraph(State, context_schema=LangGraphFlowContext)
+builder = StateGraph(Refund, context_schema=LangGraphFlowContext)
+builder.add_node("notify", notify)
+builder.add_edge(START, "notify")
+builder.add_edge("notify", END)
+
+notices = flows.workflow(type="notice", initial_state="notify")
+tell = LangGraphFlow(builder.compile(checkpointer=FerricStoreSaver(flows.flow)))
+notices.state("notify")(lambda ctx: tell(ctx))
+
+notices.start("notice-1", payload={"euro": 5, "approved": False})
+worker = notices.worker(block_ms=1_000)
+while flows.get("notice-1").state != "completed":
+    worker.run_once()
 ```
 
-`LangGraphFlowContext` is runtime-only and is not serialized into a LangGraph
-checkpoint. Tool arguments and results that belong to graph state are still
-checkpointed normally.
-
-For async workflows, use `AsyncLangGraphFlow`. Its input, config, context, and
-outcome factories may be synchronous functions or coroutines:
-
-```python
-from ferricstore.langgraph import AsyncLangGraphFlow
-
-graph_flow = AsyncLangGraphFlow(graph, interrupt_state="waiting_review")
-
-
-@workflow.state("run_graph")
-async def run_graph(ctx):
-    return await graph_flow(ctx)
+```text
+one mail for notice-1
 ```
 
-Both bridges accept `input_factory`, `config_factory`, `context_factory`,
-`on_complete`, `on_interrupt`, and graph `invoke_kwargs`. Per-call graph invoke
-options can also be passed to `handle()`, `invoke()`, or `resume()`.
+The context belongs to the handler that runs now. Do not keep it in the graph's state.
 
-## Stored data
+## What to know
 
-The default key prefix is `langgraph:checkpoint`. The saver creates:
+- **Checkpoints hold everything your agent saw:** prompts, answers, results of tools. Treat them
+  as [sensitive data](security.md#sensitive-data).
+- **A checkpoint does not make a tool safe to repeat.** A node that dies after it sent a mail
+  runs again. Use an effect, or an idempotency key.
+- **Several applications on one server** need a prefix each:
+  `FerricStoreSaver(client, key_prefix="support:checkpoints")`. It is `langgraph:checkpoint`
+  otherwise, and `langgraph:store` for the store.
+- **Only whole threads can be deleted.** Copying a thread, deleting single runs and thinning out
+  old checkpoints are not there yet.
+- Writes to one thread wait for each other, across all processes. Reads do not wait.
 
-- one global ordered checkpoint-locator index plus hashed namespace and
-  locator catalogs for each thread;
-- one hash for each `(thread_id, checkpoint_ns)` pair;
-- one ordered checkpoint-ID index beside each thread hash;
-- checkpoint records in the thread hash;
-- pending task writes in the same hash.
-
-The thread hash uses a SHA-256-derived physical hash tag. User-supplied thread
-IDs are stored inside the serialized checkpoint descriptor, not copied into
-FerricStore key names. Checkpoint and pending-write values use LangGraph's
-configured serializer and are written as raw binary values, independently of
-the `FlowClient` payload codec.
-
-The long-term store uses the separate `langgraph:store` prefix. It keeps ordered
-per-item catalogs for the root and each namespace prefix, plus one hash per
-non-empty namespace containing JSON memory documents and timestamps. Deleting
-the final item removes both its catalog entries and the now-empty hash. Search
-and namespace listing consume the ordered catalogs in bounded pages and stop
-when the requested page is complete. Physical namespace keys use
-length-delimited SHA-256 identities, while the original namespace tuple and
-memory key remain inside the validated stored record.
-
-Checkpoint mutations and long-term-memory mutations publish discovery indexes
-before item data and remove item data before indexes. Readers validate every
-locator, so a process or connection failure can leave only an invisible,
-idempotently retryable locator rather than a live record hidden from latest,
-search, or namespace listing. The global checkpoint index lets limited history
-queries page directly through the newest checkpoints instead of loading every
-thread catalog.
-
-Mutations use renewable FerricStore distributed locks. This serializes
-overlapping writes and deletes across processes while leaving reads lock-free.
-Lock keys contain only hashed identities, multi-item locks are acquired in
-deterministic order, and an `EXTEND` heartbeat keeps ownership valid during
-large or temporarily stalled mutations.
-
-To isolate multiple applications that share a FerricStore deployment, set a
-distinct prefix:
-
-```python
-checkpointer = FerricStoreSaver(
-    client,
-    key_prefix="my-service:langgraph:checkpoint",
-)
-```
-
-## Lifecycle
-
-Delete all namespaces and checkpoints belonging to a thread when they are no
-longer required:
-
-```python
-checkpointer.delete_thread("counter-1")
-
-# Async saver
-await checkpointer.adelete_thread("counter-1")
-```
-
-The initial integration deliberately does not implement partial pruning,
-thread copying, or deletion by run ID. LangGraph's delta-channel checkpoints
-can depend on their ancestor chain, so deleting only some ancestors requires a
-delta-aware retention algorithm.
-
-## FerricFlow relationship
-
-The persistence adapters and FerricFlow solve different problems:
-
-| Component | Responsibility |
-| --- | --- |
-| LangGraph | AI/agent nodes, edges, loops, and routing |
-| `FerricStoreSaver` | Internal LangGraph checkpoint state |
-| `FerricStoreStore` | Long-term memory shared across graph threads |
-| `LangGraphFlow` | Flow identity, graph invocation/resume, and outcome mapping |
-| FerricFlow | Outer business states, leased work, retries, schedules, signals, and governance |
-
-You can use only the checkpointer for a conversational agent, add the store
-when memories must cross conversations, and use the bridge when a business
-process should invoke or resume the graph under a FerricFlow lease. Keep
-business lifecycle state in the Flow, agent-internal state in the LangGraph
-thread, and user/application memory in explicit store namespaces.
-
-## Operational notes
-
-- Checkpoints and long-term memories can contain prompts, model output, tool
-  results, user profiles, and application state. Protect them with FerricStore
-  ACLs and TLS as sensitive data.
-- A checkpoint records execution state; it does not make external side effects
-  exactly-once. Tools that send email, charge cards, or mutate another system
-  still need idempotency keys. Inside a Flow bridge, prefer `ctx.effect(...)`
-  for effect fencing and replay handling.
-- One graph invocation runs inside a claimed Flow lease. Size `lease_ms` for the
-  longest graph step or extend the lease during long operations.
-- Treat `LangGraphFlowContext.flow` as handler-scoped. Do not retain it in
-  checkpoint state or detached background tasks after the handler returns.
-- Do not reuse a `thread_id` for unrelated users or workflows.
-- Use a production FerricStore cluster and normal backup/restore procedures for
-  durable deployments.
+There are programs to run in [`examples/`](../examples): `langgraph_checkpoint.py` and
+`langgraph_flow.py`.
