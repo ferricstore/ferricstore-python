@@ -733,8 +733,8 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         """Count an action and say whether it is still within the limit.
 
         Uses a sliding window: at most ``max`` in any ``window_ms``. A refused action is
-        not counted. To limit how fast Flows of a type run, use the Flow limits instead
-        (``limit_lease``, or ``rate`` in the governance guide).
+        not counted. To limit how many Flows do something in a time, use a budget
+        (``budget_reserve``) instead: it works on both servers.
 
         Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 

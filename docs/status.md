@@ -1,6 +1,7 @@
 # Project Status
 
-FerricStore Python SDK is public alpha.
+Read this before you build something important on the SDK: what may still change, and which
+servers it was tested with. The FerricStore Python SDK is public alpha.
 
 Current version:
 
@@ -14,6 +15,9 @@ Native wire protocol v1 is unchanged.
 
 Rewind reason persistence requires FerricStore OSS 0.11.19 or newer; the SDK's
 general compatibility floor remains 0.11.4.
+
+It also works with ferricstore2, which has Flows only. Calls that need a certain release of it
+say so in their comments.
 
 ## What alpha means
 

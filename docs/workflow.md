@@ -1,332 +1,367 @@
-# Workflow and Queue APIs
+# Workflows and States
 
-The SDK has two high-level execution styles:
+A workflow is for work with several steps that must all happen, also when the
+program dies in between: charge the card, pack the parcel, ship it, write the
+invoice. Each step is a **state**, and a state has a **handler**, a function that does
+the step and says which state comes next. The server keeps how far each order has
+come, so any worker can go on where another one stopped.
 
-| Style | Use when |
-| --- | --- |
-| `QueueClient` | You want DBOS-style durable queued work: create, claim, process, complete. |
-| `WorkflowClient` | You want an explicit durable state machine with named states. |
+For work that is done in one go, a [queue](worker.md) is simpler. For asyncio
+programs see [Async APIs](async.md): the names are the same.
 
-Both use FerricFlow underneath. Neither replays Python code. Each claim/handler
-execution ends in one durable Flow command that is accepted through quorum and
-written to disk before success is returned.
-
-For production deployment concerns such as lease sizing, idempotency, graceful
-shutdown, connection pools, and metrics, read [Production Readiness](production.md).
-For complete examples such as sagas, IoT fanout, AI orchestration, human
-approval, and batch fanout, read [Use Case Examples](use-cases.md).
-
-## QueueClient
-
-Use `QueueClient` for queue workloads.
+## A complete workflow
 
 ```python
-from ferricstore import QueueClient
+from ferricstore import JsonCodec, WorkflowClient, complete, transition
 
-client = QueueClient.from_url("ferric://127.0.0.1:6388")
-emails = client.queue(type="email")
-
-emails.enqueue("email-1", payload=b"welcome")
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+orders = flows.workflow(type="order", initial_state="charge")
 
 
-def handle_email(job):
-    send_email(job.id)
+def charge_card(total, idempotency_key):
+    print("charging", total, "euro")
+    return {"charge_id": "ch-1"}
 
 
-emails.worker(concurrency=100, batch_size=1000, lease_ms=30_000).run(handle_email)
-```
-
-The worker handles:
-
-| Step | Command |
-| --- | --- |
-| Claim | `FLOW.CLAIM_DUE` |
-| Success | `FLOW.COMPLETE_MANY` when batching is possible |
-| Handler exception with `exception_policy=ExceptionPolicy.RETRY` | `FLOW.RETRY_MANY` |
-| Handler exception with `exception_policy=ExceptionPolicy.FAIL` | `FLOW.FAIL_MANY` |
-
-Use `claim_values` when the handler needs named values:
-
-```python
-emails.worker(
-    concurrency=500,
-    batch_size=1000,
-    claim_values=["template", "profile"],
-).run(handle_email)
-```
-
-Use `states=[...]` when a worker can process more than one state. Omit `state`
-only when you intentionally want any state supported by the server configuration.
-
-## Queue producers
-
-Single job:
-
-```python
-emails.enqueue(
-    "email-1",
-    payload=b"small payload",
-    values={"template": b"welcome-template"},
-)
-```
-
-Batch jobs:
-
-```python
-from ferricstore import CreateItem
-
-emails.enqueue_many([CreateItem(f"email-{i}", b"payload") for i in range(10_000)])
-```
-
-For larger examples, see [Use Case Examples](use-cases.md).
-
-## WorkflowClient
-
-Use `WorkflowClient` for explicit state-machine logic.
-
-```python
-from ferricstore import WorkflowClient, complete, fail, retry, transition
-
-client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-payment = client.workflow(
-    type="payment",
-    initial_state="created",
-    partition_by=("tenant_id", "payment_id"),
-)
-
-
-@payment.state("created", lease_ms=30_000)
-def created(job):
-    charge_card(job.payload)
-    return transition("charged", payload=b"charge result")
-
-
-@payment.state("charged", lease_ms=30_000, claim_values=["receipt"])
-def charged(job):
-    send_receipt(job.values.get("receipt"))
-    return complete(result=b"ok")
-```
-
-Start a workflow:
-
-```python
-payment.start(
-    "payment-1",
-    tenant_id="tenant-a",
-    payment_id="payment-1",
-    payload=b"raw payment request",
-    values={"receipt": b"receipt bytes"},
-)
-```
-
-`Workflow` subclasses remain supported for framework-style codebases, but
-`WorkflowClient.workflow(...)` is the primary SDK style.
-
-## Durable steps and chainable state changes
-
-Use `ctx.step(...)` inside a registered handler. It is the ergonomic form: the
-context retains the refreshed claim, so a following transition, completion, or
-durable step automatically uses the new lease and fencing token.
-
-```python
-@payment.state("created", lease_ms=30_000)
-def created(ctx):
-    charge = ctx.step(
-        name="charge-customer:v1",
-        run=lambda: stripe.charge(
-            amount=150,
-            idempotency_key=f"{ctx.id}:charge-customer:v1",
-        ),
-        to_state="charge_recorded",
-    )
-    return transition("schedule_warning", payload=charge)
-```
-
-The name identifies the journal entry and must remain stable across retries.
-FerricStore executes the closure only when no committed result exists. A
-reclaimed workflow with a committed result reads that result without executing
-the closure again.
-
-An external operation still needs a stable provider idempotency key. A worker
-can stop after the provider accepts the call but before FerricStore commits the
-result; the replacement worker then invokes the closure with the same provider
-key. Provider-side idempotency ensures this recovery creates one external
-effect.
-
-For a custom claim loop, use the client methods directly:
-
-```python
-job = client.advance(job, to_state="validated")
-
-job, charge = client.step(
-    job,
-    name="charge-customer:v1",
-    run=lambda: stripe.charge(
-        amount=150,
-        idempotency_key=f"{job.id}:charge-customer:v1",
-    ),
-    to_state="charge_recorded",
-)
-```
-
-`advance()` and `step()` read the flow ID, partition key, logical run state,
-lease token, and fencing token from the claimed job. Do not pass a worker or a
-`return_job` flag. Both operations return a refreshed `ClaimedFlow`; direct
-`step()` additionally returns the stored result. `step_continue()` remains a
-deprecated low-level migration alias:
-
-| Old call | Replacement |
-| --- | --- |
-| `step_continue(...)` for a state change | `advance(job, to_state=...)` |
-| External or replayable work | `step(job, name=..., run=..., to_state=...)` |
-
-### Waiting without pinning a worker
-
-After preparing a timer, signal, or approval, return a normal waiting
-transition. That transition persists the wait and releases the refreshed claim:
-
-```python
-@payment.state("created")
-def created(ctx):
-    ctx.step(
-        name="prepare-warning:v1",
-        run=prepare_warning,
-        to_state="warning_prepared",
-    )
-    return transition("waiting_for_warning", run_at_ms=warning_at_ms)
-```
-
-A waiting workflow does not occupy a worker. When the timer, signal, or
-approval makes it runnable, any worker can acquire a fresh lease and continue.
-If no worker is running, the workflow remains durable until one becomes
-available.
-
-### Async durable steps
-
-The async workflow context has the same shape. The closure may return either a
-value or an awaitable:
-
-```python
-@workflow.state("created")
-async def created(ctx):
-    charge = await ctx.step(
-        name="charge-customer:v1",
-        run=lambda: stripe.charge_async(
-            amount=150,
-            idempotency_key=f"{ctx.id}:charge-customer:v1",
-        ),
-        to_state="charge_recorded",
-    )
-    return transition("receipt_pending", payload=charge)
-```
-
-## Governance budgets in workflows
-
-Use `BudgetPolicy` when a state should reserve capacity before it runs and
-settle the reservation automatically when the handler succeeds.
-
-```python
-from ferricstore import BudgetPolicy, WorkflowClient, complete
-
-client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-workflow = client.workflow(type="agent", initial_state="call_model")
-
-
-@workflow.state(
-    "call_model",
-    budget=BudgetPolicy(scope=lambda ctx: f"tenant:{ctx.partition_key}", amount=10_000),
-)
-def call_model(ctx):
-    result = call_llm(ctx.payload)
-    return complete(result=result)
-```
-
-When the state completes, the SDK stamps budget attributes such as
-`governance_budget_scope`, `governance_budget_status`, and
-`governance_budget_overage_amount` onto the Flow mutation. They appear in Flow
-history and attribute search after normal projection catch-up.
-
-Use `ctx.budget(...)` when actual usage is only known after the operation:
-
-```python
-@workflow.state("call_model")
-def call_model(ctx):
-    with ctx.budget("tenant:acme", 10_000, limit=1_000_000) as budget:
-        result = call_llm(ctx.payload)
-        budget.commit(result.tokens, usage={"tokens": result.tokens})
-    return complete(result=result.text)
-```
-
-If the handler raises, the context manager releases the unused reservation.
-For async workflows, use `async with ctx.budget(...)`. The first successful
-`commit()` or `release()` is terminal and repeated settlement calls return that
-same result without issuing a contradictory command. If an async release
-operation itself is cancelled, a later `release()` can retry it.
-
-Use `ctx.effect(...)` when a state performs an external side effect and you
-want effect fencing plus circuit-breaker accounting around that call:
-
-```python
-@workflow.state("charge")
+@orders.state("charge")
 def charge(ctx):
-    @ctx.effect(
-        "stripe-charge",
-        "payment.charge",
-        operation_digest=f"stripe:{ctx.id}:v1",
-        external_id=lambda result: result["charge_id"],
+    receipt = charge_card(ctx.payload["total"], idempotency_key=f"{ctx.id}:charge")
+    return transition("ship", values={"receipt": receipt})
+
+
+@orders.state("ship", claim_values=["receipt"])
+def ship(ctx):
+    print("shipping", ctx.id, "paid with", ctx.value("receipt")["charge_id"])
+    return complete(result={"parcel": "P-1"})
+```
+
+Start an order, in the web server for example. Then run the worker, usually in
+another program that has the same handlers:
+
+```python
+orders.start("order-1", payload={"total": 30})
+
+worker = orders.worker(block_ms=1_000)
+while worker.run_once().claimed:
+    pass
+```
+
+```text
+charging 30 euro
+shipping order-1 paid with ch-1
+```
+
+`run_once` works on one state and returns; the states take turns. A worker program
+calls `worker.run()`, which goes on until `stop()` or `drain()`.
+
+A handler that raises an error is called again after a wait, and so is the handler of
+a worker that died. So each handler can run more than once: give every outside
+service an idempotency key made of the Flow's id and the step, as `charge_card` gets
+here.
+
+## What a handler gets
+
+The one argument of a handler is its context:
+
+| Attribute | What it is |
+| --- | --- |
+| `ctx.id`, `ctx.partition_key` | Which Flow this is. |
+| `ctx.payload` | The input, as the codec returns it. |
+| `ctx.value("receipt")` | A [named value](data.md). Loaded with the Flow when it is in `claim_values`, else fetched now. |
+| `ctx.correlation_id`, `ctx.parent_flow_id` | What it belongs to, when that was given. |
+| `ctx.fencing_token` | A number that goes up with every claim, to give to your own database. |
+| `ctx.flow` | More calls about this Flow: `extend_lease`, `signal`, `child_results` and others. |
+| `ctx.step`, `ctx.effect`, `ctx.budget` | See [Several steps in one handler](#several-steps-in-one-handler) and [Governance](governance.md). |
+
+## What a handler returns
+
+| Return | The Flow |
+| --- | --- |
+| `transition("ship")` | moves to the state `ship`. Can also set `payload`, `values`, `attributes_merge` and `run_at_ms`. |
+| `complete(result=...)` | ends as `completed`. Any other value you return does the same. |
+| `retry(error=...)` | is tried again after the wait of its policy, or at `run_at_ms`. |
+| `fail(error=...)` | ends as `failed`: trying again would not help. |
+| `release(reason=...)` | goes back untouched, for another worker. Needs ferricstore2 0.2.11 or newer. |
+
+[Retries and errors](retry.md) says when to choose which.
+
+## Settings of a state
+
+```python
+@orders.state("invoice", lease_ms=120_000, claim_values=["receipt"], exception_policy="fail")
+def invoice(ctx):
+    return complete(result=f"invoice for {ctx.value('receipt')['charge_id']}")
+```
+
+| Setting | Default | What it is for |
+| --- | --- | --- |
+| `lease_ms` | 30,000 | How long a worker holds the Flow. Take more than a batch of handlers needs, or extend it with `ctx.flow.extend_lease`. |
+| `claim_values` | none | Named values to load together with the Flow. |
+| `retry_policy` | the workflow's | How often to try again. Sent to the server by `orders.install_policy()`. |
+| `exception_policy` | `"retry"` | What an error in the handler does: `"retry"`, `"fail"` or `"raise"`. |
+| `mode` | `"parallel"` | `"fifo"` handles the Flows of one partition one at a time, in order. |
+| `budget` | none | A [spending limit](governance.md#budgets) around the handler. |
+
+## Wait for a time
+
+Move the Flow to a state with `run_at_ms`. A Flow that waits does not occupy a worker,
+and a week is as good as a second:
+
+```python
+import time
+
+trials = flows.workflow(type="trial", initial_state="welcome")
+
+
+@trials.state("welcome")
+def welcome(ctx):
+    print("welcome", ctx.payload["name"])
+    in_a_week = int(time.time() * 1000) + 7 * 24 * 60 * 60 * 1000
+    return transition("remind", run_at_ms=in_a_week)
+
+
+@trials.state("remind")
+def remind(ctx):
+    print("your trial ends tomorrow")
+    return complete()
+
+
+trials.start("trial-ann", payload={"name": "Ann"})
+trials.worker(block_ms=1_000).run_once()
+print(trials.get("trial-ann").state)
+```
+
+```text
+welcome Ann
+remind
+```
+
+## Wait for a person or another system
+
+Move the Flow to a state without a handler. It stays there until a
+[signal](signals.md) moves it on:
+
+```python
+refunds = flows.workflow(type="refund", initial_state="ask")
+
+
+@refunds.state("ask")
+def ask(ctx):
+    print("mail to the manager: may we refund", ctx.payload["total"], "euro?")
+    return transition("waiting_for_manager")
+
+
+@refunds.state("pay")
+def pay(ctx):
+    print("paid back, approved by", ctx.value("manager"))
+    return complete()
+
+
+refunds.start("refund-7", payload={"total": 80})
+worker = refunds.worker(block_ms=1_000)
+worker.run_once()
+
+# Later, in the web server, when the manager clicks:
+refunds.signal(
+    "refund-7",
+    signal="approved",
+    if_state="waiting_for_manager",
+    transition_to="pay",
+    values={"manager": "Eve"},
+)
+while not worker.run_once().claimed:
+    pass
+```
+
+```text
+mail to the manager: may we refund 80 euro?
+paid back, approved by Eve
+```
+
+## Several steps in one handler
+
+Usually one state for each thing that must not be done twice is all you need. When a
+handler should go on by itself after such a step, without letting go of the Flow, use
+`ctx.step`. It runs a function, and stores what it returned in the same write that
+moves the Flow to `to_state`:
+
+```python
+trips = flows.workflow(type="trip", initial_state="flight")
+
+
+def book(what, idempotency_key):
+    print("booking the", what)
+    return {"ticket": f"{what}-77"}
+
+
+@trips.state("flight")
+def flight(ctx):
+    ctx.step(
+        name="flight",
+        run=lambda: book("flight", idempotency_key=f"{ctx.id}:flight"),
+        to_state="hotel",
     )
-    def call_stripe():
-        return stripe.charge(ctx.value("order"))
+    return hotel(ctx)
 
-    result = call_stripe()
-    return complete(result=result)
+
+@trips.state("hotel")
+def hotel(ctx):
+    ctx.step(
+        name="hotel",
+        run=lambda: book("hotel", idempotency_key=f"{ctx.id}:hotel"),
+        to_state="confirm",
+    )
+    return confirm(ctx)
+
+
+@trips.state("confirm")
+def confirm(ctx):
+    return complete(result=[ctx.value("flight"), ctx.value("hotel")])
+
+
+trips.start("trip-1")
+print(trips.worker(block_ms=1_000).run_once().applied, trips.get("trip-1").state)
 ```
 
-The SDK reserves before `call_stripe`, confirms on success, and fails the
-effect on exception. Circuit policies attached to the effect type can deny the
-reservation before the external call happens.
+```text
+booking the flight
+booking the hotel
+1 completed
+```
 
-For effect fencing, human approvals, distributed limits, circuits, telemetry,
-and denial error shapes, see [Governance](governance.md).
+The three states were worked on in one go. If the worker had died after the flight,
+the next one would have started with the state `hotel` and found the ticket with
+`ctx.value("flight")`. For that:
 
-## Async APIs
+- Give every state that a step or `advance` moves to a handler that can go on from there.
+- The step's `name` is how the server finds the stored result. It
+  must remain stable across retries, and across your deployments. A step whose result is
+  stored is not run again: the stored result comes back.
+- The worker can still die between the booking and the write. The next one then books
+  again, so give the airline a stable provider idempotency key, as above.
 
-Use async APIs when your application already runs on `asyncio`.
+In a loop of your own, without `WorkflowClient`, the client has the same two calls.
+Both return the job with its new state and lease:
 
 ```python
-from ferricstore import AsyncQueueClient
+from ferricstore import FlowClient
 
-client = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
-emails = client.queue(type="email")
+client = FlowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+client.create("trip-2", type="tour", state="check")
 
-worker = emails.worker(
-    concurrency=500,
-    batch_size=1000,
+[job] = client.claim_flows("tour", state="check", worker="w1", include_state=True, block_ms=1_000)
+job = client.advance(job, to_state="flight")
+job, ticket = client.step(
+    job,
+    name="flight",
+    run=lambda: book("flight", idempotency_key="trip-2:flight"),
+    to_state="hotel",
 )
+print(job.run_state, ticket)
 ```
 
-For state machines, use `AsyncWorkflowClient`:
+```text
+booking the flight
+hotel {'ticket': 'flight-77'}
+```
+
+`advance` only moves the Flow and keeps it. The older `step_continue()` does the same
+with every token given by hand; use `advance` in new code.
+
+## Run the workers
 
 ```python
-from ferricstore import AsyncWorkflowClient, complete, transition
-
-client = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
-workflow = client.workflow(
-    type="order",
-    states=["created", "charged"],
-)
-
-
-@workflow.state("created")
-async def created(job):
-    await charge_async(job.id)
-    return transition("charged")
-
-
-@workflow.state("charged")
-async def charged(job):
-    return complete(result=b"ok")
+worker = orders.worker(states=["charge", "ship"], batch_size=20, block_ms=5_000)
 ```
 
-Use one async client per event loop as the simple production default. Bound
-downstream concurrency with semaphores when handlers call external services.
+| Setting | Default | What it is for |
+| --- | --- | --- |
+| `states` | all with a handler | Let some machines do only some steps, such as those with a GPU. |
+| `batch_size` | 10 | How many Flows to take at once. They are handled one after the other. |
+| `block_ms` | off | With nothing to do, let the server answer the moment there is work. |
+| `partition_key` | none | One partition, or `"ANY"` for all. Without it the worker sees only Flows made without a partition. |
+| `priority` | 0 | Only this priority. `None` takes all, highest first. |
+| `apply_async_depth` | 0 | Handle this many batches at the same time as the next is claimed. |
+
+A workflow worker runs its handlers one after the other. For more at once, start more
+processes, or use [`AsyncWorkflowClient`](async.md) when handlers wait for other
+services. `drain()` stops a worker and hands back what it has not started, as for a
+[queue worker](worker.md#stop-a-worker).
+
+When a worker dies, its Flow comes to the next worker of this type that claims, also to
+one that asked for another state. That worker then runs the handler of the state the Flow
+is in. When it does not work on that state, it puts the Flow back: an order whose cashier
+died comes to a packer, waits in `charge` again, and goes to the next cashier. So give
+every state that `step` or `advance` moves to a handler; without one, a Flow whose worker
+dies there stays in that state.
+
+## Partitions from your own facts
+
+To keep the orders of a customer together, name the facts that make up the partition.
+`start` then takes them as arguments:
+
+```python
+sales = flows.workflow(type="sale", initial_state="charge", partition_by=["customer"])
+sales.start("sale-1", customer="acme", payload={"total": 12})
+
+print(sales.partition_key({"customer": "acme"}))
+```
+
+```text
+fpk:4:acme
+```
+
+Workers then need `partition_key="ANY"`, or that key.
+
+## Change a workflow that is running
+
+Flows live longer than your code. An order that waits in `ship` today is handled by
+the program you deploy tomorrow:
+
+- Add states freely. Keep the handler of a state you no longer enter until no Flow is
+  in it. `flows.stats("order", state="ship")["count"]` counts them; add the
+  `partition_key` for Flows that have one.
+- Keep the names of states and steps, and keep reading payloads of the old shape.
+- To send a Flow back to a state after a fix, use [`rewind`](history.md#go-back).
+
+## A workflow as a class
+
+When handlers share helpers, or you want to test a workflow by itself, write it as a
+class:
+
+```python
+from ferricstore import Workflow, state
+
+
+class Signup(Workflow):
+    type = "signup"
+    initial_state = "create_account"
+
+    @state("create_account")
+    def create_account(self, ctx):
+        return transition("say_hello", payload={"name": ctx.payload["name"].title()})
+
+    @state("say_hello")
+    def say_hello(self, ctx):
+        print("hello", ctx.payload["name"])
+        return complete()
+
+
+signups = Signup(client)
+signups.enqueue("signup-1", payload={"name": "ann"})
+worker = signups.worker(block_ms=1_000)
+while worker.run_once().claimed:
+    pass
+```
+
+```text
+hello Ann
+```
+
+## Next
+
+- [Payloads and values](data.md): what to put where between two states.
+- [Children](children.md): split work up, and go on when all parts are done.
+- [Governance](governance.md): budgets, approvals, and limits around a state.
+- [History](history.md) and [Queries](queries.md): what happened to one order, and
+  which orders are stuck.

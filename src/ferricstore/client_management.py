@@ -161,8 +161,8 @@ class _ClientManagementMixin(_ClientMixinBase):
         """Count an action and say whether it is still within the limit.
 
         Uses a sliding window: at most ``max`` in any ``window_ms``. A refused action is
-        not counted. To limit how fast Flows of a type run, use the Flow limits instead
-        (``limit_lease``, or ``rate`` in the governance guide).
+        not counted. To limit how many Flows do something in a time, use a budget
+        (``budget_reserve``) instead: it works on both servers.
 
         Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
 
@@ -740,7 +740,8 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Give every service its own user with only the rights it needs, so that a leaked
         password does not open everything. A new user may do nothing and is switched off.
-        Works on both servers.
+        Once one user has a password, every new connection has to sign in: make a user for
+        yourself first. Works on both servers.
 
         Args:
             username: The user's name.

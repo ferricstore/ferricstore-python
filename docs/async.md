@@ -1,181 +1,187 @@
 # Async APIs
 
-Use async clients when the application already runs on `asyncio`.
+For a program that runs on `asyncio`: a FastAPI or aiohttp server, a bot, a worker that waits
+for many slow services at once. Every client has an async twin with the same names, and you
+write `await` before each call.
 
-| Workload | Client |
+| Sync | Async |
 | --- | --- |
-| Durable queue | `AsyncQueueClient` |
-| Explicit state machine | `AsyncWorkflowClient` |
-| Low-level command control | `AsyncFlowClient` |
+| `QueueClient` | `AsyncQueueClient` |
+| `WorkflowClient` | `AsyncWorkflowClient` |
+| `FlowClient` | `AsyncFlowClient` |
 
-Do not wrap sync clients in event-loop thread executors unless you have a
-specific reason.
+Do not use a sync client in an event loop: while it waits for the server, nothing else in your
+program goes on.
 
-## Async queue
+## A queue
 
 ```python
 import asyncio
 
-from ferricstore import AsyncQueueClient
+from ferricstore import AsyncQueueClient, CreateItem, JsonCodec
+
+
+async def send_email(job):
+    await asyncio.sleep(0.01)  # your mail service
+    print("sent to", job.payload["to"])
 
 
 async def main():
-    client = AsyncQueueClient.from_url("ferric://127.0.0.1:6388")
+    client = AsyncQueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
     emails = client.queue(type="email")
+    await emails.enqueue("welcome-ann", payload={"to": "ann@example.com"})
 
-    async def send_email(job):
-        await provider_send_email(job.payload)
+    worker = emails.worker(concurrency=100, batch_size=100)
+    result = await worker.run_once(send_email)
+    print(result.completed, "done")
 
-    await emails.worker().run(send_email)
+    await worker.close()
+    await client.close()
 
 
-asyncio.run(main())
+await main()
 ```
 
-For hot protocol-backed queues, the async worker supports the same scheduling
-fast paths as the sync worker:
-
-```python
-worker = emails.worker(
-    max_idle_sleep_s=0.05,
-    protocol_wake_hints=True,
-    fuse_complete_claim=True,
-)
-await worker.run(send_email)
+```text
+sent to ann@example.com
+1 done
 ```
 
-Wake hints replace idle polling when supported. Fused completion-and-claim sends
-the completed batch and the next claim in one protocol round trip. Both options
-are explicit so deployments can enable them after validating their server
-version and workload.
+In a program of your own the last line is `asyncio.run(main())`.
 
-Each enabled wake coordinator owns a dedicated protocol subscription connection.
-Closing the coordinator closes that connection, so its server-side filter cannot
-overwrite or outlive another worker's subscription.
+One process handles hundreds of jobs at once, as long as each one waits with `await`. A handler
+that computes for a long time holds up all others: move that part to a thread with
+`await asyncio.to_thread(resize, picture)`, or use a [sync worker](worker.md) with more
+processes.
 
-Fusion is active only inside `run()`/`run_forever()`. A standalone `run_once()`
-always completes its claimed jobs without prefetching another leased batch, so
-the caller never inherits hidden outstanding leases. Wake subscriptions are
-replayed when a protocol adapter reconnects or a topology pool adds a leader,
-including every connection in a pooled leader endpoint.
+## A worker that stops well
 
-Async worker shutdown uses one deadline across the running task and owned
-clients:
+`run` works until it is told to stop. This program goes on after a lost connection, and hands
+back what it cannot finish when it gets `SIGTERM`:
 
+<!-- not run: works until the process is told to stop -->
 ```python
-worker.stop()
-await worker.close(timeout=30)
+import signal
+
+from ferricstore import FerricStoreError
+
+
+async def work():
+    client = AsyncQueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+    stopping = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopping.set)
+
+    while not stopping.is_set():
+        worker = client.queue(type="email").worker(concurrency=100, batch_size=100)
+        running = asyncio.create_task(worker.run(send_email))
+        waiting = asyncio.create_task(stopping.wait())
+        await asyncio.wait({running, waiting}, return_when=asyncio.FIRST_COMPLETED)
+        try:
+            if stopping.is_set():
+                await worker.drain(timeout=25, reason="deploy")
+            await running
+        except (FerricStoreError, OSError) as error:
+            print("the worker ended and starts again:", repr(error))
+            await asyncio.sleep(1)
+        finally:
+            waiting.cancel()
+            await worker.close()
+
+    await client.close()
+
+
+asyncio.run(work())
 ```
 
-Once a blocking claim has been sent, shutdown waits for its response instead of
-cancelling it: the server may already have committed leases in that response.
-If the deadline expires, `close()` raises `TimeoutError` without cancelling the
-claim; call it again after the claim returns.
+The object that `AsyncQueue.worker()` returns runs once. That is why the loop makes a new one.
+More about this in [Production](production.md#keep-workers-running).
 
-`AsyncQueueFlow.close()` follows the same retryable rule for a composite queue:
-it closes every worker before closing owned command/claim clients. Cancelling
-the caller does not cancel that ordered shutdown. A worker timeout leaves the
-clients and ownership intact so a later `close()` can finish safely; a queue
-that has begun closing cannot be restarted.
+## A workflow
 
-`AsyncQueueClient.close()` and `AsyncWorkflowClient.close()` also share an
-in-flight close operation across callers. Cancelling one caller does not detach
-later callers from cleanup, and a failed owned resource remains available for a
-subsequent close retry while resources already closed are not closed twice.
-The optional producer-loop thread follows the same rule: a failed producer
-client close keeps its event loop alive for the next `close()` attempt, and the
-thread is retired only after client cleanup succeeds.
-
-Native async socket and topology-pool close calls follow the same ownership
-rule. Cancelling one close waiter does not cancel transport cleanup, and a later
-waiter rejoins it. If one topology adapter fails to close, only that adapter is
-retained for the next retry. Topology wake-subscription broadcasts share a
-global concurrency limit of 16, including connections nested inside endpoint
-pools.
-
-## Async workflow
+An async workflow is its own worker. It loads payloads only when you ask with
+`claim_payload=True`:
 
 ```python
-import asyncio
-
 from ferricstore import AsyncWorkflowClient, complete, transition
 
 
-async def main():
-    client = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388")
-    order = client.workflow(
+async def order_flow():
+    flows = AsyncWorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+    orders = flows.workflow(
         type="order",
-        states=["created", "charged"],
-        initial_state="created",
-        partition_by=("tenant_id", "order_id"),
+        initial_state="charge",
+        states=["charge", "ship"],
+        claim_payload=True,
+        claim_values=["receipt"],
     )
 
-    @order.state("created")
-    async def created(job):
-        await charge(job.payload)
-        return transition("charged")
+    @orders.state("charge")
+    async def charge(ctx):
+        print("charging", ctx.payload["total"])
+        return transition("ship", values={"receipt": "R-1"})
 
-    @order.state("charged")
-    async def charged(job):
-        await send_receipt(job.id)
-        return complete(result=b"ok")
+    @orders.state("ship")
+    async def ship(ctx):
+        return complete(result=await ctx.value("receipt"))
 
-    await order.start_flow(
-        "order-1",
-        payload=b"...",
-        tenant_id="tenant-a",
-        order_id="order-1",
-    )
-    await order.run()
+    await orders.start_flow("order-1", payload={"total": 30})
+    while (await flows.get("order-1")).state != "completed":
+        await orders.run_once()
+
+    await orders.close()
+    await flows.close()
 
 
-asyncio.run(main())
+await order_flow()
 ```
 
-`start_flow(id, ...)` creates a Flow, while `start_workers()` starts the local
-consumer tasks. `run()` is the convenience form that starts consumers and joins
-them. The older overloaded `start(...)` spelling remains for compatibility but
-is deprecated because its return type depended on whether an ID was supplied.
-Registering two handlers for the same state raises `ValueError` instead of
-silently replacing the first handler.
+```text
+charging 30
+```
 
-`partition_by` has the same routing behavior in sync and async workflows. An
-explicit `partition_key=...` takes precedence; otherwise the configured values
-are encoded in order as collision-free `fpk:<byte-length>:<value>` components
-and removed from the command options. The same rule applies to `enqueue_many()`
-and `run_steps_many()`. Drain flows using the old colon-joined derived keys
-before upgrading; explicit keys do not change.
+In a worker program call `await orders.run()` in place of the loop. `orders.start_workers()`
+does the same in the background and returns at once.
 
-`AsyncWorkflow.close()` is terminal and cancellation-safe. It waits for worker
-tasks before owned transports, retains failed resource ownership for a retry,
-and rejects new starts once closing begins.
+`ctx.value`, and all calls through `ctx.flow` and `ctx.client`, need `await`. Name the values
+that your handlers read in `claim_values` of the workflow. They then come with the claim, and
+one that is not named may be missing without an error.
 
-## Async producers
+## Many calls at once
 
-For async web apps, create one client per event loop. With `ferric://`, the
-default is one multiplexed protocol connection with 8 request lanes.
+One client serves all tasks of an event loop. Send calls together with `gather`, some hundred
+at a time:
 
 ```python
-from ferricstore import AsyncQueueClient
+async def add_many():
+    client = AsyncQueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+    clicks = client.queue(type="click")
+    await asyncio.gather(*(clicks.enqueue(f"click-{n}") for n in range(100)))
+    await clicks.enqueue_many([CreateItem(f"view-{n}") for n in range(1_000)])
+    print((await client.stats("click"))["count"])
+    await client.close()
 
 
-client = AsyncQueueClient.from_url("ferric://ferricstore.service:6388", timeout=10)
-emails = client.queue(type="email")
-
-
-async def create_email(req: dict):
-    flow_id = f"email:{req['id']}"
-    await emails.enqueue(flow_id, payload=req, idempotent=True)
-    return {"id": flow_id, "status": "queued"}
+await add_many()
 ```
 
-## Common mistakes
+```text
+1100
+```
 
-| Mistake | Fix |
+For Flows that you have at hand, `enqueue_many` does more with less than `gather`.
+
+## What is different from the sync API
+
+| | |
 | --- | --- |
-| Using sync client in async route | Use `AsyncQueueClient` / `AsyncWorkflowClient`. |
-| Protocol client saturation | Increase `lanes` first; use `max_connections` only after measuring. |
-| Native pool saturation | Increase `lanes` first; use `max_connections` only after measuring. |
-| Unbounded handler concurrency | Set `WorkerConfig(concurrency=...)`. |
-| Claiming values the handler does not need | Use explicit `claim_values`. |
-| Running worker in serverless handler | Enqueue in serverless, run worker elsewhere. |
+| A client belongs to one event loop. | A second loop, such as in another thread, needs its own. |
+| `AsyncQueue.worker()` takes priority 0 and Flows without a partition. | For others make the worker yourself: `AsyncQueueFlowWorker(client, type="email", priority=None, partition_key="ANY")`. |
+| `lease_ms` of a `WorkerConfig` is not used. | The lease is 30 seconds. Extend it for longer work, or give `AsyncQueueFlowWorker` its own `lease_ms`. |
+| Payloads of workflows are not loaded. | `claim_payload=True`. |
+| A cancelled call may still have been done. | Cancelling a task stops the waiting, not the server. |
+| Methods that return a future, and `autobatch`, are missing. | Make tasks. |
+
+## See also
+
+- [Web servers](web.md): FastAPI with a worker beside it.
+- [Queue workers](worker.md) and [Workflows](workflow.md): everything else is the same there.

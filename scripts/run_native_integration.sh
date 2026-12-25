@@ -62,6 +62,7 @@ docker run --rm \
   --env PIP_DISABLE_PIP_VERSION_CHECK=1 \
   --env PIP_ROOT_USER_ACTION=ignore \
   --env FERRICSTORE_INTEGRATION=1 \
+  --env FERRICSTORE_DISPOSABLE=1 \
   --env FERRICSTORE_URL=ferric://ferricstore:6388 \
   --env FERRICSTORE_HOST=ferricstore \
   --env FERRICSTORE_PORT=6388 \

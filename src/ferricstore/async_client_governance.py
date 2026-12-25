@@ -1038,8 +1038,10 @@ class _AsyncClientGovernanceMixin(_AsyncClientMixinBase):
         A limit is how many of something may run *at once*, such as connections to an old
         database. Your process leases credits, spends one for each thing it starts, and
         releases it when that ends. Credits of a process that dies come back when its
-        lease runs out. To limit how many Flows of a type run at once you need none of
-        this: the type's policy does it.
+        lease runs out.
+
+        For the number of handlers in one worker process you need none of this: that is
+        the worker's ``concurrency``.
 
         Args:
             scope: The limit, such as ``"old-db"``.

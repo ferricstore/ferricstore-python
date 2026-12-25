@@ -319,7 +319,7 @@ def sync_open_push_subscription(
         worker: Your name, up to 256 bytes.
         initial_credits: How many Flows the server may send before you ask for more.
         max_batch: At most this many Flows in one ``recv``.
-        state: Only Flows in this state.
+        state: Only Flows that wait in this state.
         lease_ms: How long you hold them, in milliseconds.
         partition_key: Only this partition.
         partition_keys: Only these partitions. Give this or ``partition_key``.

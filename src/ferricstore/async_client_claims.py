@@ -66,8 +66,11 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. Give ``include_attributes=True`` with it: this release cannot read what
                 the server sends for the state alone, and the connection closes.
-            include_attributes: ``True`` fills ``attributes``.
-            state: Only Flows in this state. Every state when left out.
+            include_attributes: ``True`` asks for the attributes too. ferricstore2 up to
+                0.2.13 sends them empty: read them with ``get``.
+            state: Only Flows that wait in this state. Every state when left out. With
+                ``reclaim_expired=True`` those whose lease ran out come from any state all
+                the same.
             lease_ms: How long you hold each Flow, in milliseconds.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
                 only Flows created without a partition.
@@ -84,7 +87,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
 
         Returns:
             The subscription. The Flows it sends have no payload: read it with ``get`` and
-            ``value_mget``, or keep small inputs in ``attributes``.
+            ``value_mget``, as in the example.
 
         Raises:
             FerricStoreError: The server or the transport cannot push. HTTP cannot.
@@ -182,8 +185,11 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
 
         Args:
             type: The type of Flow to work on.
-            state: Only Flows in this state. Every state when left out.
-            states: Only Flows in one of these states. Give this or ``state``.
+            state: Only Flows that wait in this state. Every state when left out. Flows whose
+                lease ran out come from any state all the same: look at ``run_state`` before
+                you work on one, or pass ``reclaim_expired=False``.
+            states: Only Flows that wait in one of these states, with the same exception.
+                Give this or ``state``.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left
                 out, only Flows created without a partition.
@@ -336,8 +342,11 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
 
         Args:
             type: The type of Flow to work on.
-            state: Only Flows in this state. Every state when left out.
-            states: Only Flows in one of these states. Give this or ``state``.
+            state: Only Flows that wait in this state. Every state when left out. Flows whose
+                lease ran out come from any state all the same: look at ``run_state`` before
+                you work on one, or pass ``reclaim_expired=False``.
+            states: Only Flows that wait in one of these states, with the same exception.
+                Give this or ``state``.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left
                 out, only Flows created without a partition.

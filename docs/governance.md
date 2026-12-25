@@ -1,341 +1,405 @@
-# Governance
+# Governance: effects, approvals, budgets, limits, circuits
 
-FerricFlow governance is for workflows that must enforce and explain operational
-limits: AI token budgets, external side effects, human approvals, distributed
-capacity, and circuit breakers.
+Work that spends money, writes to other systems or acts for a person needs more than a
+queue: do not charge twice, ask first, stop at a budget, do not flood a service. The
+server keeps the books for this next to the Flows, so every worker sees the same answer.
 
-Governance state is stored in FerricStore. Workflow attribute search and the
-dashboard use FerricStore projections; do not mirror workflow governance data
-into your application database.
-
-## What governance gives you
-
-| Area | Use it for |
+| You want to | Use |
 | --- | --- |
-| Budgets | Reserve capacity before work, then commit actual usage or release unused capacity. |
-| Limits | Coordinate distributed concurrency or quota across workers and shards. |
-| Effects | Fence external calls, record whether they were reserved, confirmed, failed, or compensated. |
-| Approvals | Pause a workflow until a human or control plane approves or rejects it. |
-| Circuits | Stop known-bad work early and record why it did not run. |
-| Ledger | Debug exactly why a flow paused, retried, skipped, or called an external system. |
+| know after a crash whether the card was already charged | [Effects](#effects) |
+| ask a person first, and keep what they said | [Approvals](#approvals) |
+| spend no more than so much an hour | [Budgets](#budgets) |
+| let only so many run at the same time | [Limits](#limits) |
+| leave a service alone while it is down | [Circuits](#circuits) |
+| see everything that was decided | [Look at the books](#look-at-the-books) |
 
-## Budget lifecycle
+**The server writes down; your code acts.** An approval that is granted moves no Flow, and
+an open circuit stops no claim. Your worker asks, and does what the answer says.
 
-Use budgets when a handler needs a bounded resource such as LLM tokens.
-
-```python
-reservation = client.budget_reserve(
-    "tenant:acme:llm:daily",
-    10_000,
-    limit=1_000_000,
-    window_ms=86_400_000,
-)
-
-committed = False
-try:
-    result = call_model(max_tokens=reservation.reserved_amount)
-    client.budget_commit(
-        reservation.scope,
-        reservation.reservation_id,
-        result.usage.total_tokens,
-        usage={
-            "model": result.model,
-            "input_tokens": result.usage.input_tokens,
-            "output_tokens": result.usage.output_tokens,
-        },
-    )
-    committed = True
-finally:
-    if not committed:
-        client.budget_release(reservation.scope, reservation.reservation_id)
-```
-
-`budget_commit(...)` records actual usage. If actual usage is lower than the
-reservation, the unused amount is released. If actual usage is higher, the
-overage is recorded and later reservations can be denied until the window resets.
-
-For workflow handlers, prefer the high-level context manager:
-
-```python
-@workflow.state("call_model")
-def call_model(ctx):
-    with ctx.budget("tenant:acme:llm:daily", 10_000, limit=1_000_000) as budget:
-        result = call_llm(ctx.payload)
-        budget.commit(result.tokens, usage={"tokens": result.tokens})
-
-    return complete(result=result.text)
-```
+A **scope** is a name of your own for what is counted, such as `"openai"`, `"refunds"` or
+`"sms:tenant-7"`. It is made when you first use it.
 
 ## Effects
 
-Use effects when a workflow calls an external system and you need a durable audit
-record plus lease/fencing validation.
+A worker can crash after it charged the card and before it said so. The next worker gets
+the same Flow and must know. An effect is a note about one call to the outside world: it
+is written *before* the call, and its outcome after it.
+
+`ctx.effect` does this around a function:
 
 ```python
-effect = client.effect_reserve(
-    job.id,
-    "stripe-charge",
-    "payment.charge",
-    partition_key=job.partition_key,
-    lease_token=job.lease_token,
-    fencing_token=job.fencing_token,
-    operation_digest="sha256:...",
-)
+from ferricstore import JsonCodec, WorkflowClient, complete
 
-try:
-    external_id = charge_card()
-    client.effect_confirm(job.id, "stripe-charge", external_id=external_id)
-except Exception as exc:
-    client.effect_fail(job.id, "stripe-charge", error=str(exc))
-    raise
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+orders = flows.workflow(type="order", initial_state="charge")
+
+
+class Bank:
+    """Stands in for a payment service that knows idempotency keys."""
+
+    def __init__(self):
+        self.payments = {}
+
+    def pay(self, cents, key):
+        return self.payments.setdefault(key, f"pay-{len(self.payments) + 1}")
+
+
+bank = Bank()
+
+
+@orders.state("charge")
+def charge(ctx):
+    cents, key = ctx.payload["cents"], f"{ctx.id}:charge"
+    effect = ctx.effect(
+        "charge",
+        "payment",
+        operation_digest=f"{cents} cents",
+        idempotency_key=key,
+        external_id=str,
+        replay=lambda note: note.external_id or bank.pay(cents, key),
+    )
+    return complete(result=effect.call(bank.pay, cents, key))
+
+
+orders.start("order-7", payload={"cents": 1_250})
+orders.worker(block_ms=1_000).run_once()
+
+note = flows.effect_get("order-7", "charge")
+print(note.status, note.external_id)
 ```
 
-If you use raw effect calls and circuit latency rules, pass `latency_ms` to
-`effect_confirm(...)` or `effect_fail(...)`. The workflow `ctx.effect(...)`
-decorator measures and sends it automatically.
-
-Effect, approval, schedule, circuit, budget, and overview calls return typed result
-objects for autocomplete:
-
-```python
-effect.status
-approval.flow_id
-circuit.status
-budget.remaining
-overview.counts
+```text
+confirmed pay-1
 ```
 
-They also support dict-style access for escape-hatch fields:
+What happens when the handler runs again for the same Flow depends on the note:
 
-```python
-effect["status"]
-approval.get("reason")
-```
+| The note's `status` | What happened | What the second run may do |
+| --- | --- | --- |
+| no note | The call was not made. | Make it. `ctx.effect` does. |
+| `confirmed` | It was made, and `external_id` is what came back. | Use that. |
+| `reserved` | The worker died around the call. Nobody knows. | Ask the other service, with the idempotency key. |
+| `failed` | The call raised an error. | Make it again if the error allows it. |
 
-The typed governance result classes are `EffectResult`, `ApprovalResult`,
-`CircuitBreakerStatus`, `BudgetResult`, and `GovernanceOverview`.
+For the last three `ctx.effect` does not make the call. It calls `replay` with the note, or
+raises `EffectAlreadyReservedError` when you gave none. The example can pay again in both
+unclear cases, because the bank does nothing twice for the same key. When the other service
+has no such keys, for example for an e-mail, let `replay` decide what is worse: sending it
+twice or not at all.
+
+- The server requires an `idempotency_key`. Send the same key to the other service.
+- `operation_digest` says what exactly is asked, such as the amount. The same effect with
+  another digest is refused, so a retry cannot charge another sum.
+- `confirmed` and `failed` are final. To undo a payment, reserve a new effect such as
+  `"refund"`.
+- Only the worker that holds the Flow can write effects.
+
+Outside a workflow, call the parts yourself with `client.effect_reserve`, `effect_confirm`
+and `effect_fail`. `client.effect_compensate` is for something that was reserved and then
+let go, such as a hotel room.
 
 ## Approvals
 
-Use approvals when a workflow must wait for a human decision.
+An approval is a question to a person and the answer, on record: who asked, who decided,
+when and why. The Flow asks, and waits in a state without a handler. Your screen lists what
+is open. When the person decides, your code [signals](signals.md) the Flow:
 
 ```python
-approval = client.approval_request(
-    "approval:order-1",
-    flow_id="order-1",
-    scope="tenant:acme",
-    reason="manual fraud review",
-    requested_by="fraud-worker",
-    assignees=["ops"],
-    timeout_ms=30 * 60 * 1000,
-)
+from ferricstore import transition
 
-client.approval_approve(approval["id"], approver="ops-user", reason="verified")
+refunds = flows.workflow(type="refund", initial_state="check")
+
+
+@refunds.state("check")
+def check(ctx):
+    if ctx.payload["euro"] <= 100:
+        return transition("pay_back")
+    ctx.client.approval_request(
+        f"{ctx.id}:approval",
+        flow_id=ctx.id,
+        scope="refunds",
+        reason="over 100 euro",
+        requested_by="refund-worker",
+        assignees=["ann", "bob"],
+        timeout_ms=86_400_000,
+    )
+    return transition("waiting_for_approval")
+
+
+@refunds.state("pay_back")
+def pay_back(ctx):
+    return complete(result="paid back")
+
+
+refunds.start("refund-9", payload={"euro": 140})
+worker = refunds.worker(block_ms=1_000)
+worker.run_once()
 ```
 
-Rejected or expired approvals should transition the flow to an explicit state
-such as `approval_rejected`, `manual_review_timeout`, or `failed`.
-
-## Distributed limits
-
-Use limits when multiple workers share a bounded resource.
+This is the part behind the "Approve" button:
 
 ```python
-lease = client.limit_lease(
-    "tenant:acme:email",
-    shard_id=0,
-    amount=50,
-    limit=500,
-    ttl_ms=30_000,
-)
+def approve(approval_id, person):
+    approval = flows.approval_approve(approval_id, approver=person, reason="parcel lost")
+    flows.signal(
+        approval.flow_id,
+        signal="approved",
+        if_state="waiting_for_approval",
+        transition_to="pay_back",
+    )
 
-spent_amount = 10
-spent = None
+
+for question in flows.approval_list(status="pending", scope="refunds"):
+    print(question.id, "-", question.reason)
+    approve(question.id, "ann")
+
+while flows.get("refund-9").state != "completed":
+    worker.run_once()
+print(flows.approval_get("refund-9:approval").approver)
+```
+
+```text
+refund-9:approval - over 100 euro
+ann
+```
+
+- The first answer counts. A second `approval_approve` or `approval_reject` is refused.
+- After `timeout_ms` the question can no longer be answered. The Flow still waits: give it
+  a way out, as in [Wait, but not for ever](signals.md#wait-but-not-for-ever).
+- `assignees` is for your screen. The server does not check who answers.
+
+## Budgets
+
+A budget is so much of something in a window of time: 100 euro a day, a million tokens an
+hour. **Reserve** what a call may cost before you make it, and **commit** what it did cost.
+So ten workers together stay under the budget, also while their calls are still running.
+
+In a handler, `ctx.budget` reserves and gives the rest back. When the budget is used up,
+let the Flow wait for the next window:
+
+```python
+from ferricstore import FerricStoreError
+
+questions = flows.workflow(type="question", initial_state="ask")
+
+
+def ask_model(text):
+    return {"answer": text.upper(), "tokens": 450}
+
+
+@questions.state("ask")
+def ask(ctx):
+    try:
+        with ctx.budget("tokens", 600, limit=1_000, window_ms=3_600_000) as budget:
+            reply = ask_model(ctx.payload)
+            budget.commit(reply["tokens"], usage={"model": "small"})
+    except FerricStoreError:
+        used_up = ctx.client.budget_get("tokens")
+        return transition("ask", run_at_ms=used_up.window_start_ms + used_up.window_ms)
+    return complete(result=reply["answer"])
+
+
+questions.start("question-1", payload="why is the sky blue?")
+questions.start("question-2", payload="and at night?")
+worker = questions.worker(block_ms=1_000)
+worker.run_once()
+worker.run_once()
+
+print(sorted(flows.get(f"question-{n}").state for n in (1, 2)))
+print(flows.budget_get("tokens").remaining, "tokens left")
+```
+
+```text
+['ask', 'completed']
+550 tokens left
+```
+
+The first question reserved 600 tokens and used 450. The second needs 600, and only 550 are
+left, so it starts again when the hour is over. `transition` does not count as a failed
+try, so the Flow can wait as often as it has to.
+
+- `limit` and `window_ms` are needed the first time a budget is used. Later calls may leave
+  them out.
+- When the block raises before `commit`, the whole amount goes back.
+- `commit` may be more than was reserved. The budget is then overdrawn, and nobody gets
+  more until the next window.
+
+**For a fixed price** there is a shorter way. `BudgetPolicy` on a state reserves before the
+handler and spends the amount when it returns:
+
+```python
+from ferricstore import BudgetPolicy
+
+messages = flows.workflow(type="message", initial_state="send")
+
+
+@messages.state(
+    "send",
+    budget=BudgetPolicy(
+        scope=lambda ctx: f"sms:{ctx.payload['tenant']}",
+        amount=1,
+        limit=100,
+        window_ms=3_600_000,
+    ),
+)
+def send(ctx):
+    return complete()
+
+
+messages.start("message-1", payload={"tenant": "tenant-7", "text": "Your parcel is here"})
+messages.worker(block_ms=1_000).run_once()
+print(flows.budget_get("sms:tenant-7").remaining)
+```
+
+```text
+99
+```
+
+When this budget is used up, the handler is not called and the Flow has used one of its
+tries. With the default of three tries it fails within seconds. Give the state an
+`exception_policy` that waits long enough, or use `ctx.budget` as above.
+
+Outside a workflow the same calls are `client.budget_reserve`, `budget_commit` and
+`budget_release`.
+
+## Limits
+
+A limit is how many may run **at once**, such as five connections to an old database.
+
+First look at what you already have. A [queue worker](worker.md) runs at most `concurrency`
+handlers at once, so three processes with `concurrency=5` never make more than fifteen calls
+at a time. That is often enough. The commands here are for a limit that many processes share, however many of
+them there are.
+
+A limit is a number of **credits**. Each process leases some, spends one for each thing it
+starts, and releases it when that ends:
+
+```python
+from ferricstore import FlowClient
+
+client = FlowClient.from_url("ferric://127.0.0.1:6388")
+process = 0  # a number for each process: 0, 1, 2 ...
+
+client.limit_lease("old-db", shard_id=process, amount=2, limit=5, ttl_ms=30_000)
+
+spent = client.limit_spend("old-db", shard_id=process, amount=1)
 try:
-    spent = client.limit_spend("tenant:acme:email", shard_id=0, amount=spent_amount)
-    send_batch(spent_amount)
+    print("running", spent["lease"]["in_use"], "of", spent["owner"]["limit"])
 finally:
-    if spent is not None:
-        client.limit_release(
-            "tenant:acme:email",
-            shard_id=0,
-            reservation_ids=spent["reservation_ids"],
-        )
+    client.limit_release("old-db", shard_id=process, reservation_ids=spent["reservation_ids"])
 ```
 
-Release must use the exact reservation IDs returned by `limit_spend`; amount-only
-release is not safe and is not part of the FerricStore 0.9.1 contract. The worker
-fast path can use cached credits. Durable `in_use` can remain visible until
-credits are reused, released, or reclaimed after expiry; this is expected and
-protects correctness under worker death.
+```text
+running 1 of 5
+```
+
+- `limit_lease` keeps the credits for `ttl_ms`. Call it again before that to keep them. The
+  credits of a process that dies come back when its time is over.
+- `limit_spend` is refused with a `FerricStoreError` when the process has no credit left.
+- `shard_id` is a number from 0, below the server's number of shards (16 on ferricstore2).
+- Use them with ferricstore2. On FerricStore 0.12.26 they work only as long as there are
+  enough credits: once a process was refused, the process that holds them can no longer
+  spend (`ERR flow limit record is corrupt`).
+
+The server can also cap how many Flows of one type run at once, by itself. That is part of
+the type's policy (`FLOW.POLICY.SET` with `governance`), and this SDK cannot set it.
+
+**How many per minute** is another question. For Flows, a budget with `window_ms=60_000`
+and an amount of 1 does it. On FerricStore there is also
+[`ratelimit_add`](key-value.md#count-and-limit) for web requests and the like.
 
 ## Circuits
 
-Use circuits to stop known-bad work before it burns retries.
-
-In workflow handlers, prefer `ctx.effect(...)`. It reserves the effect before
-the external call, confirms it on success, and fails it on exception. Circuit
-policy is evaluated during reservation.
+A circuit is a switch that all workers can see. The worker that finds out that a service is
+down opens it. The others look first and leave the service alone:
 
 ```python
-@workflow.state("charge")
-def charge(ctx):
-    @ctx.effect(
-        "stripe-charge",
-        "payment.charge",
-        operation_digest=f"stripe:{ctx.id}:v1",
-        governance_scope=f"tenant:{ctx.partition_key}:stripe",
-        external_id=lambda result: result["charge_id"],
-    )
-    def call_stripe():
-        return stripe.charge(ctx.value("order"))
+import time
 
-    result = call_stripe()
-    return transition("email_receipt", values={"charge": result})
+
+def is_down(service):
+    circuit = client.circuit_get(service)
+    if circuit is None or circuit.status == "closed":
+        return False
+    return time.time() * 1_000 < circuit.opened_at_ms + circuit.open_ms
+
+
+receipts = flows.workflow(type="receipt", initial_state="mail")
+
+
+def send_mail(address):
+    raise ConnectionError("mail server does not answer")
+
+
+@receipts.state("mail")
+def mail(ctx):
+    if is_down("smtp"):
+        return transition("mail", run_at_ms=int(time.time() * 1_000) + 60_000)
+    try:
+        send_mail(ctx.payload["to"])
+    except ConnectionError:
+        client.circuit_open("smtp", open_ms=60_000)
+        return transition("mail", run_at_ms=int(time.time() * 1_000) + 60_000)
+    client.circuit_close("smtp")
+    return complete()
+
+
+receipts.start("receipt-7", payload={"to": "ann@example.com"})
+receipts.worker(block_ms=1_000).run_once()
+print(is_down("smtp"))
 ```
 
-Async workflows use the same shape:
-
-```python
-@workflow.state("charge")
-async def charge(ctx):
-    @ctx.effect("stripe-charge", "payment.charge", operation_digest=f"stripe:{ctx.id}:v1")
-    async def call_stripe():
-        return await stripe.charge(await ctx.value("order"))
-
-    await call_stripe()
-    return transition("email_receipt")
+```text
+True
 ```
 
-Operators can also force a circuit open or closed:
+You open the circuit and you close it. The server does not watch your calls, and `status`
+stays `open` until somebody closes it. That is why `is_down` also looks at the time: after
+`open_ms` one worker tries again, and closes the circuit when that works.
 
-```python
-status = client.circuit_open("payment-api", open_ms=30_000, failure_threshold=5)
-assert status.status == "open"
+`circuit_open` takes more arguments, such as `failure_threshold` and `window_ms`. They are
+rules of your own that are kept with the circuit, so that all workers read the same ones.
 
-client.circuit_close("payment-api")
-```
+## When the answer is no
 
-When a Flow policy includes a circuit for an effect type, failed effects
-increment that circuit automatically. Once the failure threshold is reached,
-new effect reservations fail with `GOVERNANCE_CIRCUIT_OPEN` until the retry
-window passes. After the window, bounded half-open probe reservations are
-allowed; enough confirmed probes close the circuit and reset failures.
+A refusal raises an error. On ferricstore2 it says why:
 
-The default circuit mode is failure-driven for the hot path. Clean successful
-effects do not write circuit state while the circuit is closed. A success writes
-only when it resets prior failures, completes a half-open probe, or when exact
-failure-rate tracking is explicitly enabled.
-
-Circuit policy can also use sliding-window failure-rate and latency rules:
-
-```python
-client.policy_set(
-    "order",
-    governance={
-        "effects": {"allowed": ["payment.charge"]},
-        "circuits": {
-            "payment.charge": {
-                "scope": "tenant:acme:stripe",
-                "open_ms": 30_000,
-                "failure_threshold": 100,
-                "window_ms": 60_000,
-                "min_calls": 20,
-                "failure_rate_pct": 50,
-                "latency_threshold_ms": 2_000,
-                "error_classes": ["TimeoutError", "ConnectionError"],
-                "half_open_max_probes": 2,
-                "half_open_success_threshold": 2,
-            }
-        },
-    },
-)
-```
-
-`ctx.effect(...)` measures handler call latency automatically. A confirmed
-effect above `latency_threshold_ms` is counted as a slow-call failure for the
-circuit, but still leaves the effect itself confirmed. Failed effects can pass
-an error class through the SDK exception wrapper; only classes listed in
-`error_classes` count toward the circuit when the list is present.
-
-`failure_rate_pct` is the advanced exact-rate mode. It tracks successes and
-failures in the configured window, so it costs more than the default
-failure-driven breaker. Use it only when the policy needs a true
-failures-per-total-calls ratio.
-
-After `open_ms`, the circuit enters half-open by allowing a bounded number of
-probe reservations. `half_open_max_probes` controls concurrent probes and
-`half_open_success_threshold` controls how many successful probes close the
-circuit. A failed or slow probe opens it again.
-
-Manual `circuit_open` and `circuit_close` are still available for operator
-intervention. Circuit decisions are visible in the governance ledger and
-dashboard. The dashboard governance page shows the current circuit table, a
-small status graph, and a recent circuit timeline with open, close, failure,
-slow-call, ignored-failure, and half-open probe events.
-
-## Errors
-
-Governance denials include both a stable public `code` and a shorter `reason`.
-
-| Code | Reason |
+| `error.raw[b"code"]` | It means |
 | --- | --- |
-| `GOVERNANCE_LIMIT_EXCEEDED` | `limit_exhausted` |
-| `GOVERNANCE_BUDGET_EXHAUSTED` | `budget_exhausted` |
-| `GOVERNANCE_APPROVAL_REQUIRED` | `approval_required` |
-| `GOVERNANCE_EFFECT_DENIED` | `effect_denied` |
-| `GOVERNANCE_CIRCUIT_OPEN` | `circuit_open` |
-| `GOVERNANCE_UNAVAILABLE` | `governance_unavailable` |
-| `GOVERNANCE_CONFLICT` | `governance_conflict` |
+| `b"GOVERNANCE_CONFLICT"` | It was decided otherwise before: another digest, or an answer that is final. |
+| `b"GOVERNANCE_BUDGET_EXHAUSTED"` | The budget has not that much left. `error.raw[b"retry_after_ms"]` says when it starts anew. |
+| `b"GOVERNANCE_LIMIT_EXCEEDED"` | No credits are left. |
+| `b"GOVERNANCE_EFFECT_DENIED"` | A policy does not allow this effect. |
 
-## Read and debug
+FerricStore 0.12.26 ends the connection in place of a refusal. You then get a
+`RequestOutcomeUnknownError` without a code, and the client connects again at its next call.
+Both are a `FerricStoreError`, so catch that and read the budget, approval or effect to see
+what is the matter, as the examples on this page do. Other calls that were on the way on the
+same connection fail too, so with FerricStore look before you ask where you can.
+
+## Look at the books
 
 ```python
-client.governance_ledger("order-1", rev=True, limit=100)
-client.approval_list(scope="tenant:acme", status="pending", limit=100)
-client.governance_overview(scope="tenant:acme")
-client.budget_list(scope="tenant:acme")
-client.limit_list(scope="tenant:acme")
+overview = client.governance_overview()
+print(overview.counts["budgets"], "budgets,", overview.counts["open_circuits"], "circuit open")
+
+for entry in client.governance_ledger("order-7"):
+    print(entry["kind"], entry["effect_key"])
 ```
-
-The dashboard governance page shows approvals, budgets, limits, counts, and
-circuits. Operators can filter by approval status and circuit status, manually
-open/close circuit scopes, view a small per-scope circuit status graph, and
-inspect the recent circuit event timeline.
-
-## Telemetry
-
-FerricStore emits governance telemetry events under:
 
 ```text
-[:ferricstore, :flow, :governance, action]
+2 budgets, 1 circuit open
+effect_reserved charge
+effect_confirmed charge
 ```
 
-Common actions include:
+`governance_overview` is made for an operator's page: approvals, budgets, limits and
+circuits together, with counts. `governance_ledger` is the audit of one Flow: what was
+decided about its effects, in order. `approval_list`, `budget_list` and `limit_list` show
+one kind.
 
-```text
-budget_reserve
-budget_commit
-budget_release
-limit_lease
-limit_spend
-limit_release
-limit_reclaim
-limit_cache_hit
-limit_cache_miss
-approval_request
-approval_approve
-approval_reject
-effect_reserve
-effect_confirmed
-effect_failed
-effect_compensated
-circuit_open
-circuit_close
-circuit_failure
-circuit_success
-```
+## See also
 
-Each event includes `status`; errors include `code` when available. Circuit
-events include the circuit `scope`, `circuit_status`, current `failure_count`,
-thresholds, window settings, latency threshold, and retry timing when available.
+- [Signals](signals.md): how a decision moves a Flow on.
+- [Retries and errors](retry.md): what a try is, and how to wait.
+- [Production](production.md): idempotency in the rest of your system.

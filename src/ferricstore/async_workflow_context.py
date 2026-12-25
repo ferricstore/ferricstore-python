@@ -1415,7 +1415,7 @@ class AsyncWorkflowEffect:
         effect_type: The kind of call.
         operation_digest: What says exactly what is asked.
         idempotency_key: The key for the outside service.
-        governance_scope: The circuit's scope.
+        governance_scope: The scope the effect is recorded under.
         external_id: The outside service's id, or the function that finds it.
         replay: What to call when an earlier attempt reserved it.
         reservation: The server's answer to ``reserve``, or ``None`` before it.
@@ -1450,7 +1450,7 @@ class AsyncWorkflowEffect:
             effect_type: The kind of call.
             operation_digest: Something that says what exactly is asked.
             idempotency_key: The key you send to the outside service. The server requires it.
-            governance_scope: The circuit's scope.
+            governance_scope: The scope the effect is recorded under.
             external_id: The outside service's id, or a function of the result that returns it.
             replay: Called with the note when an earlier attempt reserved it.
         """
@@ -1487,8 +1487,8 @@ class AsyncWorkflowEffect:
         Raises:
             StaleLeaseError: You no longer hold the Flow: the lease ran out and another
                 worker has it, or finished it. Stop, and do not repeat the work.
-            FerricStoreError: The circuit of this kind of effect is open, or the key was used
-                with another ``operation_digest``.
+            FlowAlreadyExistsError: The key was used with another ``operation_digest``.
+            FerricStoreError: The policy of the Flow's type does not allow the effect now.
 
         Example:
             >>> effect = ctx.effect("charge", "payment", idempotency_key="order-1:charge")
@@ -1599,9 +1599,10 @@ class AsyncWorkflowEffect:
         reason: str | None = None,
         latency_ms: int | None = None,
     ) -> EffectResult:
-        """Note that the call did not work. Enough of these open the circuit of this kind.
+        """Note that the call did not work.
 
-        A second call changes nothing and returns the first answer.
+        This is final: to make the call again, use another ``effect_key``. A second call of
+        this method changes nothing and returns the first answer.
 
         Args:
             error: The message.
@@ -2007,19 +2008,20 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
 
         The server notes the call before you make it and its outcome afterwards. When the
         worker dies in between, the next attempt finds the note and does not make the call
-        again: it raises ``EffectAlreadyReservedError``, or calls ``replay``.
+        again: it raises ``EffectAlreadyReservedError``, or calls ``replay``. The same
+        happens after a call that failed, so a retry of the Flow needs a ``replay`` that
+        looks at the note's ``status`` and makes the call when it is safe to.
 
         Args:
             effect_key: A name for this call within the Flow, such as ``"charge"``.
-            effect_type: The kind of call, such as ``"payment"``. A circuit can stop all
-                effects of a type.
+            effect_type: The kind of call, such as ``"payment"``.
             operation_digest: Something that says what exactly is asked, such as a hash of the
                 request. The same key with another digest is refused. The
                 ``idempotency_key`` when left out.
             idempotency_key: The key you send to the outside service, kept with the note. The
                 server requires it.
-            governance_scope: The circuit's scope, when it has another name than the effect's
-                type.
+            governance_scope: The scope the effect is recorded under. The Flow's partition
+                when left out.
             external_id: The outside service's id for what it did, or a function that takes the
                 result and returns it. Kept with the note.
             replay: Called with the note, an :class:`EffectResult`, instead of the work when an

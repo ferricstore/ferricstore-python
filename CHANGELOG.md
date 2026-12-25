@@ -18,6 +18,11 @@ The project is currently public alpha. APIs may change before `1.0`.
   a state without a handler, for a signal for example, stopped the worker with
   `ValueError`; the worker now asks for its own states only. The `lease_ms` of the
   states was ignored, and is used now.
+- Documented the whole SDK. Every public class, method, function and field now has
+  a comment that says what it is for, with an example, and the guides in `docs/`
+  cover every feature, from the quickstart to production and troubleshooting. The
+  tests check that no comment is missing and that every example fits the SDK, and
+  the integration tests run the examples on a server.
 
 ## 0.20.0 - 2026-12-24
 

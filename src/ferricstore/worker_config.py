@@ -153,7 +153,7 @@ class WorkerConfig:
         priority: Take only Flows of this priority, 0 to 2. 0 when left out. To take all,
             give ``priority=None`` to ``worker()``.
         reclaim_expired: ``False`` leaves out Flows whose lease ran out at another
-            worker.
+            worker. Sync workers only.
         reclaim_ratio: How much of a claim goes to those first, in percent.
         claim_values: Names of the named values to load with each Flow.
         claim_payload: Whether to load the payloads. Queues do unless this is
