@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
-DEFAULT_SERVER_REPO = Path("/Users/yoavgea/repos/ferricstore")
+DEFAULT_SERVER_REPO = ROOT.parent / "ferricstore"
 
 
 def default_server_shards() -> int:

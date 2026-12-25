@@ -332,7 +332,7 @@ Use this wrapper for repeatable queue + workflow testing instead of hand-running
 individual benchmark commands:
 
 ```bash
-cd /Users/yoavgea/repos/ferricstore-python
+cd ~/repos/ferricstore-python
 . .venv/bin/activate
 python examples/run_optimized_flow_benchmarks.py \
   --start-server \
@@ -343,7 +343,7 @@ python examples/run_optimized_flow_benchmarks.py \
 The wrapper starts FerricStore from:
 
 ```text
-/Users/yoavgea/repos/ferricstore
+~/repos/ferricstore
 ```
 
 For each benchmark it creates a fresh prod-mode server with a temporary data dir,
