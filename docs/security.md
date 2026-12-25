@@ -1,54 +1,119 @@
+<!-- examples run on: ferricstore2 -->
 # Security
 
-The SDK supports direct FerricStore native transport and FerricStore HTTP
-endpoints. Use `ferric://` only on trusted plaintext networks, `ferrics://` for
-native TLS, and `https://` for production HTTP connections.
+Whoever reaches the server can read your Flows and create work for your workers. This page
+says how to keep others out, how to give each program only what it needs, and what not to put
+into a Flow.
 
-## Auth and ACLs
+## The short list
 
-Credentials can be embedded in the URL or passed explicitly. FerricStore server must enforce ACLs and command permissions.
+1. Listen on a private network, or use `ferrics://` and `https://`. See
+   [Encrypt](transports.md#encrypt).
+2. Switch the user `default` off. A new server lets everybody in as `default`, without a
+   password.
+3. Give each program a user of its own, with only the commands and partitions it needs.
+4. Take passwords from the environment or a secret store, not from the code.
+5. Keep secrets out of payloads and logs, or encrypt them.
+
+## A user for each program
+
+The web server creates e-mails for the shops, and a worker sends them. Neither has to delete
+a policy or read another tenant's orders. Make a user for yourself first, and switch `default`
+off, which is the user of everybody who does not name one:
 
 ```python
-from ferricstore import QueueClient
+from ferricstore import FlowClient
 
-client = QueueClient.from_url(
-    "ferrics://app_user:secret@ferricstore.service:6389",
+address = "ferric://127.0.0.1:6388"
+
+first = FlowClient.from_url(address)
+first.acl_set_user("admin", ["on", ">admin-secret", "+@all", "~*"])
+first.close()
+
+admin = FlowClient.from_url(address, username="admin", password="admin-secret")
+admin.acl_set_user("default", ["off"])
+admin.acl_set_user("web", ["on", ">web-secret", "~shop-*", "+FLOW.CREATE", "+FLOW.GET"])
+admin.acl_set_user(
+    "mailer",
+    [
+        "on",
+        ">mailer-secret",
+        "~shop-*",
+        "+FLOW.CLAIM_DUE",
+        "+FLOW.COMPLETE",
+        "+FLOW.RETRY",
+        "+FLOW.FAIL",
+        "+FLOW.EXTEND_LEASE",
+    ],
 )
+
+web = FlowClient.from_url(address, username="web", password="web-secret")
+web.create("email-1", type="email", partition_key="shop-7", payload="welcome")
 ```
+
+As soon as one user has a password, the server asks **every** new connection to sign in, and
+answers `NOAUTH` to those that do not. A change to a user closes that user's own connections.
+
+What a user may not do is refused, and nothing happens:
 
 ```python
-client = QueueClient.from_url(
-    "ferrics://ferricstore.service:6389",
-    username="app_user",
-    password="secret",
-)
+from ferricstore import FerricStoreError
+
+try:
+    web.create("email-2", type="email", partition_key="bank-1")
+except FerricStoreError as error:
+    print(str(error).split()[0])
+
+try:
+    web.claim_flows("email", worker="web", partition_key="shop-7")
+except FerricStoreError as error:
+    print(str(error).split()[0])
 ```
 
-For per-user HTTP authentication, pass `username` and `password` to an
-`https://` URL. The SDK sends standard HTTP Basic authentication and refuses to
-send these credentials to an initial plaintext `http://` URL. A `bearer_token`
-is for an endpoint configured to accept that bearer; it does not encode
-a FerricStore username and password.
+```text
+NOPERM
+NOPERM
+```
 
-Standard HTTP redirects remain enabled. Redirect and gateway policy is part of
-the deployment architecture: ensure every redirect destination that may
-receive an authorization header is trusted, and avoid redirects from HTTPS to
-plaintext HTTP when credentials are present. The HTTP/1.1 and optional HTTP/2
-backends deliberately preserve the authorization header across redirects; the
-SDK does not impose a same-origin policy on the user's gateway architecture.
+| Rule | What it does |
+| --- | --- |
+| `on`, `off` | The user may sign in, or not. A new user is `off`. |
+| `>secret` | Sets the password. |
+| `+FLOW.CREATE`, `-FLOW.CREATE` | Allows or denies one command. |
+| `+@flow`, `+@all` | Allows a group of commands, or all. |
+| `~shop-*` | May touch Flows whose partition begins so; for a Flow without a partition, whose id does. `~*` is all. |
+| `%R~shop-*` | May only read those. |
 
-Arbitrary command bytes are Base64-encoded only to make the JSON envelope
-binary-safe; Base64 is not encryption. HTTPS is still required to protect
-command data and credentials in transit.
+A high-level worker may send more commands than you think of, such as `FLOW.COMPLETE_MANY`.
+Begin with `+@flow` and the right partitions, and take away what you do not want.
 
-## Operational guidance
+`acl_list_users()` shows who there is, and `acl_del_user(name)` removes one.
 
-- Use TLS or a trusted private network.
-- Use least-privilege ACL users.
-- Do not log payloads, named values, lease tokens, fencing tokens, or credentials.
-- Use deterministic flow ids for idempotent request retries.
-- Cap value hydration with `ValueConfig(value_max_bytes=...)`.
+## Over HTTP
+
+`username` and `password` are sent as HTTP Basic authentication, and only to an `https://`
+address: for a plain `http://` one, `from_url` refuses them. A `bearer_token` is for a gateway
+in front of the server that knows it. It is not a FerricStore user.
+
+Standard HTTP redirects remain enabled, and the password or token goes along. So make sure that
+every redirect destination of your gateway is one you trust, and that none leads from
+`https://` to `http://`.
 
 ## Sensitive data
 
-Payloads and named values are opaque bytes to FerricStore. If values contain PII or secrets, handle encryption, redaction, and retention policies at the application/server deployment level.
+The server keeps payloads, values, results and errors as the bytes you gave it. It does not
+encrypt them, and they stay for 7 days after the Flow has ended, or as long as you said.
+
+- **Do not store what you do not need.** Put the customer's id into the payload, and let the
+  handler read the address from your database.
+- **Encrypt what you must store.** A [codec of your own](codecs.md#your-own-codec) can do that
+  for all payloads and values.
+- **Ids, partitions, states and attributes are not secret.** They go through no codec, and
+  appear in logs, metrics and queries. An e-mail address does not belong there.
+- **Error texts are stored too.** An exception that names a password keeps it in the Flow.
+- Do not log lease tokens: whoever has one can finish the Flow.
+- To forget a Flow soon after its end, give it a short `retention_ttl_ms`.
+
+## Report a weakness
+
+Please do not open a public issue. [SECURITY.md](../SECURITY.md) says how to reach us.

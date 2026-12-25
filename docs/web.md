@@ -1,200 +1,156 @@
-# Web and Serverless Usage
+# Web Servers and Serverless Functions
 
-The production shape is:
+A web request should be answered in milliseconds. Sending a mail, charging a card or asking a
+model takes longer, and may fail. So the request only creates a Flow and answers. A worker, in
+another process, does the work and tries again when it fails.
 
 ```text
-web server / serverless function = client that starts work
-worker service / pod / VM = long-running worker that claims and completes work
-both agree on Flow type/state
+web server or function  ->  creates a Flow, answers at once
+worker process          ->  claims Flows, does the work, runs all the time
 ```
 
-This is the same operational split used by many workflow systems: request
-handlers start work; workers claim due work and return durable outcomes.
+The two are deployed and scaled by themselves. They share the type of the Flow and the shape
+of its payload, so put both in one module that both import.
 
-## Shared configuration
+## Three files
 
-Put shared SDK configuration in one module.
-
-`flow_config.py`:
+`jobs.py`, for both:
 
 ```python
-from ferricstore import (
-    ExceptionPolicy,
-    JsonCodec,
-    QueueClient,
-    RetryPolicy,
-    ValueConfig,
-    WorkerConfig,
-)
+from ferricstore import JsonCodec, QueueClient
 
 
-def queue_client() -> QueueClient:
-    return QueueClient.from_url(
-        "ferric://ferricstore.service:6388",
-        codec=JsonCodec(),
-        socket_connect_timeout=2,
-        socket_timeout=10,
-        health_check_interval=30,
-        max_connections=32,
-        retry_policy=RetryPolicy(max_retries=10, backoff="exponential", base_ms=500),
-        worker_config=WorkerConfig(
-            concurrency=20,
-            batch_size=100,
-            lease_ms=30_000,
-            idle_sleep_s=0.01,
-            exception_policy=ExceptionPolicy.RETRY,
-        ),
-        value_config=ValueConfig(value_max_bytes=64 * 1024),
-    )
+def connect():
+    return QueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec(), timeout=5)
+
+
+def emails(client):
+    return client.queue(type="email")
 ```
 
-## FastAPI producer
-
-`api.py`:
+`api.py`, the web server. This is the part behind any framework:
 
 ```python
+api = connect()
+
+
+def create_email(request):
+    flow_id = f"email:{request['id']}"
+    emails(api).enqueue(flow_id, payload={"to": request["to"]}, idempotent=True)
+    return {"id": flow_id}
+
+
+def email_status(flow_id):
+    flow = api.get(flow_id)
+    return None if flow is None else {"id": flow_id, "state": flow.state}
+
+
+print(create_email({"id": 7, "to": "ann@example.com"}))
+print(email_status("email:7"))
+```
+
+```text
+{'id': 'email:7'}
+{'id': 'email:7', 'state': 'queued'}
+```
+
+`worker.py`, the worker:
+
+```python
+def send_email(job):
+    print("sending to", job.payload["to"])
+
+
+worker = emails(connect()).worker(concurrency=10, block_ms=1_000)
+worker.run_once(send_email)  # in your program: worker.run(send_email)
+print(email_status("email:7"))
+```
+
+```text
+sending to ann@example.com
+{'id': 'email:7', 'state': 'completed'}
+```
+
+- **The id comes from the request.** A browser that sends the form twice then creates one
+  mail. `idempotent=True` accepts the repeat.
+- **The client lives as long as the server.** Make one for each process, not for each request.
+- A worker program that starts again by itself and stops well is in
+  [Production](production.md#a-worker-process).
+
+## With FastAPI
+
+An async framework needs the async client, or one slow answer holds up all requests:
+
+<!-- not run: needs FastAPI -->
+```python
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
-from flow_config import queue_client
+from ferricstore import AsyncQueueClient, JsonCodec
 
 
-app = FastAPI()
-emails = queue_client().queue(type="email")
+@asynccontextmanager
+async def lifespan(app):
+    app.state.client = AsyncQueueClient.from_url(
+        "ferric://127.0.0.1:6388", codec=JsonCodec(), timeout=5
+    )
+    yield
+    await app.state.client.close()
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.post("/emails")
-def create_email(req: dict):
-    flow_id = f"email:{req['id']}"
-    emails.enqueue(
-        flow_id,
-        payload={
-            "to": req["to"],
-            "template": req["template"],
-        },
-        idempotent=True,
-    )
-    return {"id": flow_id, "status": "queued"}
+async def create_email(request: dict):
+    flow_id = f"email:{request['id']}"
+    queue = app.state.client.queue(type="email")
+    await queue.enqueue(flow_id, payload={"to": request["to"]}, idempotent=True)
+    return {"id": flow_id}
 ```
 
-## Worker service
+In Flask or Django use the sync client, made after the server has started its processes: two
+processes cannot share a connection.
 
-`worker.py`:
+## In a serverless function
 
+A function creates Flows like any web server. Make the client outside the handler, so that a
+warm function uses it again:
+
+<!-- not run: a function service calls the handler -->
 ```python
-from flow_config import queue_client
+import os
 
-
-emails = queue_client().queue(type="email")
-
-
-def send_email(job):
-    payload = job.payload
-    provider_send_email(payload["to"], payload["template"])
-    return b"sent"
-
-
-if __name__ == "__main__":
-    emails.worker().run(send_email)
-```
-
-Run it as a separate service:
-
-```text
-Kubernetes Deployment
-ECS service
-VM/systemd
-Nomad job
-Docker Compose service
-Cloud Run service with enough minimum instances
-```
-
-## Serverless producer
-
-Serverless functions should enqueue/start work and return. Do not run a normal
-worker loop inside a Lambda-style request handler.
-
-```python
-from flow_config import queue_client
-
-
-emails = queue_client().queue(type="email")
+client = QueueClient.from_url(
+    os.environ["FERRICSTORE_URL"],  # such as https://flows.example.com
+    username=os.environ["FERRICSTORE_USER"],
+    password=os.environ["FERRICSTORE_PASSWORD"],
+    codec=JsonCodec(),
+    timeout=5,
+)
+mails = client.queue(type="email")
 
 
 def handler(event, context):
-    flow_id = f"email:{event['id']}"
-    emails.enqueue(flow_id, payload=event, idempotent=True)
-    return {"id": flow_id, "status": "queued"}
+    mails.enqueue(f"email:{event['id']}", payload=event, idempotent=True)
+    return {"statusCode": 202}
 ```
 
-## Workflow web API
+- Functions often reach only HTTP: use an [`https://` address](transports.md#over-http).
+- Do not run a worker loop in a function. It ends when the function's time is up. Run workers
+  where a process may live: a container, a virtual machine, a Kubernetes Deployment.
 
-Use `WorkflowClient` when one business object moves through named states.
+## When the server is busy or away
 
-`order_flow.py`:
+Decide what your user sees. With `timeout=5`, `enqueue` raises after five seconds at the
+latest when the server does not answer; a server that is not there refuses at once. Answer
+503, and let the browser or the other service send the request again: with the id from the
+request, a repeat is safe. [Keep too much work out](production.md#keep-too-much-work-out)
+shows the setting for a server that is too busy.
 
-```python
-from ferricstore import JsonCodec, WorkflowClient, complete, transition
+## See also
 
-
-client = WorkflowClient.from_url("ferric://ferricstore.service:6388", codec=JsonCodec())
-orders = client.workflow(
-    type="order", initial_state="created", partition_by=("tenant_id", "order_id")
-)
-
-
-def register_handlers():
-    @orders.state("created")
-    def created(job):
-        charge(job.payload)
-        return transition("charged")
-
-    @orders.state("charged")
-    def charged(job):
-        send_receipt(job.id)
-        return complete(result={"status": "sent"})
-```
-
-`api.py`:
-
-```python
-from fastapi import FastAPI
-
-from order_flow import orders
-
-
-app = FastAPI()
-
-
-@app.post("/orders")
-def create_order(req: dict):
-    flow_id = f"order:{req['tenant_id']}:{req['order_id']}"
-    orders.start(
-        flow_id,
-        tenant_id=req["tenant_id"],
-        order_id=req["order_id"],
-        payload=req,
-        idempotent=True,
-    )
-    return {"id": flow_id, "status": "created"}
-```
-
-`worker.py`:
-
-```python
-from order_flow import orders, register_handlers
-
-
-if __name__ == "__main__":
-    register_handlers()
-    orders.worker(batch_size=1000, idle_sleep_s=0.001).run()
-```
-
-## Operational rules
-
-| Rule | Why |
-| --- | --- |
-| Use deterministic flow ids | Makes request retries idempotent. |
-| Keep request handler fast | Durable work happens in workers. |
-| Run workers separately | Workers need long-running claim loops. |
-| Share client config | Producers and workers use same type/state/policy defaults. |
-| Size connection pools | Account for web concurrency and worker completion depth. |
+- [Queue workers](worker.md) and [Workflows](workflow.md): the other side.
+- [Signals](signals.md): when a webhook answers something that a Flow waits for.
+- [Security](security.md): a user for the web server that may only create Flows.

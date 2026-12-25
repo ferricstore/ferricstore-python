@@ -1,172 +1,206 @@
 # Testing
 
-Test handlers as normal Python functions first. Use FerricStore integration tests
-only for command semantics, leases, retries, and history.
+Test in two layers. Most tests call your handler as an ordinary function, and need no server.
+A few run a worker against a real one, to see that the states fit together.
 
-## Unit-test queue handlers
+## A handler by itself
 
-Queue handlers receive a claimed job object. You can build a small fake:
+A queue handler gets an object with `id` and `payload`. In a test any object will do:
 
 ```python
-from dataclasses import dataclass
+from types import SimpleNamespace
+
+sent = []
 
 
-@dataclass
-class FakeJob:
-    id: str
-    payload: dict
-    partition_key: str | None = None
-    lease_token: bytes = b"lease"
-    fencing_token: int = 1
+def send_email(job):
+    sent.append(job.payload["to"])
 
 
-def test_send_email_handler():
-    job = FakeJob("email-1", {"to": "a@example.com", "template": "welcome"})
+def test_send_email():
+    send_email(SimpleNamespace(id="email-1", payload={"to": "ann@example.com"}))
+    assert sent == ["ann@example.com"]
 
-    result = send_email(job)
 
-    assert result == b"sent"
+test_send_email()
 ```
 
-## Unit-test workflow handlers
-
-Workflow handlers return outcomes. Assert the returned outcome, not server
-state.
+A workflow handler says what happens next by what it returns. Compare that:
 
 ```python
-from ferricstore import Transition
+from ferricstore import Transition, complete, transition
 
 
-def test_created_handler_moves_to_charged():
-    job = FakeJob("order-1", {"amount": 10})
+def check(ctx):
+    if ctx.payload["total"] > 100:
+        return transition("ask_manager")
+    return complete(result="ok")
 
-    result = created(job)
 
-    assert isinstance(result, Transition)
-    assert result.to_state == "charged"
+def test_large_orders_need_a_manager():
+    outcome = check(SimpleNamespace(id="order-1", payload={"total": 140}))
+    assert isinstance(outcome, Transition)
+    assert outcome.to_state == "ask_manager"
+
+
+test_large_orders_need_a_manager()
 ```
 
-## Test command construction
+## With a real server
 
-Use a fake command executor when you want to assert command shape.
+A test can start its own server: [an embedded node](embedded.md) is one small program, ready in
+less than a second. This `conftest.py` starts one for the test run, and gives each test a
+client:
+
+<!-- not run: a file for pytest -->
+```python
+import os
+import subprocess
+
+import pytest
+
+from ferricstore import JsonCodec, WorkflowClient
+
+
+@pytest.fixture(scope="session")
+def flow_server(tmp_path_factory):
+    node = subprocess.Popen(
+        [
+            os.environ["FERRICSTORE_BINARY"],
+            "--host=127.0.0.1",
+            "--port=0",
+            f"--data-dir={tmp_path_factory.mktemp('flows')}",
+            "--stop-with-stdin=true",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    ready = node.stdout.readline()  # READY port=54321 shards=8
+    port = ready.split("port=")[1].split()[0]
+    yield f"ferric://127.0.0.1:{port}"
+    node.stdin.close()
+    node.wait(timeout=30)
+
+
+@pytest.fixture
+def flows(flow_server):
+    client = WorkflowClient.from_url(flow_server, codec=JsonCodec())
+    yield client
+    client.close()
+```
+
+A test then takes a Flow through all its states. `run_once` claims one batch, handles it and
+returns, so nothing runs in the background:
 
 ```python
-from ferricstore import FlowClient, WorkflowClient
+import uuid
+
+from ferricstore import JsonCodec, WorkflowClient
 
 
-class FakeExecutor:
+def order_workflow(flows, type):
+    orders = flows.workflow(type=type, initial_state="charge")
+
+    @orders.state("charge")
+    def charge(ctx):
+        return transition("ship")
+
+    @orders.state("ship")
+    def ship(ctx):
+        return complete(result={"sent": True})
+
+    return orders
+
+
+def test_an_order_is_shipped(flows):
+    orders = order_workflow(flows, type=f"order-{uuid.uuid4()}")
+    orders.start("order-1", payload={"total": 30}, partition_key="test")
+
+    worker = orders.worker(partition_key="test", block_ms=1_000)
+    worker.run_once()
+    worker.run_once()
+
+    assert flows.get("order-1", partition_key="test").state == "completed"
+
+
+test_an_order_is_shipped(WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec()))
+```
+
+- **Give each test its own names.** A new type, as above, or a new id: then tests do not see
+  each other's Flows, and you need no cleaning up.
+- `block_ms` lets the claim wait for a moment. A FerricStore server may take some milliseconds
+  until a new Flow can be claimed.
+
+## Errors, retries and crashes
+
+Ask for the exception itself, so that a mistake in a handler fails the test at once:
+
+```python
+import pytest
+
+from ferricstore import QueueClient, RetryPolicy
+
+queue = QueueClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+mails = queue.queue(type="mail", retry_policy=RetryPolicy(max_retries=1, base_ms=0))
+mails.install_policy()
+
+
+def broken(job):
+    raise ValueError("no such template")
+
+
+mails.enqueue("mail-1", payload={})
+with pytest.raises(ValueError, match="no such template"):
+    mails.worker(exception_policy="raise", lease_ms=100, block_ms=1_000).run_once(broken)
+```
+
+That worker "died" and left the Flow claimed. The lease was 100 ms, so another worker gets the
+same Flow. This is how to test a crash:
+
+```python
+rescuer = mails.worker(block_ms=1_000)
+while queue.get("mail-1").state != "completed":
+    rescuer.run_once(lambda job: print("again:", job.id))
+```
+
+```text
+again: mail-1
+```
+
+To test what happens after some days, do not wait. Give `now_ms` to `claim_flows`, or see
+[Schedules in tests](schedules.md#in-tests).
+
+## Without any server
+
+`FlowClient` takes any object with an `execute_command` method in place of a connection. Use it
+to see which commands your code sends:
+
+```python
+from ferricstore import FlowClient
+
+
+class FakeServer:
     def __init__(self):
-        self.calls = []
+        self.commands = []
 
-    def execute_command(self, *args):
-        self.calls.append(args)
+    def execute_command(self, *command):
+        self.commands.append(command)
         return b"OK"
 
 
-def test_workflow_start_command():
-    executor = FakeExecutor()
-    client = WorkflowClient(FlowClient(executor))
-    orders = client.workflow(type="order", initial_state="created")
-
-    orders.start("order-1", payload=b"p")
-
-    assert executor.calls[0][:4] == (
-        "FLOW.CREATE",
-        "order-1",
-        "TYPE",
-        "order",
-    )
+server = FakeServer()
+FlowClient(server).create("order-1", type="order")
+print(server.commands[0][:4])
 ```
 
-## Run one worker iteration
-
-Use `run_once` to test worker behavior without an infinite loop.
-
-```python
-def test_worker_completes_one_job():
-    result = emails.worker(batch_size=1).run_once(send_email)
-
-    assert result.completed == 1
+```text
+('FLOW.CREATE', 'order-1', 'TYPE', 'order')
 ```
 
-For workflow workers:
+It proves only what you sent, not that the server would accept it. Prefer a real node.
 
-```python
-result = workflow.worker(batch_size=1).run_once()
-assert result.applied == 1
-```
+## See also
 
-## Integration tests
-
-Use a real local FerricStore when testing:
-
-- create/start
-- claim due
-- transition
-- complete/fail/retry
-- lease reclaim
-- history
-- named value hydration
-- idempotent create
-
-Example:
-
-```python
-from ferricstore import WorkflowClient, complete, transition
-
-
-def test_order_workflow_integration():
-    client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-    order = client.workflow(type="test_order", initial_state="created")
-
-    @order.state("created")
-    def created(job):
-        return transition("charged")
-
-    @order.state("charged")
-    def charged(job):
-        return complete(result=b"ok")
-
-    order.start("test-order-1", payload=b"p", idempotent=True)
-    assert order.worker(state="created", batch_size=1).run_once().applied == 1
-    assert order.worker(state="charged", batch_size=1).run_once().applied == 1
-```
-
-## Failure and retry tests
-
-Use `ExceptionPolicy.RAISE` when a test should fail fast:
-
-```python
-from ferricstore import ExceptionPolicy
-
-worker = emails.worker(exception_policy=ExceptionPolicy.RAISE)
-```
-
-Use `ExceptionPolicy.RETRY` when testing retry mutation:
-
-```python
-worker = emails.worker(exception_policy=ExceptionPolicy.RETRY)
-result = worker.run_once(handler_that_raises)
-assert result.retried == 1
-```
-
-## Performance tests
-
-Keep performance tests separate from unit tests.
-
-Use:
-
-- fixed payload size
-- fixed shard count
-- clear warmup
-- enough flows to amortize startup
-- p50/p95/p99 latency
-- server-side and client-side timing
-- separate producer throughput and processing throughput
-
-Avoid:
-
-- sharing dirty data directories between runs
-- changing client concurrency between comparisons
-- comparing sync and async without matching pool size
-- benchmarking with a handler that does real external I/O unless that is the goal
+- [An embedded node](embedded.md): the binary, and its settings.
+- [Local development](local-development.md): the tests of the SDK itself.

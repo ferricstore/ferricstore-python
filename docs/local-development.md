@@ -1,6 +1,7 @@
-# Local Development
+# Local development
 
-This guide gets a local SDK checkout connected to a local FerricStore server.
+For work on the SDK itself: a checkout, a server on your machine, and the tests. To use the
+SDK in your own program, read the [Quickstart](quickstart.md).
 
 ## SDK setup
 
@@ -62,8 +63,24 @@ python examples/protocol_commands.py
 pytest
 ```
 
-Unit tests use fake command executors and do not require the server. Integration
-or benchmark runs need a local FerricStore server.
+Unit tests need no server. Among them are the checks of the documentation: every public item
+has a comment, and every example in the comments and in `docs/` fits the SDK.
+
+What CI runs besides them:
+
+```bash
+ruff check .
+ruff format --check .
+mypy src/ferricstore
+```
+
+To run the examples themselves on ferricstore2, name the program. Each comment gets a new
+server with a temporary directory:
+
+```bash
+FERRICSTORE_BINARY=/path/to/ferricstore2 \
+  pytest tests/integration/test_documentation_examples_integration.py
+```
 
 Run the native integration suite with its isolated Docker network:
 
@@ -79,6 +96,20 @@ test path or normal pytest selectors to narrow a run:
 ```bash
 scripts/run_native_integration.sh tests/integration/test_ferricstore_integration.py -k topology
 ```
+
+It runs the examples of the documentation too, and empties the server before each. On a
+server of your own that happens only with `FERRICSTORE_DISPOSABLE=1`.
+
+The same tests over HTTPS, with users and rights:
+
+```bash
+scripts/run_http_integration.sh
+```
+
+This runner makes a certificate authority of its own, checks that the server refuses a
+request without a user and a `SET` of a user who may not write, and gives the tests
+`FERRICSTORE_USERNAME`, `FERRICSTORE_PASSWORD` and `FERRICSTORE_CA_FILE`. Sessions that need
+a native connection run in `scripts/run_native_integration.sh`.
 
 ## Stop local services
 

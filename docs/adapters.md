@@ -1,44 +1,19 @@
-# Command Executors
+# Transports of Your Own
 
-`FlowClient.from_url(...)`, `QueueClient.from_url(...)`, and
-`WorkflowClient.from_url(...)` select a network adapter by URL scheme while
-keeping the command layer unchanged.
+A client does two things: it builds commands, and it hands them to a *transport* that sends
+them. The SDK has a transport for `ferric://` and one for `https://`, and picks one by the
+address. This page is for two readers: those who want to know how HTTP behaves in detail, and
+those who want to put something of their own in place of the transport, such as a tunnel, a
+recorder or a fake server for tests. To choose an address, read [Connect to a
+server](transports.md).
 
-Internally the high-level clients depend on a tiny executor protocol:
-
-```python
-class CommandExecutor(Protocol):
-    def execute_command(self, *args): ...
-```
-
-Any advanced embedding or test double can be used if it implements `execute_command`. The executor sends FerricStore command frames.
-
-## Built-in adapters
+## HTTP in detail
 
 ```python
 from ferricstore import WorkflowClient
 
-client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-```
-
-Useful options:
-
-```python
 client = WorkflowClient.from_url(
-    "ferrics://app_user:secret@ferricstore.service:6389",
-    timeout=10,
-    max_connections=1,
-    lanes=8,
-)
-```
-
-Through a FerricStore HTTP endpoint:
-
-```python
-client = WorkflowClient.from_url(
-    "https://ferricstore.example.com",
-    bearer_token="http-token",
-    max_connections=8,
+    "https://flows.example.com", username="app", password="change-me", max_connections=8
 )
 ```
 
@@ -65,9 +40,10 @@ requests to share fewer physical TLS connections:
 pip install 'ferricstore[http2]'
 ```
 
+<!-- not run: needs a gateway that speaks HTTP/2 -->
 ```python
 client = WorkflowClient.from_url(
-    "https://ferricstore.example.com",
+    "https://flows.example.com",
     http2=True,
     max_connections=1,
     max_concurrent_requests=100,
@@ -103,8 +79,7 @@ session tunnel.
   across multiple calls. The HTTP endpoint authenticates before dispatching
   commands instead.
 - Topology discovery and routing belong to the HTTP endpoint, not to the SDK
-  caller. Native query deadline metadata is not currently exposed
-  by the HTTP command endpoint.
+  caller.
 - The command envelope is JSON with a versioned binary-safe layer. The SDK
   requests that encoding for every command because even a text-only `GET` can
   return arbitrary bytes. It tags bytes with strict Base64 and represents maps
@@ -124,16 +99,31 @@ connection-routing controls.
 
 ## Custom executor
 
+`FlowClient` takes any object with an `execute_command` method. This one writes down every
+command and passes it on:
+
 ```python
-from ferricstore import FlowClient
+from ferricstore import FlowClient, ProtocolAdapter
 
 
-class MyExecutor:
+class Recorder:
+    def __init__(self, transport):
+        self.transport = transport
+        self.names = []
+
     def execute_command(self, *args):
-        return my_transport.send_command(*args)
+        self.names.append(args[0])
+        return self.transport.execute_command(*args)
 
 
-client = FlowClient(MyExecutor())
+recorder = Recorder(ProtocolAdapter.from_url("ferric://127.0.0.1:6388"))
+client = FlowClient(recorder)
+client.create("order-1", type="order")
+print(client.get("order-1").state, recorder.names)
+```
+
+```text
+queued ['FLOW.CREATE', 'FLOW.GET']
 ```
 
 This minimal executor receives only actual FerricStore command arguments.
@@ -143,6 +133,7 @@ passed to `execute_command`.
 To support `deadline_ms` on `query`, `explain`, and `explain_analyze`, a custom
 executor must also implement the optional query capability:
 
+<!-- not run: my_transport is yours -->
 ```python
 class MyExecutor:
     def execute_command(self, *args):
@@ -164,6 +155,7 @@ dropping it.
 
 Async clients use the corresponding awaitable capability:
 
+<!-- not run: my_transport is yours -->
 ```python
 class MyAsyncExecutor:
     async def execute_command(self, *args):
@@ -181,18 +173,7 @@ Both async executor methods must return an awaitable. The same deadline and
 routing rules apply; a synchronous return is rejected instead of being accepted
 as an already-completed query.
 
-## Test executor
+## In tests
 
-Unit tests should use fake executors:
-
-```python
-class FakeExecutor:
-    def __init__(self):
-        self.calls = []
-
-    def execute_command(self, *args):
-        self.calls.append(args)
-        return {b"id": b"f1", b"type": b"order", b"state": b"created"}
-```
-
-This makes workflow code testable without starting FerricStore.
+A fake transport lets a test see which commands your code sends, without a server.
+[Testing](testing.md#without-any-server) has an example, and says when a real node is better.
