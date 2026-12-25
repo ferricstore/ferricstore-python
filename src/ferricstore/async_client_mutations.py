@@ -34,6 +34,7 @@ from ferricstore.client_helpers import (
     _transition_command_args,
     _validate_fencing_token,
 )
+from ferricstore.command_grammar import flow_value_mget_args
 from ferricstore.durable_step import (
     ClaimedJob,
     claimed_from_record,
@@ -448,7 +449,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         if committed_ref is not None:
             if current.run_state != to_state:
                 raise FerricStoreError("committed durable step did not reach its target state")
-            response = await self.executor.execute_command("FLOW.VALUE.MGET", committed_ref)
+            response = await self.executor.execute_command(*flow_value_mget_args([committed_ref]))
             stored = require_batch_items(
                 response,
                 1,

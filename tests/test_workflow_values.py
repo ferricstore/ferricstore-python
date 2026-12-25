@@ -106,7 +106,7 @@ def test_a_large_value_comes_whole(flavour: str) -> None:
     values, commands = read(flavour, RECORD, "large", "small")
 
     assert values == {"large": LARGE, "small": b"s"}
-    assert commands == ["FLOW.VALUE.MGET", "FLOW.VALUE.MGET"]
+    assert commands == ["FLOW.VALUE.MGET"]
 
 
 @pytest.mark.parametrize("flavour", ["sync", "async"])

@@ -16,6 +16,7 @@ from typing import Any
 
 from ferricstore.batch_core import require_batch_items
 from ferricstore.codecs import Codec
+from ferricstore.command_grammar import flow_value_mget_args
 from ferricstore.errors import map_exception
 from ferricstore.lifecycle_core import try_set_future_exception, try_set_future_result
 from ferricstore.model_core import _normalize_ref_meta
@@ -46,10 +47,7 @@ def omitted_payload_read(
             largest = max(largest, record.payload_size or 0)
     if not refs:
         return None
-    args: builtins.list[Any] = ["FLOW.VALUE.MGET", *refs]
-    if largest > 0:
-        args.extend(["MAX_BYTES", largest])
-    return indexes, args
+    return indexes, flow_value_mget_args(refs, largest or None)
 
 
 def fill_omitted_payloads(

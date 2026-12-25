@@ -21,14 +21,4 @@ def references(names: Sequence[str], value_refs: Mapping[str, Any] | None) -> di
     return {name: ref for name, ref in found.items() if ref is not None}
 
 
-def left_out(values: Sequence[Any]) -> tuple[list[int], int]:
-    """Return which answers are only the size of a large value, and the largest size."""
-    sizes = {
-        index: int(value.get("value_size") or 0)
-        for index, value in enumerate(values)
-        if isinstance(value, dict) and value.get("value_omitted") is True and "ref" in value
-    }
-    return list(sizes), max(sizes.values(), default=0)
-
-
-__all__ = ["left_out", "reference_of", "references"]
+__all__ = ["reference_of", "references"]

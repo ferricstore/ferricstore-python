@@ -26,6 +26,7 @@ from ferricstore.client_helpers import (
     _now_ms,
     _run_steps_many_args,
 )
+from ferricstore.command_grammar import flow_value_mget_args
 from ferricstore.config_validation import normalize_optional_max_active_ms
 from ferricstore.model_core import _normalize_ref_meta
 from ferricstore.producer_commands import _create_many_args
@@ -708,7 +709,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
             refs: References from ``value_put``, or a Flow's ``payload_ref``,
                 ``result_ref``, ``error_ref`` and ``value_refs``.
             max_bytes: Leave out a value larger than this many bytes and say its size
-                instead. The server uses 65,536.
+                instead. Without it every value comes whole.
 
         Returns:
             A list in the order of ``refs``: the value run through the client's codec,
@@ -726,9 +727,7 @@ class _AsyncClientProducerMixin(_AsyncClientMixinBase):
         """
         if not refs:
             return []
-        args: builtins.list[Any] = ["FLOW.VALUE.MGET", *refs]
-        _append(args, "MAX_BYTES", max_bytes)
-        response = await self.executor.execute_command(*args)
+        response = await self.executor.execute_command(*flow_value_mget_args(refs, max_bytes))
         items = require_batch_items(response, len(refs), operation="FLOW.VALUE.MGET")
         return [
             _normalize_ref_meta(value)

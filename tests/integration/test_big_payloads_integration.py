@@ -191,3 +191,22 @@ def test_claim_capped_with_payload_max_bytes_names_the_reference():
         assert flow.value_mget([record.payload_ref], max_bytes=record.payload_size) == [payload]
     finally:
         flow.close()
+
+
+def test_a_step_that_was_done_before_gives_its_whole_result():
+    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    try:
+        type_name = f"py-big-step-{uuid.uuid4().hex}"
+        report = _big("report")
+        QueueClient(flow).queue(type=type_name).enqueue(f"{type_name}-1", payload="a topic")
+        [job] = flow.claim_due(type_name, state="queued", worker="py-big-step-worker", limit=1)
+
+        def must_not_run() -> None:
+            raise AssertionError("the step ran again")
+
+        written, _ = flow.step(job, name="write", run=lambda: report, to_state="written")
+        _, again = flow.step(written, name="write", run=must_not_run, to_state="written")
+
+        assert again == report
+    finally:
+        flow.close()

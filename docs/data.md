@@ -155,22 +155,22 @@ gone gets `None` for it.
 
 ## Large values
 
-`value_mget` leaves out what is larger than its `max_bytes`, which ferricstore2 sets to
-64 KiB, and answers the size in its place. Raise the limit to get it:
+`value_mget` brings values whole, whatever their size. With `max_bytes` it leaves out what
+is larger and answers the size in its place:
 
 ```python
 photo = "x" * 200_000
 stored = client.value_put(photo, owner_flow_id="invoice-8", name="photo")
 
+[whole] = client.value_mget([stored[b"ref"]])
+print(len(whole))
 [left_out] = client.value_mget([stored[b"ref"]], max_bytes=65_536)
 print(left_out["value_size"])
-[whole] = client.value_mget([stored[b"ref"]], max_bytes=1_000_000)
-print(len(whole))
 ```
 
 ```text
-200002
 200000
+200002
 ```
 
 In a handler you need none of this: the payload and `ctx.value` come whole.

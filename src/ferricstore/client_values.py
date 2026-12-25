@@ -13,6 +13,7 @@ from ferricstore.client_helpers import (
     _append_priority,
 )
 from ferricstore.client_state import _ClientMixinBase
+from ferricstore.command_grammar import flow_value_mget_args
 from ferricstore.model_core import _normalize_ref_meta
 
 
@@ -96,7 +97,7 @@ class _ClientValuesMixin(_ClientMixinBase):
             refs: References from ``value_put``, or a Flow's ``payload_ref``,
                 ``result_ref``, ``error_ref`` and ``value_refs``.
             max_bytes: Leave out a value larger than this many bytes and say its size
-                instead. The server uses 65,536.
+                instead. Without it every value comes whole.
 
         Returns:
             A list in the order of ``refs``: the value run through the client's codec,
@@ -114,9 +115,7 @@ class _ClientValuesMixin(_ClientMixinBase):
         """
         if not refs:
             return []
-        args: builtins.list[Any] = ["FLOW.VALUE.MGET", *refs]
-        _append(args, "MAX_BYTES", max_bytes)
-        response = self.executor.execute_command(*args)
+        response = self.executor.execute_command(*flow_value_mget_args(refs, max_bytes))
         items = require_batch_items(response, len(refs), operation="FLOW.VALUE.MGET")
         return [
             _normalize_ref_meta(value)
