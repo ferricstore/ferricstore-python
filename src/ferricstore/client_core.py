@@ -441,7 +441,7 @@ class _ClientCoreMixin(_ClientMixinBase):
             >>> subscribed = session.subscribe("orders")
             >>> client.publish("orders", "order-42 paid")
             1
-            >>> (session.get_message(timeout=2)).message
+            >>> session.get_message(timeout=2).message
             b'order-42 paid'
             >>> session.close()
         """

@@ -235,7 +235,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
 
         Example:
             >>> made = client.schedule_create("sync-crm", every_ms=60_000, target={"type": "sync"})
-            >>> (client.schedule_pause("sync-crm")).state
+            >>> client.schedule_pause("sync-crm").state
             'paused'
         """
         validate_schedule_operation(id, now_ms=now_ms)
@@ -262,7 +262,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
         Example:
             >>> made = client.schedule_create("sync-erp", every_ms=60_000, target={"type": "sync"})
             >>> paused = client.schedule_pause("sync-erp")
-            >>> (client.schedule_resume("sync-erp")).state
+            >>> client.schedule_resume("sync-erp").state
             'active'
         """
         validate_schedule_operation(id, now_ms=now_ms)
@@ -288,7 +288,7 @@ class _ClientSchedulesMixin(_ClientMixinBase):
         Example:
             >>> made = client.schedule_create("old-report", every_ms=60_000, target={"type": "r"})
             >>> client.schedule_delete("old-report")
-            >>> (client.schedule_get("old-report")).state
+            >>> client.schedule_get("old-report").state
             'cancelled'
         """
         validate_schedule_operation(id, now_ms=now_ms)

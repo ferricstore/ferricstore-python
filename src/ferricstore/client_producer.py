@@ -130,7 +130,7 @@ class _ClientProducerMixin(_ClientMixinBase):
             b'OK'
             >>> client.create("order-1042", type="order", payload="3 books", idempotent=True)
             b'OK'
-            >>> (client.get("order-1042")).state
+            >>> client.get("order-1042").state
             'queued'
         """
         now_ms = now_ms if now_ms is not None else _now_ms()
@@ -393,7 +393,7 @@ class _ClientProducerMixin(_ClientMixinBase):
             ...     ["import-2026-12-24"], type="etl", worker="import", states=["extract", "load"]
             ... )
             b'OK'
-            >>> (client.get("import-2026-12-24")).state
+            >>> client.get("import-2026-12-24").state
             'completed'
         """
         if not items:

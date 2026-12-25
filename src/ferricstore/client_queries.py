@@ -490,8 +490,8 @@ class _ClientQueriesMixin(_ClientMixinBase):
                 needs ``attributes``.
             partition_key: Only this partition. Flows created without one when left out.
             count: Accepted by the server, but it does not limit the count.
-            attributes: Only Flows with these attributes. The type's policy must index
-                them.
+            attributes: Only Flows with these attributes. With ``state="any"`` the type's
+                policy must index them, or the count is 0: see ``attributes``.
             consistent_projection: ``False`` accepts a count that is a moment old, for a
                 faster answer. ferricstore2 is always up to date.
 
@@ -501,7 +501,7 @@ class _ClientQueriesMixin(_ClientMixinBase):
         Example:
             >>> client.create("order-1", type="order", state="paid")
             b'OK'
-            >>> (client.stats("order", state="paid"))["count"]
+            >>> client.stats("order", state="paid")["count"]
             1
         """
         args: builtins.list[Any] = ["FLOW.STATS", type]
@@ -904,7 +904,7 @@ class _ClientQueriesMixin(_ClientMixinBase):
         Example:
             >>> client.create("email-1", type="email", partition_key="shop")
             b'OK'
-            >>> (client.info("email", partition_key="shop"))[b"queued"]
+            >>> client.info("email", partition_key="shop")[b"queued"]
             1
         """
         args: builtins.list[Any] = ["FLOW.INFO", type]
@@ -1190,7 +1190,7 @@ class _ClientQueriesMixin(_ClientMixinBase):
             ...     failure="needs_help",
             ... )
             b'OK'
-            >>> (client.get("order-1", partition_key="shop")).state
+            >>> client.get("order-1", partition_key="shop").state
             'packing'
         """
         args: builtins.list[Any] = [

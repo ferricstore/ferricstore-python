@@ -109,7 +109,10 @@ print(client.stats("order", partition_key="shop-7", attributes={"country": "PT"}
 2
 ```
 
-`stats` counts Flows in one state, `"queued"` when you name none; `"any"` counts all.
+`stats` counts Flows in one state, `"queued"` when you name none. `state="any"` counts over
+all states, but only by an attribute that the type's policy names, as below; for any other
+the answer is 0.
+
 `client.info("order")` gives the usual states of a type together: queued, running,
 completed, failed and cancelled. States of your own are not in it, so count those with
 `stats`.

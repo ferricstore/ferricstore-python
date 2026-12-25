@@ -486,8 +486,8 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
                 needs ``attributes``.
             partition_key: Only this partition. Flows created without one when left out.
             count: Accepted by the server, but it does not limit the count.
-            attributes: Only Flows with these attributes. The type's policy must index
-                them.
+            attributes: Only Flows with these attributes. With ``state="any"`` the type's
+                policy must index them, or the count is 0: see ``attributes``.
             consistent_projection: ``False`` accepts a count that is a moment old, for a
                 faster answer. ferricstore2 is always up to date.
 

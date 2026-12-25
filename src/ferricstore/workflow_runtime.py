@@ -211,7 +211,7 @@ class Workflow(_WorkflowProducerMixin):
             ...     ["import-may", "import-june"], states=["read", "store"], worker="nightly"
             ... )
             b'OK'
-            >>> (client.get("import-may")).state
+            >>> client.get("import-may").state
             'completed'
         """
         partition_key = self._resolve_partition_key(attrs)
@@ -247,7 +247,7 @@ class Workflow(_WorkflowProducerMixin):
             retry_policy: How to retry failed work of this workflow. The workflow's own
                 ``retry_policy`` when left out.
             retry: The same thing under a shorter name. Give only one of the two.
-            indexed_state_meta: The one state fact that ``search`` may filter by.
+            indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
             max_active_ms: Give up on a Flow this many milliseconds after it was created.
                 ``"infinity"`` never gives up.
             max_releases: How often in a row a Flow may be released before a release counts

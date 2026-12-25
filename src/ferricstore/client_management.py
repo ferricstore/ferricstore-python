@@ -250,7 +250,7 @@ class _ClientManagementMixin(_ClientMixinBase):
             ...     "weather:oslo", found.ownership_token, "sunny", ttl_ms=60_000
             ... )
             True
-            >>> (client.fetch_or_compute("weather:oslo", ttl_ms=5_000)).value
+            >>> client.fetch_or_compute("weather:oslo", ttl_ms=5_000).value
             b'sunny'
         """
         args: builtins.list[Any] = ["FETCH_OR_COMPUTE", key, ttl_ms]
@@ -625,7 +625,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
             >>> client.ferricstore_config("SET", "counter", "window_ms", 5)
             b'OK'
-            >>> (client.ferricstore_config("GET", "counter"))[:4]
+            >>> client.ferricstore_config("GET", "counter")[:4]
             [b'prefix', b'counter', b'window_ms', b'5']
             >>> client.ferricstore_config("RESET", "counter")
             b'OK'
@@ -1056,7 +1056,7 @@ class _ClientManagementMixin(_ClientMixinBase):
             ``ops_per_sec``.
 
         Example:
-            >>> (client.namespace_usage("tenant:acme:"))["prefix"]
+            >>> client.namespace_usage("tenant:acme:")["prefix"]
             'tenant:acme:'
         """
         return cast(
@@ -1257,7 +1257,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         Example:
             >>> client.invocation_definition_put({"name": "resize-image", "flow_type": "image"})
             'OK'
-            >>> (client.invocation_definition_get("resize-image"))["flow_type"]
+            >>> client.invocation_definition_get("resize-image")["flow_type"]
             'image'
         """
         return _normalize_admin_response(

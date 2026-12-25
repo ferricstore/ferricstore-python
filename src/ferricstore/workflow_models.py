@@ -86,7 +86,7 @@ class WorkflowFlowCommands:
     Example:
         Look at the Flow and tell another one:
 
-        >>> (ctx.flow.get()).state
+        >>> ctx.flow.get().state
         'running'
         >>> ctx.flow.create("mail-1", type="mail", payload="order-1 is paid")
         b'OK'
@@ -143,7 +143,7 @@ class WorkflowFlowCommands:
             The :class:`FlowRecord`, or ``None`` when there is no such Flow.
 
         Example:
-            >>> (ctx.flow.get()).id
+            >>> ctx.flow.get().id
             'order-1'
             >>> print(ctx.flow.get("order-99"))
             None
@@ -576,7 +576,7 @@ class WorkflowFlowCommands:
             >>> answer = ctx.flow.signal(
             ...     "parcel-1", signal="paid", if_state="unpaid", transition_to="pack"
             ... )
-            >>> (ctx.flow.get("parcel-1")).state
+            >>> ctx.flow.get("parcel-1").state
             'pack'
         """
         kwargs.setdefault("partition_key", self._ctx.partition_key)
@@ -700,7 +700,7 @@ class WorkflowFlowCommands:
         Example:
             >>> ctx.flow.transition("ship")
             b'OK'
-            >>> (ctx.flow.get()).state
+            >>> ctx.flow.get().state
             'ship'
         """
         return self.client.transition(
@@ -940,7 +940,7 @@ class WorkflowFlowCommands:
         Example:
             >>> ctx.flow.cancel()
             b'OK'
-            >>> (ctx.flow.get()).state
+            >>> ctx.flow.get().state
             'cancelled'
         """
         return self.client.cancel(
@@ -983,7 +983,7 @@ class WorkflowFlowCommands:
             >>> [(created, _), *_] = ctx.flow.history()
             >>> ctx.flow.rewind(to_event=created)
             b'OK'
-            >>> (ctx.flow.get()).state
+            >>> ctx.flow.get().state
             'charge'
         """
         return self.client.rewind(
@@ -1188,7 +1188,7 @@ class WorkflowFlowCommands:
             A dict with bytes as keys, such as ``b"running"`` and ``b"completed"``.
 
         Example:
-            >>> (ctx.flow.info(partition_key=ctx.partition_key))[b"running"]
+            >>> ctx.flow.info(partition_key=ctx.partition_key)[b"running"]
             1
         """
         return self.client.info(self._type(type), **kwargs)
@@ -1407,7 +1407,7 @@ class WorkflowFlowCommands:
             A :class:`PolicySnapshot`. The server's own settings when none was installed.
 
         Example:
-            >>> (ctx.flow.policy_get()).retry["max_retries"]
+            >>> ctx.flow.policy_get().retry["max_retries"]
             3
         """
         return self.client.policy_get(self._type(type), **kwargs)
@@ -1514,7 +1514,7 @@ class WorkflowEffect:
 
         Example:
             >>> effect = ctx.effect("charge", "payment", idempotency_key="order-1:charge")
-            >>> (effect.reserve()).status
+            >>> effect.reserve().status
             'reserved'
         """
         if self.reservation is not None:
@@ -1558,7 +1558,7 @@ class WorkflowEffect:
         Example:
             >>> effect = ctx.effect("charge", "payment", idempotency_key="order-1:charge")
             >>> reserved = effect.reserve()
-            >>> (effect.confirm(external_id="pay-88")).status
+            >>> effect.confirm(external_id="pay-88").status
             'confirmed'
         """
         if self._closed and self._result is not None:
@@ -1604,7 +1604,7 @@ class WorkflowEffect:
         Example:
             >>> effect = ctx.effect("charge", "payment", idempotency_key="order-1:charge")
             >>> reserved = effect.reserve()
-            >>> (effect.fail(error="card refused", reason="refused")).status
+            >>> effect.fail(error="card refused", reason="refused").status
             'failed'
         """
         if self._closed and self._result is not None:
@@ -1728,7 +1728,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
     Example:
         >>> ctx.id, ctx.type, ctx.payload
         ('order-1', 'order', b'3 books')
-        >>> (ctx.value("address")).decode()
+        >>> ctx.value("address").decode()
         '1 Main St'
     """
 
@@ -1968,7 +1968,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         Example:
             >>> with ctx.budget("tokens:ann", 1_000, limit=50_000, window_ms=86_400_000) as budget:
             ...     tokens_used = 700
-            ...     left = (budget.commit(tokens_used)).remaining
+            ...     left = budget.commit(tokens_used).remaining
             >>> left
             49300
         """
@@ -2031,7 +2031,7 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
             ... )
             >>> effect.call(charge_card, 1_250)
             {'id': 'pay-88', 'cents': 1250}
-            >>> (client.effect_get("order-1", "charge", partition_key="shop")).external_id
+            >>> client.effect_get("order-1", "charge", partition_key="shop").external_id
             'pay-88'
         """
         return WorkflowEffect(
