@@ -1036,7 +1036,8 @@ class ClaimedFlow:
         state: Always ``"running"`` for a claimed Flow.
         run_state: The state it was claimed from. Only with ``include_state=True``.
         payload: The Flow's input, or ``None`` when it was left out.
-        attributes: The Flow's attributes. Only with ``include_attributes=True``.
+        attributes: The Flow's attributes. Only with ``include_attributes=True``. ferricstore2
+            up to 0.2.13 always leaves them empty here: read them with ``get``.
 
     Example:
         >>> client.create("order-1", type="order", payload="3 books")

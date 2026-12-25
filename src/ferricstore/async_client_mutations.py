@@ -206,7 +206,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             id: The Flow's id.
             lease_token: The token from the claim, or from the last step.
             from_state: The step it is at: the Flow's ``run_state``.
-            to_state: The next step.
+            to_state: The next step. After a crash the Flow waits there, so some worker
+                must know how to go on from it.
             fencing_token: The fencing token from the claim, or from the last step.
             lease_ms: Hold it for this many milliseconds from now.
             partition_key: The Flow's partition: ``job.partition_key`` from the claim.
@@ -301,7 +302,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         Args:
             job: The claim, with its ``run_state``: claim with ``include_state=True``, or
                 with ``claim_due``. Afterwards use the claim this returns, not this one.
-            to_state: The next step.
+            to_state: The next step. After a crash the Flow waits there, so some worker
+                must know how to go on from it.
             lease_ms: Hold it for this many milliseconds from now.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
@@ -391,7 +393,8 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
                 retries and releases of your program.
             run: Does the work and returns its result, which the client's codec must be
                 able to encode. It may be a coroutine function.
-            to_state: The step to go to with the result.
+            to_state: The step to go to with the result. After a crash the Flow waits
+                there, so some worker must know how to go on from it.
             lease_ms: Hold the Flow for this many milliseconds, from the start of the
                 step and again from its end. Choose longer than ``run`` takes.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
@@ -694,8 +697,11 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             independent: ``False`` refuses all Flows that share a partition with a refused
                 one.
             type: The type of Flow to work on.
-            state: Only Flows in this state. Every state when left out.
-            states: Only Flows in one of these states. Give this or ``state``.
+            state: Only Flows that wait in this state. Every state when left out. Flows whose
+                lease ran out come from any state all the same: look at ``run_state`` before
+                you work on one, or pass ``reclaim_expired=False``.
+            states: Only Flows that wait in one of these states, with the same exception.
+                Give this or ``state``.
             worker: Your name, up to 256 bytes. It shows as the Flow's ``lease_owner``.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left
                 out, only Flows created without a partition.

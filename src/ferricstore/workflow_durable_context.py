@@ -69,7 +69,8 @@ class SyncDurableWorkflowContextMixin:
         and ``step`` to store the result of the work as well.
 
         Args:
-            to_state: The state that says how far you are.
+            to_state: The state that says how far you are. Give it a handler: after a crash
+                the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
@@ -142,7 +143,8 @@ class SyncDurableWorkflowContextMixin:
         Args:
             name: The name to keep the result under.
             run: The work. It is called with nothing.
-            to_state: The state that says that this step is done.
+            to_state: The state that says that this step is done. Give it a handler: after
+                a crash the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
@@ -354,7 +356,8 @@ class AsyncDurableWorkflowContextMixin:
         and ``step`` to store the result of the work as well.
 
         Args:
-            to_state: The state that says how far you are.
+            to_state: The state that says how far you are. Give it a handler: after a crash
+                the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.
@@ -427,7 +430,8 @@ class AsyncDurableWorkflowContextMixin:
         Args:
             name: The name to keep the result under.
             run: The work. It is called with nothing, and may be an ``async`` function.
-            to_state: The state that says that this step is done.
+            to_state: The state that says that this step is done. Give it a handler: after
+                a crash the Flow goes on there.
             lease_ms: How long you hold the Flow from now, in milliseconds.
             now_ms: The time to use as "now", in milliseconds since 1970. The client's
                 clock when left out; set it in tests only.

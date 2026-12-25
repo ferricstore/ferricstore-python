@@ -39,8 +39,10 @@ class _ClientPushMixin(_ClientMixinBase):
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. Give ``include_attributes=True`` with it: this release cannot read what
                 the server sends for the state alone, and the connection closes.
-            include_attributes: ``True`` fills ``attributes``.
-            **options: ``state`` (every state when left out), ``lease_ms`` (30,000),
+            include_attributes: ``True`` asks for the attributes too. ferricstore2 up to
+                0.2.13 sends them empty: read them with ``get``.
+            **options: ``state`` (every state when left out; Flows whose lease ran out come
+                from any state all the same), ``lease_ms`` (30,000),
                 ``partition_key`` or ``partition_keys`` (only Flows created without a
                 partition when left out, ``"ANY"`` for all), ``priority``,
                 ``reclaim_expired`` (``False``: Flows whose lease ran out are not sent),
@@ -49,7 +51,7 @@ class _ClientPushMixin(_ClientMixinBase):
 
         Returns:
             The subscription. The Flows it sends have no payload: read it with ``get`` and
-            ``value_mget``, or keep small inputs in ``attributes``.
+            ``value_mget``, as in the example.
 
         Raises:
             FerricStoreError: The server or the transport cannot push. HTTP cannot.

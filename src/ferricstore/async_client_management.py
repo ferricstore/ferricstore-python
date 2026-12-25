@@ -46,7 +46,8 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
 
         Give every service its own user with only the rights it needs, so that a leaked
         password does not open everything. A new user may do nothing and is switched off.
-        Works on both servers.
+        Once one user has a password, every new connection has to sign in: make a user for
+        yourself first. Works on both servers.
 
         Args:
             username: The user's name.
