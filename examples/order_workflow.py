@@ -13,9 +13,12 @@ def charge_card(payload: bytes, *, idempotency_key: str) -> bytes:
     return b"charge-accepted"
 
 
+# The step moves the order to "charge_recorded". When the worker dies right after it, another one
+# goes on in that state: the same step then gives the stored receipt, and charges nothing.
 @order.state("created", lease_ms=30_000, claim_payload=True)
-def created(ctx):
-    ctx.step(
+@order.state("charge_recorded", lease_ms=30_000, claim_payload=True)
+def charge(ctx):
+    receipt = ctx.step(
         name="charge-customer:v1",
         run=lambda: charge_card(
             ctx.payload,
@@ -23,17 +26,12 @@ def created(ctx):
         ),
         to_state="charge_recorded",
     )
-    return charge_recorded(ctx)
-
-
-# When a worker dies right after the step, another one goes on here and does not charge again.
-@order.state("charge_recorded", lease_ms=30_000)
-def charge_recorded(ctx):
-    return transition("receipt_pending", payload=ctx.value("charge-customer:v1"))
+    return transition("receipt_pending", payload=receipt)
 
 
 @order.state("receipt_pending", lease_ms=30_000, claim_payload=True)
 def receipt_pending(job):
+    print(f"send receipt {job.payload!r}")
     return complete(result=b"ok")
 
 

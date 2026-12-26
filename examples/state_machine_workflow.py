@@ -16,9 +16,12 @@ def main() -> None:
         partition_by=("tenant_id", "user_id"),
     )
 
+    # The step moves the signup to "account_created". When the worker dies right after it, another
+    # one goes on in that state: the same step then gives the stored account, and makes no other.
     @signup.state("created", claim_payload=True)
-    def created(ctx):
-        ctx.step(
+    @signup.state("account_created", claim_payload=True)
+    def create(ctx):
+        account = ctx.step(
             name="create-account:v1",
             run=lambda: create_account(
                 ctx.payload,
@@ -26,16 +29,11 @@ def main() -> None:
             ),
             to_state="account_created",
         )
-        return account_created(ctx)
+        return transition("email_pending", payload=account)
 
-    # When a worker dies right after the step, another one goes on here with the same account.
-    @signup.state("account_created")
-    def account_created(ctx):
-        return transition("email_pending", payload=ctx.value("create-account:v1"))
-
-    @signup.state("email_pending", claim_payload=False)
+    @signup.state("email_pending", claim_payload=True)
     def email_pending(job):
-        print("finish signup", job.id)
+        print(f"finish signup {job.id} with {job.payload!r}")
         return complete(result=b"ok")
 
     partition_key = signup.partition_key({"tenant_id": "tenant-a", "user_id": "signup-1"})
