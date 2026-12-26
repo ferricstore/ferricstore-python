@@ -59,6 +59,9 @@ a worker that died. So each handler can run more than once: give every outside
 service an idempotency key made of the Flow's id and the step, as `charge_card` gets
 here.
 
+`python -m ferricstore.check .` reads your code and [tells you](check.md) when a state has no
+handler, a `return` is missing, or a Flow can never end. Run it after each change.
+
 ## What a handler gets
 
 The one argument of a handler is its context:
@@ -139,7 +142,7 @@ remind
 ## Wait for a person or another system
 
 Move the Flow to a state without a handler. It stays there until a
-[signal](signals.md) moves it on:
+[signal](signals.md) moves it on. Give this state no handler, or a worker takes the Flow at once:
 
 ```python
 refunds = flows.workflow(type="refund", initial_state="ask")
@@ -360,6 +363,7 @@ hello Ann
 
 ## Next
 
+- [Check a workflow](check.md): find mistakes in the states before you run it.
 - [Payloads and values](data.md): what to put where between two states.
 - [Children](children.md): split work up, and go on when all parts are done.
 - [Governance](governance.md): budgets, approvals, and limits around a state.

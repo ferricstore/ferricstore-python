@@ -18,7 +18,7 @@ def main() -> None:
 
     @signup.state("created", claim_payload=True)
     def created(ctx):
-        account = ctx.step(
+        ctx.step(
             name="create-account:v1",
             run=lambda: create_account(
                 ctx.payload,
@@ -26,13 +26,19 @@ def main() -> None:
             ),
             to_state="account_created",
         )
-        return transition("email_pending", payload=account)
+        return account_created(ctx)
+
+    # When a worker dies right after the step, another one goes on here with the same account.
+    @signup.state("account_created")
+    def account_created(ctx):
+        return transition("email_pending", payload=ctx.value("create-account:v1"))
 
     @signup.state("email_pending", claim_payload=False)
     def email_pending(job):
         print("finish signup", job.id)
         return complete(result=b"ok")
 
+    partition_key = signup.partition_key({"tenant_id": "tenant-a", "user_id": "signup-1"})
     signup.start(
         "signup-1",
         tenant_id="tenant-a",
@@ -40,9 +46,9 @@ def main() -> None:
         payload=b"user payload",
     )
 
-    worker = WorkflowWorker(signup, states=["created", "email_pending"])
-    worker.run_once()
-    worker.run_once()
+    worker = WorkflowWorker(signup, partition_key=partition_key, block_ms=1_000)
+    while client.get("signup-1", partition_key=partition_key).state != "completed":
+        worker.run_once()
 
 
 if __name__ == "__main__":

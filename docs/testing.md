@@ -1,7 +1,8 @@
 # Testing
 
 Test in two layers. Most tests call your handler as an ordinary function, and need no server.
-A few run a worker against a real one, to see that the states fit together.
+A few run a worker against a real one, to see that the states fit together. Before both,
+`python -m ferricstore.check .` finds [mistakes in the states](check.md) without running anything.
 
 ## A handler by itself
 
@@ -202,5 +203,6 @@ It proves only what you sent, not that the server would accept it. Prefer a real
 
 ## See also
 
+- [Check a workflow](check.md): mistyped states, dead ends and forgotten returns, in CI too.
 - [An embedded node](embedded.md): the binary, and its settings.
 - [Local development](local-development.md): the tests of the SDK itself.

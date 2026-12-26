@@ -101,6 +101,7 @@ other services an idempotency key.
 | [Queries](docs/queries.md) and [history](docs/history.md) | What failed today, and why. Go back and run it again. |
 | [Push](docs/push.md) | The server sends the work, for things a user waits for. |
 | [LangGraph and LangChain](docs/langgraph.md) | Threads and memory of agents, kept by the server. |
+| [Check a workflow](docs/check.md) | `python -m ferricstore.check .` finds states that lead nowhere before you run anything. |
 | [Key-value stores](docs/key-value.md) | Caches, locks, counters, streams. |
 
 [All guides](docs/index.md). Every class and method also has a comment with an example:

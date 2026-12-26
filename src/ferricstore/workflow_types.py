@@ -630,6 +630,9 @@ def state(
     For a workflow made with ``client.workflow(...)`` use ``@workflow.state(...)``
     instead; both take the same settings.
 
+    ``python -m ferricstore.check .`` reads your code and finds states without a handler,
+    forgotten returns and Flows that never end, before you run it.
+
     Args:
         name: The state this method handles.
         mode: ``"fifo"`` works the Flows of a partition one after the other, for example

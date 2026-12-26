@@ -15,7 +15,7 @@ def charge_card(payload: bytes, *, idempotency_key: str) -> bytes:
 
 @order.state("created", lease_ms=30_000, claim_payload=True)
 def created(ctx):
-    charge = ctx.step(
+    ctx.step(
         name="charge-customer:v1",
         run=lambda: charge_card(
             ctx.payload,
@@ -23,7 +23,13 @@ def created(ctx):
         ),
         to_state="charge_recorded",
     )
-    return transition("receipt_pending", payload=charge)
+    return charge_recorded(ctx)
+
+
+# When a worker dies right after the step, another one goes on here and does not charge again.
+@order.state("charge_recorded", lease_ms=30_000)
+def charge_recorded(ctx):
+    return transition("receipt_pending", payload=ctx.value("charge-customer:v1"))
 
 
 @order.state("receipt_pending", lease_ms=30_000, claim_payload=True)
@@ -32,13 +38,14 @@ def receipt_pending(job):
 
 
 if __name__ == "__main__":
-    started = order.start(
+    order.start(
         "order-1",
         tenant_id="tenant-a",
         order_id="order-1",
         payload=b"order payload",
     )
-    partition_key = started.partition_key
-    order.run_once("created", worker="worker-1", partition_key=partition_key)
-    order.run_once("receipt_pending", worker="worker-1", partition_key=partition_key)
+    partition_key = order.partition_key({"tenant_id": "tenant-a", "order_id": "order-1"})
+    worker = order.worker(partition_key=partition_key, block_ms=1_000)
+    while client.get("order-1", partition_key=partition_key).state != "completed":
+        worker.run_once()
     print(client.get("order-1", partition_key=partition_key))

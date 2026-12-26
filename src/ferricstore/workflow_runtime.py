@@ -86,6 +86,9 @@ class Workflow(_WorkflowProducerMixin):
     same without a class. The class suits a workflow whose handlers share helpers, and one
     that you test by itself.
 
+    ``python -m ferricstore.check .`` reads your code and finds states without a handler,
+    forgotten returns and Flows that never end, before you run it.
+
     Attributes:
         type: The type of Flow that belongs to this workflow. Required.
         initial_state: The state a new Flow starts in; ``"queued"`` when you do not set it.
