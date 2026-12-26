@@ -156,7 +156,8 @@ class QueueWorkerClaimPlanHost(Protocol):
         drain_count: int,
     ) -> bool: ...
 
-    def _has_pending_refusal(self) -> bool: ...
+    def _has_pending_refusal(self) -> bool:
+        """Return whether a background completion failed with a non-lost error."""
 
     def _drain_pending_completions(
         self,
@@ -164,7 +165,8 @@ class QueueWorkerClaimPlanHost(Protocol):
         block: bool,
         limit: int | None = None,
         deadline: CloseDeadline | None = None,
-    ) -> QueueFlowWorkerResult: ...
+    ) -> QueueFlowWorkerResult:
+        """Collect completed background settlement futures."""
 
     def _submit_async_complete_and_claim(
         self,

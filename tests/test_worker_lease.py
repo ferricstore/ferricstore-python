@@ -267,16 +267,6 @@ def test_shorter_explicit_lease_in_advance_and_extend_lease_wakes_keeper(kind: s
     from ferricstore.async_worker import AsyncWorkflow
 
     class _StepServer(Server):
-        def extend_lease(
-            self,
-            id: str,
-            lease_token: bytes,
-            *,
-            lease_ms: int,
-            **kwargs: Any,
-        ) -> Any:
-            return super().extend_lease(id, lease_token=lease_token, lease_ms=lease_ms, **kwargs)
-
         def advance(
             self, job: ClaimedFlow, *, to_state: str, lease_ms: int = 30_000, **_kw: Any
         ) -> ClaimedFlow:

@@ -315,6 +315,7 @@ def test_async_fused_complete_and_claim_preserves_claimed_partial_errors_and_wai
 
         class _WorkerAdapter(AsyncProtocolAdapter):
             def __init__(self) -> None:
+                super().__init__()
                 self._compact_response_codecs = {
                     _OP_FLOW_COMPLETE_AND_CLAIM: "flow_complete_and_claim_v1",
                 }
