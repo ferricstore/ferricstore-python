@@ -222,7 +222,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 FerricStore up to 0.12.26 send every value whole.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
-                requests than ``idle_sleep_s`` alone.
+                requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
+                so ``run_once()`` on an idle queue blocks until work arrives and ``close()``
+                can hit its timeout while waiting.
             claim_scan_block_ms: Used instead of ``block_ms`` after the scan of
                 ``scan_before_blocking``.
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
@@ -954,7 +956,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             handler: The function. It gets a list of Flows.
             partition_keys: Where to claim from. Nothing is claimed when it is empty.
             claim_credit: How many Flows to take at most.
-            block_ms: Let the server hold the claim up to this many milliseconds.
+            block_ms: Let the server hold the claim up to this many milliseconds. ``0`` waits
+                indefinitely at the server until work arrives.
 
         Returns:
             A :class:`QueueFlowWorkerResult` with the counts.
@@ -1147,8 +1150,18 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             batch_handler=batch_handler,
         )
 
+    def _has_pending_refusal(self) -> bool:
+        return any(
+            future.done() and not future.cancelled() and future.exception() is not None
+            for future in self._pending_completions
+        )
+
     def _can_claim_more(self) -> bool:
-        return not self._stop_event.is_set() and not self._drain.draining
+        return (
+            not self._stop_event.is_set()
+            and not self._drain.draining
+            and not self._has_pending_refusal()
+        )
 
     def _should_fuse_complete_claim(
         self,
@@ -1289,7 +1302,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             return jobs, completed_or_lost(self.worker, completed, len(handled.jobs))
         except Exception as error:
             if is_local_failure(error):
-                return [], self._finish_batch(handled, self.client)
+                return jobs, self._finish_batch(handled, self.client)
             if not jobs:
                 raise
             # The new claims have their turn before the refusal ends the worker.

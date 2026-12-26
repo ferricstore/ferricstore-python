@@ -19,7 +19,6 @@ from ferricstore.codecs import Codec
 from ferricstore.command_grammar import flow_value_mget_args
 from ferricstore.errors import map_exception
 from ferricstore.lifecycle_core import try_set_future_exception, try_set_future_result
-from ferricstore.model_core import _normalize_ref_meta
 from ferricstore.types import FlowRecord
 
 
@@ -34,7 +33,7 @@ def omitted_payload_read(
         return None
     indexes: builtins.list[int] = []
     refs: builtins.list[str] = []
-    largest = 0
+    largest: int | None = 0
     for index, record in enumerate(records):
         if (
             isinstance(record, FlowRecord)
@@ -44,10 +43,13 @@ def omitted_payload_read(
         ):
             indexes.append(index)
             refs.append(record.payload_ref)
-            largest = max(largest, record.payload_size or 0)
+            if record.payload_size is None or record.payload_size <= 0:
+                largest = None
+            elif largest is not None:
+                largest = max(largest, record.payload_size)
     if not refs:
         return None
-    return indexes, flow_value_mget_args(refs, largest or None)
+    return indexes, flow_value_mget_args(refs, largest if largest else None)
 
 
 def fill_omitted_payloads(
@@ -60,10 +62,9 @@ def fill_omitted_payloads(
     items = require_batch_items(response, len(indexes), operation="FLOW.VALUE.MGET")
     filled = list(records)
     for index, item in zip(indexes, items, strict=True):
-        if item is None:
+        if item is None or isinstance(item, dict):
             continue
-        value = _normalize_ref_meta(item) if isinstance(item, dict) else codec.decode(item)
-        filled[index] = replace(filled[index], payload=value)
+        filled[index] = replace(filled[index], payload=codec.decode(item))
     return filled
 
 

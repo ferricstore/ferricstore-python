@@ -86,16 +86,41 @@ def _request_body_byte_limit(
 
 
 class _RequestBodyBuffer:
-    __slots__ = ("_max_bytes", "_pending_limit", "_size", "_stream")
+    __slots__ = (
+        "_max_bytes",
+        "_max_frame_body_bytes",
+        "_max_frame_bytes",
+        "_pending_limit",
+        "_size",
+        "_stream",
+    )
 
-    def __init__(self, max_bytes: int | None, pending_limit: int | None) -> None:
+    def __init__(
+        self,
+        max_bytes: int | None,
+        pending_limit: int | None,
+        *,
+        max_frame_bytes: int | None = None,
+    ) -> None:
         self._max_bytes = max_bytes
         self._pending_limit = pending_limit
+        self._max_frame_bytes = max_frame_bytes
+        self._max_frame_body_bytes = (
+            None if max_frame_bytes is None else max_frame_bytes - _HEADER.size
+        )
         self._size = 0
         self._stream = io.BytesIO()
 
     def write(self, chunk: bytes | bytearray) -> None:
         size = memoryview(chunk).nbytes
+        if (
+            self._max_frame_body_bytes is not None
+            and size > self._max_frame_body_bytes - self._size
+        ):
+            raise InvalidCommandError(
+                "protocol request frame size exceeds server "
+                f"max_frame_bytes={self._max_frame_bytes}"
+            )
         if self._max_bytes is not None and size > self._max_bytes - self._size:
             raise _pending_request_capacity_error(self._pending_limit)
         self._stream.write(chunk)
@@ -109,8 +134,9 @@ def _encode_request_body(
     payload: dict[str, Any] | bytes,
     *,
     compression: str,
-    max_body_bytes: int | None,
-    pending_limit: int | None,
+    max_body_bytes: int | None = None,
+    pending_limit: int | None = None,
+    max_frame_bytes: int | None = None,
 ) -> tuple[bytes, bool]:
     if isinstance(payload, bytes) and type(payload) is not bytes:
         # Framing and admission accounting must not dispatch to a subclass's
@@ -118,11 +144,20 @@ def _encode_request_body(
         # fast path; uncommon subclasses are normalized through their buffer.
         payload = memoryview(payload).tobytes()
     if isinstance(payload, bytes) and (not payload or compression != "zlib"):
+        if max_frame_bytes is not None and _HEADER.size + len(payload) > max_frame_bytes:
+            raise InvalidCommandError(
+                f"protocol request frame size {_HEADER.size + len(payload)} exceeds "
+                f"server max_frame_bytes={max_frame_bytes}"
+            )
         if max_body_bytes is not None and len(payload) > max_body_bytes:
             raise _pending_request_capacity_error(pending_limit)
         return payload, False
 
-    output = _RequestBodyBuffer(max_body_bytes, pending_limit)
+    output = _RequestBodyBuffer(
+        max_body_bytes,
+        pending_limit,
+        max_frame_bytes=max_frame_bytes,
+    )
     if compression != "zlib":
         if isinstance(payload, bytes):
             output.write(payload)

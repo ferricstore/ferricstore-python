@@ -515,6 +515,8 @@ class TransactionSession:
             try:
                 self.discard()
             except BaseException as cleanup:
+                if exc is None:
+                    raise
                 raise_primary_with_cleanup(exc, tb, cleanup)
 
     def execute(self) -> Any:

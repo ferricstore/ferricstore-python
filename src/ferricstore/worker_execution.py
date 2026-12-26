@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Final, Protocol, cast
@@ -156,6 +157,18 @@ class QueueWorkerClaimPlanHost(Protocol):
         drain_count: int,
     ) -> bool: ...
 
+    def _has_pending_refusal(self) -> bool:
+        """Return whether a background completion failed with a non-lost error."""
+
+    def _drain_pending_completions(
+        self,
+        *,
+        block: bool,
+        limit: int | None = None,
+        deadline: CloseDeadline | None = None,
+    ) -> QueueFlowWorkerResult:
+        """Collect completed background settlement futures."""
+
     def _submit_async_complete_and_claim(
         self,
         handled: _HandledBatch,
@@ -210,7 +223,12 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
         if error is None:
             error = exc
     if isinstance(self._drain.keeper, LeaseKeeper):
-        self._drain.keeper.close()
+        keeper_timeout = (
+            0.25
+            if deadline.expires_at is None
+            else max(0.0, deadline.expires_at - time.monotonic())
+        )
+        self._drain.keeper.close(timeout=keeper_timeout)
     for attribute in ("_executor", "_completion_executor"):
         executor = cast(ThreadPoolExecutor | None, getattr(self, attribute))
         if executor is None:
@@ -452,6 +470,8 @@ def drain_claim_plan(
 
     if pending_complete is not None:
         result = self._finish_handled_batch(pending_complete, result)
+    if self._has_pending_refusal():
+        result = self._merge_results(result, self._drain_pending_completions(block=False))
 
     return result
 

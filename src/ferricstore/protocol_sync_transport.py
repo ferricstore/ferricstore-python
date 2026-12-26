@@ -46,6 +46,7 @@ from ferricstore.protocol_framing import send_frames as _send_frames
 from ferricstore.protocol_negotiation import (
     apply_hello_negotiation,
     mark_authenticated,
+    validate_request_frame_size,
     validate_unauthenticated_request_size,
 )
 from ferricstore.protocol_pipeline_codec import (
@@ -61,7 +62,7 @@ from ferricstore.protocol_responses import (
 from ferricstore.protocol_retry import request_may_mutate, request_outcome_error
 from ferricstore.protocol_sync_state import _SyncProtocolStateMixin
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
-from ferricstore.protocol_waiting_lanes import select_lane
+from ferricstore.protocol_waiting_lanes import release_lane_on_response, select_lane
 
 
 class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
@@ -326,6 +327,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         header = _HEADER.pack(
             _MAGIC, _REQUEST_VERSION, flags, lane_id, opcode, request_id, len(body)
         )
+        validate_request_frame_size(self, len(header) + len(body))
         self._set_pending_request_size(request_id, len(header) + len(body))
         encode_done_ns = time.perf_counter_ns() if trace_enabled else 0
         write_started_ns = encode_done_ns
@@ -482,8 +484,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             request_id = self._next_request_id()
             lane_id, give_back = select_lane(self, lane_id, exact_lane=exact_lane, wait_s=wait_s)
             future: Future[ProtocolResponse] = Future()
-            if give_back is not None:
-                future.add_done_callback(lambda _future: give_back())
+            release_lane_on_response(future, give_back)
             if expected_collection_items is None:
                 expected_collection_items = _expected_payload_collection_items(opcode, payload)
             client_trace: dict[str, Any] | None = None

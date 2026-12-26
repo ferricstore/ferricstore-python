@@ -59,7 +59,7 @@ def server_wait_s(name: str, args: Sequence[Any]) -> float:
         candidate, unit = args[-1] if args else None, 1.0
 
     duration = _duration(candidate, unit)
-    if duration == 0 and name != "FLOW.CLAIM_DUE":
+    if duration == 0:
         return math.inf
     return duration or 0.0
 

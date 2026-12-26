@@ -175,12 +175,19 @@ def decode_value_at(
     *,
     max_collection_items: int | None = None,
     budget: DecodeBudget | None = None,
+    allow_duplicate_map_keys: bool = False,
 ) -> tuple[Any, int]:
     """Decode one value without repeatedly copying the remaining buffer."""
     if budget is not None and max_collection_items is not None:
         raise ValueError("budget and max_collection_items are mutually exclusive")
     active_budget = budget if budget is not None else DecodeBudget(max_collection_items)
-    return _decode_value_at(data, offset, depth=0, budget=active_budget)
+    return _decode_value_at(
+        data,
+        offset,
+        depth=0,
+        budget=active_budget,
+        allow_duplicate_map_keys=allow_duplicate_map_keys,
+    )
 
 
 def _write_value(stream: _ValueWriter, value: Any, *, depth: int) -> None:
@@ -307,6 +314,7 @@ def _decode_value_at(
     *,
     depth: int,
     budget: DecodeBudget,
+    allow_duplicate_map_keys: bool = False,
 ) -> tuple[Any, int]:
     if depth > MAX_VALUE_NESTING:
         raise FerricStoreError("protocol value nesting exceeds maximum depth")
@@ -334,18 +342,21 @@ def _decode_value_at(
                 offset,
                 depth=depth + 1,
                 budget=budget,
+                allow_duplicate_map_keys=allow_duplicate_map_keys,
             )
             second, offset = _decode_value_at(
                 data,
                 offset,
                 depth=depth + 1,
                 budget=budget,
+                allow_duplicate_map_keys=allow_duplicate_map_keys,
             )
             third, offset = _decode_value_at(
                 data,
                 offset,
                 depth=depth + 1,
                 budget=budget,
+                allow_duplicate_map_keys=allow_duplicate_map_keys,
             )
             return [first, second, third], offset
         list_values: list[Any] = [None] * count
@@ -355,6 +366,7 @@ def _decode_value_at(
                 offset,
                 depth=depth + 1,
                 budget=budget,
+                allow_duplicate_map_keys=allow_duplicate_map_keys,
             )
             list_values[index] = value
         return list_values, offset
@@ -365,11 +377,14 @@ def _decode_value_at(
         map_values: dict[bytes, Any] = {}
         for _ in range(count):
             key, offset = _read_binary(data, offset)
+            if key in map_values and not allow_duplicate_map_keys:
+                raise DuplicateProtocolMapKeyError("duplicate protocol map key while decoding")
             value, offset = _decode_value_at(
                 data,
                 offset,
                 depth=depth + 1,
                 budget=budget,
+                allow_duplicate_map_keys=allow_duplicate_map_keys,
             )
             # FerricStore up to 0.12.26 sends a governance refusal with its "code" twice. The
             # first one says why; the second is a general "error".

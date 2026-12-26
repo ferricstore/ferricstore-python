@@ -44,6 +44,7 @@ _unwrapped_command_values = _http_command_policy.unwrapped_command_values
 _HTTP_STRUCTURED_FLOW_COMMANDS = frozenset(
     {
         "FLOW.CREATE",
+        "FLOW.POLICY.SET",
         "FLOW.QUERY",
         "FLOW.VALUE.MGET",
         "FLOW.STEP_CONTINUE",
@@ -515,6 +516,16 @@ class HttpAdapter:
         if self.compact:
             return self._transport.messagepack_size(body)
         return len(_encode_json_bytes(body))
+
+    def _validate_single_command_size(self, args: Sequence[Any]) -> None:
+        encoded = self._encode_command(args, 0)
+        if self._request_body_size([encoded]) > self._transport.max_request_bytes:
+            raise HttpError(
+                "FerricStore HTTP endpoint request exceeds max_request_bytes",
+                error_code="request_too_large",
+                retryable=False,
+                safe_to_retry=False,
+            )
 
     def execute_batch_ordered(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
         """The same as ``execute_batch``: over HTTP the order is always kept.
@@ -1011,7 +1022,16 @@ def _structured_flow_command(values: list[Any], index: int, *, compact: bool) ->
     else:
         protocol_command = build_protocol_command(name, *values[1:])
         if protocol_command.opcode == _OP_COMMAND_EXEC:
-            return _structured_command_exec(values, index, compact=compact)
+            if not isinstance(protocol_command.payload, Mapping):
+                raise InvalidCommandError(
+                    "COMMAND_EXEC requires a structured native payload over HTTP"
+                )
+            encode = _compact_value if compact else _json_value
+            return {
+                "command": "COMMAND_EXEC",
+                "opcode": protocol_command.opcode,
+                "payload": encode(protocol_command.payload),
+            }
         if not isinstance(protocol_command.payload, Mapping):
             raise InvalidCommandError(f"{name} cannot use a compact native payload over HTTP")
         payload = protocol_command.payload

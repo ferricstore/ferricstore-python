@@ -123,7 +123,7 @@ class Server:
     def release_many(self, partition_key: Any, jobs: Any, **kwargs: Any) -> Any:
         return self._take(jobs, self.released.append)
 
-    def extend_lease(self, id: str, *, lease_token: bytes, lease_ms: int, **kwargs: Any) -> Any:
+    def extend_lease(self, id: str, lease_token: bytes, *, lease_ms: int, **kwargs: Any) -> Any:
         self.renewed.append((id, lease_token, lease_ms))
         if id in self.refusals:
             raise self.refusals[id]

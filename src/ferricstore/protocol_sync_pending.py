@@ -25,6 +25,7 @@ from ferricstore.protocol_lifecycle import (
     PendingRequestCapacityError,
     SyncDeadlineScheduler,
 )
+from ferricstore.protocol_negotiation import effective_server_max_frame_bytes
 from ferricstore.protocol_retry import request_outcome_error
 
 
@@ -128,6 +129,7 @@ class SyncPendingRequestRegistry:
                     "max_pending_request_bytes",
                     budget.max_bytes,
                 ),
+                max_frame_bytes=effective_server_max_frame_bytes(self.owner),
             )
         except PendingRequestCapacityError as exc:
             raise FerricStoreError(str(exc)) from exc

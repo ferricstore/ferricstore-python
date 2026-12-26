@@ -276,7 +276,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 FerricStore up to 0.12.26 send every value whole.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
-                requests than ``idle_sleep_s`` alone.
+                requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
+                so ``run_once()`` on an idle queue blocks until work arrives and ``close()``
+                can hit its timeout while waiting.
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
             max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
                 idle worker asks less often. The same as ``idle_sleep_s`` when left out.
@@ -648,6 +650,11 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             if not self._stop_event.is_set():
                 raise
         finally:
+            if self._prefetched_jobs:
+                prefetched = self._prefetched_jobs
+                self._prefetched_jobs = []
+                if isinstance(prefetched, HeldJobs):
+                    prefetched.settle()
             self._running = False
             self._phase = "stopped"
             self._active_task = None
@@ -977,6 +984,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 and self._running
                 and not self._stop_event.is_set()
                 and not self._drain.draining
+                and self._refusal is None
                 and self.fuse_complete_claim
             ),
             has_jobs=bool(handled.jobs),
@@ -1013,6 +1021,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 )
             except Exception as error:
                 if is_local_failure(error):
+                    claimed = getattr(error, "claimed", None)
+                    if claimed:
+                        self._prefetched_jobs = self._drain.hold(claimed)
                     return await self._finish_batch(handled)
                 full = limit_is_full(error)
                 claimed = [] if full else getattr(error, "claimed", None)

@@ -4771,7 +4771,7 @@ def test_protocol_create_many_cardinality_uses_grammar_item_marker() -> None:
         (("XREAD", "BLOCK", 2500, "STREAMS", "orders", "$"), 2.5),
         (("COMMAND_EXEC", "BRPOP", "jobs", 3), 3.0),
         (("FLOW.CLAIM_DUE", "mail", "WORKER", "w1", "BLOCK", 45_000), 45.0),
-        (("FLOW.CLAIM_DUE", "mail", "WORKER", "w1", "BLOCK", 0), 0.0),
+        (("FLOW.CLAIM_DUE", "mail", "WORKER", "w1", "BLOCK", 0), math.inf),
         (("GET", "BLPOP"), 0.0),
     ],
 )
@@ -5413,8 +5413,7 @@ def test_protocol_decodes_compact_flow_record_response():
     }
 
 
-def test_protocol_keeps_the_first_of_two_equal_map_keys():
-    """FerricStore sends a governance refusal with its code twice, the true one first."""
+def test_protocol_rejects_duplicate_generic_map_keys_while_decoding():
     payload = (
         b"\x06"
         + struct.pack(">I", 2)
@@ -5426,7 +5425,63 @@ def test_protocol_keeps_the_first_of_two_equal_map_keys():
         + encode_value(b"second")
     )
 
-    assert decode_value(payload) == ({b"same": b"first"}, b"")
+    with pytest.raises(FerricStoreError, match="duplicate protocol map key"):
+        decode_value(payload)
+
+
+def test_protocol_error_frame_tolerates_duplicate_code_map_keys_and_keeps_first():
+    """FerricStore up to 0.12.26 sends governance refusals with duplicate code keys."""
+    from ferricstore.protocol_codec import DuplicateProtocolMapKeyError
+    from ferricstore.protocol_responses import _decode_protocol_response
+
+    payload = (
+        b"\x06"
+        + struct.pack(">I", 3)
+        + struct.pack(">I", 4)
+        + b"code"
+        + encode_value(b"GOVERNANCE_LIMIT_EXCEEDED")
+        + struct.pack(">I", 4)
+        + b"code"
+        + encode_value(b"error")
+        + struct.pack(">I", 7)
+        + b"message"
+        + encode_value(b"limit full")
+    )
+
+    class _StubAdapter:
+        def __init__(self) -> None:
+            self.max_decoded_collection_items = 10_000
+            self._compact_response_codecs: dict[int, str] = {}
+
+    error_body = struct.pack(">H", 1) + payload
+    response = _decode_protocol_response(
+        _StubAdapter(),
+        lane_id=1,
+        opcode=0x0203,
+        request_id=1,
+        flags=0,
+        body=error_body,
+        read_started_ns=0,
+        read_done_ns=0,
+    )
+    assert response.status == 1
+    assert response.value == {
+        b"code": b"GOVERNANCE_LIMIT_EXCEEDED",
+        b"message": b"limit full",
+    }
+
+    ok_body = struct.pack(">H", 0) + payload
+    with pytest.raises(DuplicateProtocolMapKeyError, match="duplicate protocol map key"):
+        _decode_protocol_response(
+            _StubAdapter(),
+            lane_id=1,
+            opcode=0x0203,
+            request_id=2,
+            flags=0,
+            body=ok_body,
+            read_started_ns=0,
+            read_done_ns=0,
+        )
 
 
 def test_protocol_rejects_duplicate_compact_flow_record_keys():

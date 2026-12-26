@@ -3456,3 +3456,396 @@ def test_async_protocol_bounds_total_pending_request_bytes() -> None:
         await adapter.close()
 
     asyncio.run(run())
+
+
+def test_async_first_lazy_batch_connects_before_choosing_compact_pipeline() -> None:
+    async def run() -> None:
+        adapter = AsyncProtocolAdapter(timeout=None, heartbeat_interval=None)
+        connected_calls = 0
+        captured: list[tuple[int, Any, int]] = []
+
+        async def fake_ensure_connected() -> None:
+            nonlocal connected_calls
+            connected_calls += 1
+            # Simulate HELLO with ferricstore2 (no compact pipeline support).
+            adapter._compact_pipeline = False
+
+        async def fake_request(
+            opcode: int,
+            lane_id: int,
+            payload: Any,
+            flags: int = 0,
+            **_kwargs: Any,
+        ) -> ProtocolResponse:
+            captured.append((opcode, payload, flags))
+            return ProtocolResponse(lane_id, opcode, 1, 0, 0, [[b"ok", b"OK"], [b"ok", b"OK"]])
+
+        adapter._ensure_connected = fake_ensure_connected  # type: ignore[method-assign]
+        adapter._request = fake_request  # type: ignore[method-assign]
+
+        result = await adapter.execute_batch([("SET", "k1", "v1"), ("SET", "k2", "v2")])
+        assert result == [b"OK", b"OK"]
+        assert connected_calls == 1
+        assert len(captured) == 1
+        opcode, payload, flags = captured[0]
+        assert opcode == protocol_module._OP_PIPELINE
+        assert flags == 0
+        assert isinstance(payload, dict)
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        [
+            (
+                "FLOW.STEP_CONTINUE",
+                "f1",
+                b"lease-1",
+                "running",
+                "next",
+                "FENCING",
+                1,
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+            (
+                "FLOW.STEP_CONTINUE",
+                "f2",
+                b"lease-2",
+                "running",
+                "next",
+                "FENCING",
+                2,
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+        ],
+        [
+            (
+                "FLOW.START_AND_CLAIM",
+                "f1",
+                "TYPE",
+                "order",
+                "INITIAL_STATE",
+                "queued",
+                "WORKER",
+                "w1",
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+            (
+                "FLOW.START_AND_CLAIM",
+                "f2",
+                "TYPE",
+                "order",
+                "INITIAL_STATE",
+                "queued",
+                "WORKER",
+                "w1",
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+        ],
+        [
+            ("FLOW.VALUE.PUT", b"v1", "NOW", 100),
+            ("FLOW.VALUE.PUT", b"v2", "NOW", 100),
+        ],
+    ],
+)
+def test_flow_many_pipeline_opcodes_respect_compact_pipeline_flag(
+    commands: list[tuple[Any, ...]],
+) -> None:
+    sync_adapter = object.__new__(ProtocolAdapter)
+    sync_adapter.compression = "none"
+    sync_adapter.max_pending_request_bytes = 1024 * 1024
+    sync_adapter._compact_pipeline = True
+    assert sync_adapter._compact_flow_many_payloads(commands, None) is not None
+
+    sync_adapter._compact_pipeline = False
+    assert sync_adapter._compact_flow_many_payloads(commands, None) is None
+
+    async_adapter = object.__new__(AsyncProtocolAdapter)
+    async_adapter.compression = "none"
+    async_adapter.max_pending_request_bytes = 1024 * 1024
+    async_adapter._compact_pipeline = False
+    assert async_adapter._compact_flow_many_payloads(commands, None) is None
+
+
+def test_sync_submit_pipeline_request_respects_compact_pipeline_false() -> None:
+    adapter = object.__new__(ProtocolAdapter)
+    adapter.compression = "none"
+    adapter.max_pending_request_bytes = 1024 * 1024
+    adapter._compact_pipeline = False
+    captured: dict[str, Any] = {}
+
+    def submit(
+        opcode: int,
+        lane_id: int,
+        payload: Any,
+        flags: int = 0,
+        **_kwargs: Any,
+    ) -> tuple[int, Future[ProtocolResponse]]:
+        captured.update(opcode=opcode, payload=payload, flags=flags)
+        fut: Future[ProtocolResponse] = Future()
+        fut.set_result(ProtocolResponse(lane_id, opcode, 1, 0, 0, [[b"ok", b"OK"]]))
+        return 1, fut
+
+    adapter._submit_request = submit  # type: ignore[method-assign]
+    built = [adapter._build_protocol_command("SET", "k", "v")]
+    adapter._submit_pipeline_request(built, raw_commands=None, compact=True)
+    assert captured["flags"] == 0
+    assert isinstance(captured["payload"], dict)
+
+
+def _hello_payload(*, limits: dict[str, Any] | None = None) -> dict[str, Any]:
+    merged_limits: dict[str, Any] = {"max_response_bytes": 64 * 1024 * 1024}
+    if limits is not None:
+        merged_limits.update(limits)
+    return {
+        "protocol": "ferricstore-native",
+        "version": 1,
+        "auth_required": False,
+        "capabilities": with_flow_query_contract(
+            {
+                "response_codecs": {"compact_response_opcodes": {}},
+                "limits": merged_limits,
+                "schemas": {
+                    "FLOW.POLICY.SET": {"fields": ["type", "expected_generation", "replace"]}
+                },
+            }
+        ),
+    }
+
+
+def test_hello_capabilities_parse_server_max_frame_and_request_bytes() -> None:
+    from ferricstore.protocol_negotiation import (
+        apply_hello_negotiation,
+        effective_server_max_frame_bytes,
+        parse_hello_capabilities,
+        reset_hello_negotiation,
+    )
+
+    assert parse_hello_capabilities(_hello_payload()).max_frame_bytes is None
+    assert (
+        parse_hello_capabilities(_hello_payload(limits={"max_frame_bytes": 4096})).max_frame_bytes
+        == 4096
+    )
+    assert (
+        parse_hello_capabilities(_hello_payload(limits={"max_request_bytes": 2048})).max_frame_bytes
+        == 2048
+    )
+    assert (
+        parse_hello_capabilities(
+            _hello_payload(limits={"max_frame_bytes": 4096, "max_request_bytes": 2048})
+        ).max_frame_bytes
+        == 2048
+    )
+
+    for bad in (0, -1, True, "4096"):
+        with pytest.raises(FerricStoreError, match="max_frame_bytes"):
+            parse_hello_capabilities(_hello_payload(limits={"max_frame_bytes": bad}))
+        with pytest.raises(FerricStoreError, match="max_request_bytes"):
+            parse_hello_capabilities(_hello_payload(limits={"max_request_bytes": bad}))
+
+    adapter_a = object.__new__(ProtocolAdapter)
+    adapter_a._configured_max_response_bytes = None
+    adapter_a._configured_max_decompressed_response_bytes = None
+    apply_hello_negotiation(adapter_a, _hello_payload(limits={"max_frame_bytes": 1024}))
+    assert effective_server_max_frame_bytes(adapter_a) == 1024
+
+    adapter_b = object.__new__(ProtocolAdapter)
+    adapter_b._configured_max_response_bytes = None
+    adapter_b._configured_max_decompressed_response_bytes = None
+    apply_hello_negotiation(adapter_b, _hello_payload(limits={"max_request_bytes": 512}))
+
+    pool = object.__new__(ProtocolAdapterPool)
+    pool.adapters = [adapter_a, adapter_b]
+    assert effective_server_max_frame_bytes(pool) == 512
+
+    topo = _bare_topology_pool(TopologyProtocolAdapterPool)
+    topo._adapters = {"node-a": adapter_a, "node-b": pool}
+    assert effective_server_max_frame_bytes(topo) == 512
+
+    reset_hello_negotiation(adapter_a)
+    assert effective_server_max_frame_bytes(adapter_a) is None
+
+
+class _FrameLimitNativeServer:
+    """Minimal loopback native server that advertises ``max_frame_bytes`` and counts disconnects."""
+
+    def __init__(self, *, max_frame_bytes: int) -> None:
+        self.max_frame_bytes = max_frame_bytes
+        self.connections = 0
+        self.oversized_frames = 0
+        self.received_opcodes: list[int] = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(8)
+        self._sock.settimeout(0.05)
+        self._threads: list[threading.Thread] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            thread = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True)
+            self._threads.append(thread)
+            thread.start()
+
+    @staticmethod
+    def _recv_exact(conn: socket.socket, size: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = conn.recv(size - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        from ferricstore.protocol_constants import (
+            _HEADER,
+            _MAGIC,
+            _OP_STARTUP,
+            _RESPONSE_VERSION,
+            _STATUS,
+        )
+
+        conn.settimeout(0.2)
+        hello = _hello_payload(limits={"max_frame_bytes": self.max_frame_bytes})
+        try:
+            while not self._stop.is_set():
+                try:
+                    header_bytes = self._recv_exact(conn, _HEADER.size)
+                except TimeoutError:
+                    continue
+                if header_bytes is None:
+                    return
+                _magic, _ver, _flags, lane_id, opcode, req_id, body_len = _HEADER.unpack(
+                    header_bytes
+                )
+                body = self._recv_exact(conn, body_len) if body_len else b""
+                if body is None:
+                    return
+                if _HEADER.size + body_len > self.max_frame_bytes:
+                    self.oversized_frames += 1
+                    return
+                self.received_opcodes.append(opcode)
+                if opcode in {_OPCODES["HELLO"], _OP_STARTUP}:
+                    value: Any = hello
+                elif opcode == _OPCODES["PING"]:
+                    value = b"PONG"
+                else:
+                    value = b"OK"
+                response_body = _STATUS.pack(0) + encode_value(value)
+                response_header = _HEADER.pack(
+                    _MAGIC,
+                    _RESPONSE_VERSION,
+                    0,
+                    lane_id,
+                    opcode,
+                    req_id,
+                    len(response_body),
+                )
+                conn.sendall(response_header + response_body)
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._accept_thread.join(timeout=1.0)
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+
+
+@pytest.mark.parametrize("async_adapter", [False, True])
+def test_native_adapters_enforce_server_max_frame_bytes_locally_without_disconnect(
+    async_adapter: bool,
+) -> None:
+    server = _FrameLimitNativeServer(max_frame_bytes=512)
+    try:
+        if async_adapter:
+
+            async def run_async() -> None:
+                adapter = AsyncProtocolAdapter(
+                    "127.0.0.1",
+                    server.port,
+                    heartbeat_interval=None,
+                    max_pending_request_bytes=1024,
+                )
+                try:
+                    assert await adapter.execute_command("PING") == b"PONG"
+                    assert adapter._server_max_frame_bytes == 512
+                    before_opcodes = len(server.received_opcodes)
+
+                    # Exceeds max_frame_bytes (512) and also max_pending_request_bytes (1024):
+                    # refused locally as InvalidCommandError BEFORE touching the socket.
+                    for oversized in ("x" * 600, "x" * 2048):
+                        with pytest.raises(InvalidCommandError, match="max_frame_bytes") as raised:
+                            await adapter.execute_command("SET", "big", oversized)
+                        assert raised.value.raw is None
+                        assert raised.value.results is None
+
+                    assert len(server.received_opcodes) == before_opcodes
+                    assert server.oversized_frames == 0
+                    # Shared connection stays alive and serves subsequent requests.
+                    assert await adapter.execute_command("PING") == b"PONG"
+                    assert server.connections == 1
+                finally:
+                    await adapter.close()
+
+            asyncio.run(run_async())
+        else:
+            adapter = ProtocolAdapter(
+                "127.0.0.1",
+                server.port,
+                heartbeat_interval=None,
+                max_pending_request_bytes=1024,
+            )
+            try:
+                assert adapter.execute_command("PING") == b"PONG"
+                assert adapter._server_max_frame_bytes == 512
+                before_opcodes = len(server.received_opcodes)
+
+                for oversized in ("x" * 600, "x" * 2048):
+                    with pytest.raises(InvalidCommandError, match="max_frame_bytes") as raised:
+                        adapter.execute_command("SET", "big", oversized)
+                    assert raised.value.raw is None
+                    assert raised.value.results is None
+
+                # submit_commands also refuses oversized frames locally before writing any frames.
+                with pytest.raises(InvalidCommandError, match="max_frame_bytes"):
+                    adapter.submit_commands([("SET", "ok", "1"), ("SET", "big", "x" * 600)])
+
+                assert len(server.received_opcodes) == before_opcodes
+                assert server.oversized_frames == 0
+                assert adapter.execute_command("PING") == b"PONG"
+                assert server.connections == 1
+            finally:
+                adapter.close()
+    finally:
+        server.close()

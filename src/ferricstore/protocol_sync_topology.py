@@ -23,6 +23,7 @@ from ferricstore.config_validation import (
 from ferricstore.errors import (
     FerricStoreError,
     InvalidCommandError,
+    RequestOutcomeUnknownError,
 )
 from ferricstore.lifecycle_core import (
     RetryableResourceSet,
@@ -86,6 +87,12 @@ def _group_answers(source: Future[list[Any]], count: int) -> list[Any]:
     try:
         return list(source.result())
     except FerricStoreError as error:
+        if (
+            error.results is None
+            and count == 1
+            and not isinstance(error, RequestOutcomeUnknownError)
+        ):
+            return [error]
         return refused_batch_results(error, count)
 
 
@@ -1233,16 +1240,28 @@ class TopologyProtocolAdapterPool(
             if callable(execute_batch):
                 return list(execute_batch(raw_commands, target.lane_id))
             execute_batch = getattr(target.adapter, "execute_batch", None)
-            return (
-                list(execute_batch(raw_commands))
-                if callable(execute_batch)
-                else [target.adapter.execute_command(*args) for args in raw_commands]
-            )
+            if callable(execute_batch):
+                return list(execute_batch(raw_commands))
+            values: list[Any] = []
+            for args in raw_commands:
+                try:
+                    values.append(target.adapter.execute_command(*args))
+                except RequestOutcomeUnknownError:
+                    raise
+                except FerricStoreError as error:
+                    values.append(error)
+            return batch_results(values)
 
         def group_answers(group: Any) -> list[Any]:
             try:
                 return execute_group(group)
             except FerricStoreError as error:
+                if (
+                    error.results is None
+                    and len(group.commands) == 1
+                    and not isinstance(error, RequestOutcomeUnknownError)
+                ):
+                    return [error]
                 return refused_batch_results(error, len(group.commands))
 
         leases: list[EndpointAdapterLease[tuple[str, int]]] = []

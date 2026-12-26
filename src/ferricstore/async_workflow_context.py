@@ -646,15 +646,17 @@ class AsyncWorkflowFlowCommands:
             >>> held.state
             'running'
         """
-        if id is None:
-            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
-        return await self.client.extend_lease(
+        used_lease_ms = kwargs.setdefault("lease_ms", self._ctx._lease_ms()) if id is None else None
+        record = await self.client.extend_lease(
             self._ctx.id if id is None else id,
             self._ctx.lease_token if lease_token is None else lease_token,
             fencing_token=self._ctx.fencing_token if fencing_token is None else fencing_token,
             partition_key=self._partition(partition_key),
             **kwargs,
         )
+        if id is None and type(used_lease_ms) is int:
+            self._ctx._update_active_lease_ms(used_lease_ms)
+        return record
 
     async def transition(
         self,
@@ -752,7 +754,7 @@ class AsyncWorkflowFlowCommands:
             True
         """
         if id is None:
-            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms(to_state))
         return await self.client.step_continue(
             self._ctx.id if id is None else id,
             lease_token=self._ctx.lease_token if lease_token is None else lease_token,
@@ -1809,6 +1811,8 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
         self.client = workflow.client
         self.job = job
         self.state_name = state_name
+        self._active_lease_ms: int | None = None
+        self._lease_listener: Callable[[int], None] | None = None
         self.flow = AsyncWorkflowFlowCommands(self)
         self._applied_step: AppliedWorkflowStep | None = None
         self._value_cache: dict[str, Any] = {}
@@ -1928,8 +1932,16 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
             self._value_cache.update(values)
         return values
 
-    def _lease_ms(self) -> int:
+    def _lease_ms(self, target_state: str | None = None) -> int:
+        if self._active_lease_ms is not None:
+            return self._active_lease_ms
         return int(self.workflow.lease_ms)
+
+    def _update_active_lease_ms(self, lease_ms: int) -> None:
+        if type(lease_ms) is int and lease_ms > 0:
+            self._active_lease_ms = lease_ms
+            if self._lease_listener is not None:
+                self._lease_listener(lease_ms)
 
     async def _load_values(self, names: list[str]) -> dict[str, Any]:
         value_refs: dict[str, Any] | None = self.value_refs

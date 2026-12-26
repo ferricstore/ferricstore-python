@@ -446,6 +446,7 @@ class Workflow(_WorkflowProducerMixin):
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             block_ms: When nothing is due, wait up to this many milliseconds for something.
+                ``0`` waits indefinitely at the server until work arrives.
 
         Returns:
             The Flows, highest priority first: a :class:`FlowRecord` for each, or a

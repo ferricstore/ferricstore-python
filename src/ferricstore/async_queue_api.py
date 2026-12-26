@@ -65,6 +65,7 @@ from ferricstore.worker_core import (
     validate_worker_idle_timing,
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S
+from ferricstore.worker_lease import AsyncLeaseKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 
@@ -164,7 +165,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
                 which a handler failed is finished on its own.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
-                requests than ``idle_sleep_s`` alone.
+                requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
+                so ``run_once()`` on an idle queue blocks until work arrives and ``close()``
+                can hit its timeout while waiting.
             producer_loop_thread: ``True`` sends new Flows from a thread of their own. Only
                 when it knows the address.
             exception_policy: What to do when the handler raises: ``"retry"`` (the default)
@@ -401,8 +404,14 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             raise RuntimeError("queue flow is closed")
         if any(not task.done() for task in self._tasks):
             raise RuntimeError("queue flow already started")
+        old_workers = self._workers
         self._workers = [self._build_worker(index) for index in range(self.workers)]
         self._tasks = [worker.start(handler) for worker in self._workers]
+        for old_worker in old_workers:
+            old_worker._drain.reset()
+            keeper = old_worker._drain.keeper
+            if isinstance(keeper, AsyncLeaseKeeper):
+                keeper.stop()
         return self._tasks
 
     async def join(self) -> list[QueueFlowWorkerResult]:
