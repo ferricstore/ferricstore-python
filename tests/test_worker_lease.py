@@ -645,19 +645,19 @@ def test_sync_worker_close_bounds_stuck_lease_renewal_without_timeout_error(
         assert entered.wait(2.0)
         return complete() if worker_kind == "workflow" else "done"
 
-    worker: Any
-    if worker_kind == "queue":
-        worker = queue_worker("sync", server, lease_ms=30)
-    else:
-        worker = workflow_worker("sync", server, {"queued": wait_for_stuck_renewal}, lease_ms=30)
-
     try:
         if worker_kind == "queue":
-            worker.run_once(wait_for_stuck_renewal)
+            q_worker = queue_worker("sync", server, lease_ms=30)
+            q_worker.run_once(wait_for_stuck_renewal)
+            started = time.monotonic()
+            q_worker.close(timeout=5.0)
         else:
-            worker.run_once()
-        started = time.monotonic()
-        worker.close(timeout=5.0)
+            wf_worker = workflow_worker(
+                "sync", server, {"queued": wait_for_stuck_renewal}, lease_ms=30
+            )
+            wf_worker.run_once()
+            started = time.monotonic()
+            wf_worker.close(timeout=5.0)
         elapsed = time.monotonic() - started
         assert elapsed < 0.6
     finally:
