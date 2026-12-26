@@ -51,6 +51,7 @@ you deploy.
 | [Configuration](configuration.md) | Every setting and its default. |
 | [Production](production.md) | Shutdown, repeated work, monitoring, a checklist. |
 | [Security](security.md) | Users, rights, networks, sensitive data. |
+| [Check a workflow](check.md) | Find a mistyped state, a forgotten `return` or a dead end before you run anything. |
 | [Testing](testing.md) | Test handlers, and workers with a real server. |
 
 ## More

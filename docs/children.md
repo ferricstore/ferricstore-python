@@ -62,9 +62,13 @@ while flows.get("photo-1").state != "completed":
 publishing ['large-cat.jpg', 'medium-cat.jpg', 'small-cat.jpg']
 ```
 
-`wait_state` needs no handler: nobody works on the parent while it waits. Children are
-Flows like any other, with their own workers, retries and history. Make their ids from
-the parent's, as here. If the handler runs a second time, it then names the same
+`wait_state` needs no handler: nobody works on the parent while it waits.
+
+**A child always starts in the state `queued`**, so its workflow needs a handler for
+`queued`. An `initial_state` counts only for Flows that `start()` makes.
+
+Children are Flows like any other, with their own workers, retries and history. Make their
+ids from the parent's, as here. If the handler runs a second time, it then names the same
 children, and they are not started twice.
 
 A parent can have up to 100,000 children.

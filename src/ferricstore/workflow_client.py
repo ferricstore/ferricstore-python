@@ -240,6 +240,9 @@ class WorkflowClient:
 
         Nothing is sent to the server. Add a handler for each state with ``@workflow.state``.
 
+        ``python -m ferricstore.check .`` reads your code and finds states without a handler,
+        forgotten returns and Flows that never end, before you run it.
+
         Args:
             type: The type of Flow that belongs to this workflow.
             initial_state: The state a new Flow starts in.

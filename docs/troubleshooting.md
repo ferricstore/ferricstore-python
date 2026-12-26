@@ -57,7 +57,7 @@ The Flow is there, and the worker claims 0. A worker takes a Flow only when all 
 | Look at | Why it does not fit | Do |
 | --- | --- | --- |
 | The type | `type="email"` and `type="emails"` are two queues. | Use one constant for both programs. |
-| The state | The Flow is in `created`, the worker asks for `queued`. | Give the worker `states=[...]`, or a handler for that state. |
+| The state | The Flow is in `created`, the worker asks for `queued`. | Give the worker `states=[...]`, or a handler for that state. [`python -m ferricstore.check .`](check.md) finds states without one. |
 | The partition | The Flow has a `partition_key`. Without one a worker sees only Flows that have none. | `partition_key="ANY"` in the worker. |
 | The priority | The worker has a `priority=...`, and the Flow another one. | Leave the setting out: the worker then takes all. |
 | The time | `run_at_ms` is later, or the Flow waits before its next try. | Wait, or look at the attempts. |

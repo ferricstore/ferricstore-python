@@ -6,6 +6,17 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Added `python -m ferricstore.check PATH...`. It reads your workflows without running
+  them or connecting to a server, shows the states of each and what follows them, and
+  finds states without a handler, forgotten `return`s, and Flows that can never end. It
+  has `--json`, exit codes for CI, and `# flow:` comments for what is meant to be so.
+  See the [guide](docs/check.md), which also has a text for your `AGENTS.md`.
+- The guide to children says now that a child always starts in `queued`, whatever the
+  `initial_state` of its workflow is.
+- Fixed `examples/order_workflow.py` and `examples/state_machine_workflow.py`. Both used
+  `ctx.step` to move to a state without a handler, so a Flow whose worker died right after
+  the step stayed there. Each state has a handler now, and both programs run until the
+  Flow is completed.
 - Fixed fused `FLOW.COMPLETE_AND_CLAIM` (`0x025C`), unfused sequential batch
   fallbacks, and multi-shard 1-item topology batch refusals (sync and async) so
   `error.results` and `error.claimed` are always populated, partial completion
