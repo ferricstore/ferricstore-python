@@ -286,6 +286,39 @@ def test_children_that_lead_to_a_state_without_a_handler(check: Checker) -> None
     assert '"give_up"' in result.only("FLOW001")["message"]
 
 
+@pytest.mark.parametrize(
+    ("options", "codes"),
+    [
+        ('on_child_failed="ignore"', []),
+        ('on_child_failed="ignore", wait="all"', []),
+        ('on_child_failed="fail_parent"', ["FLOW001"]),
+        # When every child failed, there is no first one that went well.
+        ('on_child_failed="ignore", wait="any"', ["FLOW001"]),
+        ("on_child_failed=setting()", ["FLOW001"]),
+        ('on_child_failed="ignore", wait=setting()', ["FLOW001"]),
+    ],
+)
+def test_the_state_after_a_failed_child_counts_only_when_a_flow_can_come_there(
+    check: Checker, options: str, codes: list[str]
+) -> None:
+    result = check(
+        f"""
+        photos = flows.workflow(type="photo", initial_state="split")
+
+        @photos.state("split")
+        def split(ctx):
+            ctx.wait_for_children(
+                [], wait_state="resizing", success="publish", failure="lost", {options}
+            )
+
+        @photos.state("publish")
+        def publish(ctx):
+            return complete()
+        """
+    )
+    assert result.codes == codes
+
+
 def test_success_and_failure_of_other_calls_are_no_states(check: Checker) -> None:
     result = check(
         """

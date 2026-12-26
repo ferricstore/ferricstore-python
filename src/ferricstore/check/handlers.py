@@ -693,13 +693,23 @@ class _Reader:
             self._unknown_target(call, point, file)
             return point.moved({_PARKED})
         self._edges(point.states, waiting, "wait", call, file)
-        for name in ("success", "failure"):
+        for name in ("success", "failure") if self._can_fail(call, frame) else ("success",):
             targets = self._names(keyword(call, name), frame)
             if targets is None:
                 self._unknown_target(call, point, file)
             else:
                 self._edges(waiting.values, targets, "children", call, file)
         return point.moved({_PARKED})
+
+    def _can_fail(self, call: ast.Call, frame: _Frame) -> bool:
+        """Whether children that failed can send their parent to the state ``failure``."""
+        failed = self._names(keyword(call, "on_child_failed"), frame)
+        if failed is None or failed.values != ("ignore",):
+            return True
+        wait = keyword(call, "wait")
+        names = self._names(wait, frame)
+        # With "any" it goes there when not one of them went well.
+        return wait is not None and (names is None or names.values != ("all",))
 
     def _unknown_target(self, call: ast.Call, point: _Point, file: SourceFile) -> None:
         for state in sorted(point.states - {_PARKED, _SOMEWHERE}):
