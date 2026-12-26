@@ -82,6 +82,14 @@ class Outside(NamedTuple):
 Found = Bound | Outside
 
 
+class Unread(NamedTuple):
+    """A piece of code that says something about a workflow, and that cannot be read."""
+
+    node: ast.AST
+    file: SourceFile
+    what: str
+
+
 class Names(NamedTuple):
     """The texts that an expression may be. ``sure`` when each of them really can occur."""
 
@@ -206,10 +214,21 @@ class _Binder:
             if owner is not None and _is_self(target.value, scope):
                 owner.bind(target.attr, target.lineno, bound)
         elif isinstance(target, (ast.Tuple, ast.List)):
-            for part in target.elts:
-                self._target(part, None, scope)
+            for part, given in zip(target.elts, _shared_out(target, value), strict=True):
+                self._target(part, given, scope)
         elif isinstance(target, ast.Starred):
             self._target(target.value, None, scope)
+
+
+def _shared_out(target: ast.Tuple | ast.List, value: ast.expr | None) -> Sequence[ast.expr | None]:
+    """What each name of ``A, B = "a", "b"`` gets."""
+    if (
+        isinstance(value, (ast.Tuple, ast.List))
+        and len(value.elts) == len(target.elts)
+        and not any(isinstance(part, ast.Starred) for part in (*target.elts, *value.elts))
+    ):
+        return value.elts
+    return [None] * len(target.elts)
 
 
 def parameters(node: FunctionNode) -> list[str]:
@@ -219,6 +238,14 @@ def parameters(node: FunctionNode) -> list[str]:
     found += [args.vararg.arg] if args.vararg else []
     found += [arg.arg for arg in args.kwonlyargs]
     return found + ([args.kwarg.arg] if args.kwarg else [])
+
+
+def is_static(function: ast.AST) -> bool:
+    """Whether a method is called without its object."""
+    return any(
+        isinstance(decorator, ast.Name) and decorator.id == "staticmethod"
+        for decorator in getattr(function, "decorator_list", ())
+    )
 
 
 def _is_self(node: ast.expr, scope: Scope) -> bool:
@@ -272,6 +299,7 @@ class Project:
         }
         self._located: dict[tuple[Path, int, str], SourceFile | None] = {}
         self._texts: dict[str, list[ast.Constant]] | None = None
+        self._callers: dict[ast.AST, list[tuple[ast.Call, Scope]]] | None = None
         # Each question is asked once. ``None`` stands there while the answer is looked for, so
         # that names which lead in a circle come to an end.
         self._imports: dict[tuple[Imported, Path], Found | None] = {}
@@ -321,6 +349,34 @@ class Project:
         if isinstance(base, Bound):
             return self._attribute(base, node.attr, steps)
         return None
+
+    def given(self, node: ast.expr, scope: Scope) -> list[tuple[ast.expr, Scope]]:
+        """What the calls of a function give for one of its parameters."""
+        bound = self._lookup(node, scope) if isinstance(node, ast.Name) else None
+        if bound is None or not isinstance(node, ast.Name) or not isinstance(bound[0], Parameter):
+            return []
+        owner = bound[1]
+        place = bound[0].place
+        if owner.parent is not None and isinstance(owner.parent.node, ast.ClassDef):
+            place -= not is_static(owner.node)
+        found: list[tuple[ast.expr, Scope]] = []
+        for call, where in self._calls_of(owner.node):
+            value = keyword(call, node.id)
+            if value is None and 0 <= place < len(call.args) and not has_open_arguments(call):
+                value = call.args[place]
+            if value is not None:
+                found.append((value, where))
+        return found
+
+    def _calls_of(self, function: ast.AST) -> list[tuple[ast.Call, Scope]]:
+        if self._callers is None:
+            self._callers = {}
+            for file in self.files:
+                for call, scope in file.calls:
+                    found = self.resolve(call.func, scope)
+                    if isinstance(found, Bound):
+                        self._callers.setdefault(found.node, []).append((call, scope))
+        return self._callers.get(function, [])
 
     def sdk_name(self, node: ast.expr, scope: Scope) -> str | None:
         """The name of a function or class of this SDK, whatever the code calls it."""
@@ -440,16 +496,16 @@ class Project:
         """The scope that a function or class makes."""
         return scope.file.scopes[node]
 
-    def lineage(self, class_: Bound) -> tuple[list[Bound], set[str], bool]:
+    def lineage(self, class_: Bound) -> tuple[list[Bound], set[str], list[Unread]]:
         """A class with the classes it inherits from, nearest first.
 
         Returns:
-            The classes that are among the files, the names of those of the SDK, and whether that
-            is all: ``False`` when a base class cannot be read.
+            The classes that are among the files, the names of those of the SDK, and the base
+            classes that cannot be read.
         """
         classes: list[Bound] = []
         from_sdk: set[str] = set()
-        complete = True
+        unread: list[Unread] = []
         waiting = [class_]
         while waiting:
             current = waiting.pop(0)
@@ -464,8 +520,9 @@ class Project:
                 elif isinstance(found, Outside) and found.name.startswith(f"{_SDK}."):
                     from_sdk.add(found.name.rpartition(".")[2])
                 elif not is_standard(found):
-                    complete = False
-        return classes, from_sdk, complete
+                    file = current.scope.file
+                    unread.append(Unread(base, file, "the class it inherits from"))
+        return classes, from_sdk, unread
 
     def _lookup(self, node: ast.Name, scope: Scope) -> tuple[Binding, Scope] | None:
         """The value a name has at this place: the last one it got before."""

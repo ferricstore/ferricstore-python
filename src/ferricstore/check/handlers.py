@@ -22,6 +22,7 @@ from ferricstore.check.source import (
     SourceFile,
     has_open_arguments,
     is_standard,
+    is_static,
     keyword,
     parameters,
     returned_values,
@@ -542,7 +543,7 @@ class _Reader:
             return None
         function, scope = found
         names = parameters(function)
-        skipped = int(isinstance(scope.node, ast.ClassDef) and not _is_static(function))
+        skipped = int(isinstance(scope.node, ast.ClassDef) and not is_static(function))
         # A function in the handler sees the handler's own ``ctx``.
         context = frame.context if scope is frame.scope else None
         for index, argument in enumerate(call.args):
@@ -664,10 +665,3 @@ def _goes_through_client(node: ast.expr) -> bool:
 def _called(decorator: ast.expr) -> ast.expr:
     """``limit`` for ``@limit`` and for ``@limit(3)``."""
     return decorator.func if isinstance(decorator, ast.Call) else decorator
-
-
-def _is_static(function: FunctionNode) -> bool:
-    return any(
-        isinstance(decorator, ast.Name) and decorator.id == "staticmethod"
-        for decorator in getattr(function, "decorator_list", ())
-    )

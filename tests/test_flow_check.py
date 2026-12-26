@@ -221,6 +221,32 @@ def test_a_general_signal_function_matters_only_for_the_states_it_may_get(check:
     assert check(_WAITING).found == [("FLOW001", "warning", "ask")]
 
 
+def test_a_signal_of_a_client_to_a_state_that_nothing_handles(check: Checker) -> None:
+    code = """
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        @orders.state("charge")
+        def charge(ctx):
+            return transition("no_card")
+
+        def new_card(client, id):
+            client.signal(id, signal="card", if_state="no_card", transition_to="payment")
+        """
+    result = check(code)
+    # It may be for a Flow of another program that has a state of this name.
+    assert result.found == [("FLOW001", "warning", "no_card")]
+    assert '"payment"' in result.data["diagnostics"][0]["message"]
+    assert check(code.replace('"payment"', '"charge"')).codes == []
+    other = """
+        others = flows.workflow(type="other", initial_state="payment")
+
+        @others.state("payment")
+        def payment(ctx):
+            return complete()
+        """
+    assert check(code + other).codes == []
+
+
 def test_a_signal_of_a_workflow_to_a_state_without_a_handler(check: Checker) -> None:
     result = check(
         _WAITING
@@ -594,6 +620,50 @@ def test_handlers_with_names_that_cannot_be_read_make_it_a_warning(check: Checke
     assert result.found == [("FLOW001", "warning", "charge")]
 
 
+def test_names_that_one_line_gives_together_are_read(check: Checker) -> None:
+    result = check(
+        """
+        CHARGE, SHIP = "charge", "ship"
+        [PACK, (LABEL, SEND)] = ["pack", ("label", "send")]
+        orders = flows.workflow(type="order", initial_state=CHARGE)
+
+        @orders.state(CHARGE)
+        def charge(ctx):
+            return transition(PACK)
+
+        @orders.state(PACK)
+        def pack(ctx):
+            return transition(SHIP)
+        """
+    )
+    assert result.found == [("FLOW001", "error", "pack")]
+    assert result.goes_to() == {"charge": ["pack"], "pack": ["ship"], "ship": []}
+    assert result.data["unread"] == []
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        'CHARGE, *REST = "charge", "ship"',
+        'CHARGE, SHIP = "charge ship".split()',
+        'CHARGE, SHIP = "charge", *OTHERS',
+        'CHARGE, SHIP = "charge", "ship"\nCHARGE, SHIP = SHIP, CHARGE',
+    ],
+)
+def test_names_that_one_line_gives_together_are_not_guessed(check: Checker, names: str) -> None:
+    result = check(
+        names
+        + """
+orders = flows.workflow(type="order", initial_state="charge")
+
+@orders.state("charge")
+def charge(ctx):
+    return transition(CHARGE)
+"""
+    )
+    assert result.found == [("FLOW005", "warning", "charge")]
+
+
 def test_handlers_that_a_function_adds_are_found(check: Checker) -> None:
     result = check(
         """
@@ -612,6 +682,97 @@ def test_handlers_that_a_function_adds_are_found(check: Checker) -> None:
         """
     )
     assert result.codes == []
+
+
+PARTS = {
+    "shop/__init__.py": "",
+    "shop/main.py": """
+        from ferricstore import WorkflowClient
+        from shop import cashier, packer
+
+        def build(client):
+            orders = client.workflow(type="order", initial_state="charge")
+            cashier.register(orders, limit=3)
+            packer.Packer().register(workflow=orders)
+            return orders
+        """,
+    "shop/cashier.py": """
+        from ferricstore import complete, transition
+
+        def register(orders, limit):
+            add_refund(orders)
+
+            @orders.state("charge")
+            def charge(ctx):
+                return transition("pack") if ctx.payload else transition("refund")
+
+        def add_refund(flow):
+            @flow.state("refund")
+            def refund(ctx):
+                return complete()
+        """,
+    "shop/packer.py": """
+        from ferricstore import complete, transition
+
+        class Packer:
+            def register(self, workflow):
+                @workflow.state("pack")
+                def pack(ctx):
+                    return transition("ship")
+
+                @workflow.state("ship")
+                def ship(ctx):
+                    return complete()
+        """,
+}
+
+
+def test_a_workflow_may_be_given_to_functions_that_add_handlers(check: Checker) -> None:
+    for name, code in PARTS.items():
+        check.write(name, code)
+    result = check.files()
+    assert result.codes == []
+    assert result.data["not_checked"] == 0
+    assert result.goes_to() == {
+        "charge": ["pack", "refund"],
+        "pack": ["ship"],
+        "ship": ["completed"],
+        "refund": ["completed"],
+    }
+
+
+def test_a_mistake_in_a_part_of_a_workflow_is_an_error(check: Checker) -> None:
+    for name, code in PARTS.items():
+        check.write(name, code.replace('transition("ship")', 'transition("shipp")'))
+    diagnostic = check.files().only("FLOW001")
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["workflow"] == "order"
+    assert diagnostic["file"].endswith("packer.py")
+
+
+def test_a_function_may_add_handlers_to_several_workflows(check: Checker) -> None:
+    result = check(
+        """
+        def add_end(workflow):
+            @workflow.state("end")
+            def end(ctx):
+                return complete()
+
+        orders = flows.workflow(type="order", initial_state="charge")
+        refunds = flows.workflow(type="refund", initial_state="end")
+        for workflow in (orders, refunds):
+            print(workflow)
+        add_end(orders)
+        add_end(refunds)
+
+        @orders.state("charge")
+        def charge(ctx):
+            return transition("end")
+        """
+    )
+    assert result.codes == []
+    assert result.goes_to("order") == {"charge": ["end"], "end": ["completed"]}
+    assert result.goes_to("refund") == {"end": ["completed"]}
 
 
 # Classes
@@ -1446,6 +1607,9 @@ def test_a_step_to_a_state_without_a_handler(check: Checker) -> None:
     diagnostic = result.only("FLOW001")
     assert "dies" in diagnostic["why"]
     assert result.goes_to() == {"flight": ["booked", "completed"], "booked": ["completed"]}
+    # Nothing waits there, so the way for a state that waits would only hide it.
+    assert "flow: external" not in diagnostic["fix"]
+    assert "what comes after this line" in diagnostic["fix"]
 
 
 def test_steps_in_loops_and_in_try(check: Checker) -> None:
@@ -1643,6 +1807,110 @@ def test_the_text_shows_the_workflow_and_how_to_fix_it(check: Checker) -> None:
     )
 
 
+def test_the_places_that_cannot_be_read_are_named(check: Checker) -> None:
+    result = check(
+        """
+        from somewhere import Base, choose, judged, states
+
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        @orders.state("charge")
+        def charge(ctx):
+            return transition(choose(ctx.payload))
+
+        @orders.state(states.PACK)
+        def pack(ctx):
+            return complete()
+
+        @orders.state("ship")
+        def ship(ctx):
+            return judged(ctx)
+
+        orders.state("bill")(states.bill)
+
+        def add(more):
+            @more.state("note")
+            def note(ctx):
+                return complete()
+
+        from ferricstore import state
+
+        class Trip(Base):
+            @state("book")
+            def book(self, ctx):
+                return complete()
+        """
+    )
+    app = check.root / "app.py"
+    lines = app.read_text(encoding="utf-8").splitlines()
+    unread = result.data["unread"]
+    assert {place["file"] for place in unread} == {str(app)}
+    assert [(lines[place["line"] - 1].strip(), place["what"]) for place in unread] == [
+        ("return transition(choose(ctx.payload))", "the name of the next state"),
+        ("@orders.state(states.PACK)", "the name of the state"),
+        ("return judged(ctx)", "what this returns"),
+        ('orders.state("bill")(states.bill)', "the handler"),
+        ('@more.state("note")', "which workflow this is"),
+        ("class Trip(Base):", "the class it inherits from"),
+    ]
+    assert result.data["not_checked"] == 6
+
+
+def test_the_text_names_the_places_that_cannot_be_read(check: Checker) -> None:
+    path = check.write(
+        "app.py",
+        _IMPORTS
+        + textwrap.dedent(
+            """
+            from somewhere import states
+
+            orders = flows.workflow(type="order", initial_state="charge")
+
+            @orders.state("charge")
+            def charge(ctx):
+                return complete()
+
+            @orders.state(states.PACK)
+            def pack(ctx):
+                return complete()
+            """
+        ),
+    )
+    exit_code, out, _err = check.run()
+    assert exit_code == 0
+    assert out == (
+        f"order ({path}:6)\n"
+        "  charge -> completed\n"
+        "  ... and states, or handlers, that cannot be read\n"
+        "\n"
+        "not checked, because it cannot be read before the program runs:\n"
+        f"  {path}:12: the name of the state\n"
+        "\n"
+        "1 workflow, 0 errors, 0 warnings, 0 suppressed, 1 not checked\n"
+    )
+
+
+def test_a_workflow_is_found_when_no_name_of_a_state_can_be_read(check: Checker) -> None:
+    result = check(
+        """
+        from ferricstore import Workflow, state
+        from somewhere import CHARGE
+
+        class Order(Workflow):
+            type = "order"
+            initial_state = CHARGE
+
+            @state(CHARGE)
+            def charge(self, ctx):
+                return complete()
+        """
+    )
+    assert result.found == []
+    assert result.data["workflows"] == 1
+    [place] = result.data["unread"]
+    assert (place["line"], place["what"]) == (11, "the name of the state")
+
+
 def test_json_has_what_a_program_needs(check: Checker) -> None:
     result = check(_TYPO.format(""))
     assert set(result.data) == {
@@ -1650,6 +1918,7 @@ def test_json_has_what_a_program_needs(check: Checker) -> None:
         "errors",
         "suppressed",
         "not_checked",
+        "unread",
         "diagnostics",
         "graph",
     }

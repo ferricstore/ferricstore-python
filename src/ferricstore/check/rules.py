@@ -6,11 +6,11 @@ import ast
 import difflib
 import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ferricstore.check.flows import Flows, Mention, Workflow
 from ferricstore.check.handlers import Edge, Place, Reading, read_handlers
-from ferricstore.check.source import Bound, Project, SourceFile, keyword
+from ferricstore.check.source import Bound, Project, SourceFile, Unread, keyword
 
 ERROR = "error"
 WARNING = "warning"
@@ -44,6 +44,15 @@ class Diagnostic:
     message: str
     why: str
     fix: str
+
+
+@dataclass(frozen=True)
+class UnreadPlace:
+    """A place that nothing can be said about before the program runs."""
+
+    file: str
+    line: int
+    what: str
 
 
 @dataclass(frozen=True)
@@ -87,27 +96,36 @@ class Report:
     views: list[WorkflowView] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
     suppressed: int = 0
-    not_checked: int = 0
+    unread: list[UnreadPlace] = field(default_factory=list)
 
 
 def check(flows: Flows, external: Collection[str]) -> Report:
     """Apply every rule to every workflow."""
     readings = {id(flow): read_handlers(flows.project, flow) for flow in flows.workflows}
     results = _Results(flows.project)
-    unread: set[ast.AST] = set()
+    unread: dict[ast.AST, UnreadPlace] = {}
     views = []
     for flow in flows.workflows:
         rules = _Rules(flows, flow, readings, external, results)
         rules.apply()
         views.append(rules.view())
-        reading = readings[id(flow)]
-        unread.update(place.node for place in (*reading.computed, *reading.unread))
-        unread.update(() if flow.complete else (flow.node,))
+        for node, file, what in _unread(flow, readings[id(flow)]):
+            unread.setdefault(node, UnreadPlace(file.label, getattr(node, "lineno", 1), what))
     results.check_comments()
     views.sort(key=lambda view: (view.file, view.line))
-    return Report(
-        len(flows.project.files), views, results.sorted(), results.suppressed, len(unread)
-    )
+    places = sorted(unread.values(), key=lambda place: (place.file, place.line))
+    return Report(len(flows.project.files), views, results.sorted(), results.suppressed, places)
+
+
+def _unread(flow: Workflow, reading: Reading) -> Iterator[Unread]:
+    """The places in a workflow that cannot be read."""
+    yield from flow.unread
+    for place in reading.computed:
+        yield Unread(place.node, place.file, "the name of the next state")
+    unknown = {handler.node for handler in flow.handlers.values() if handler.function is None}
+    for place in reading.unread:
+        what = "the handler" if place.node in unknown else "what this returns"
+        yield Unread(place.node, place.file, what)
 
 
 class _Results:
@@ -378,10 +396,20 @@ class _Rules:
                 self._missing(target, first, edges)
 
     def _own_edges(self) -> list[Edge]:
-        """The ways that this workflow opens itself. A signal may be meant for another one."""
-        signals = [signal.node for signal in self._signals if signal.workflow is self._flow]
-        by_signal = [edge for edge in self._edges if edge.by == "signal" and edge.node in signals]
-        return [*self._own.edges, *by_signal]
+        """The ways that this workflow opens itself, and those of signals that may be for it."""
+        mine = [signal.node for signal in self._signals if signal.workflow is self._flow]
+        # A signal of a client can be for another workflow with a state of the same name.
+        others = [signal.node for signal in self._signals if signal.workflow is None]
+        left = {*self._flow.handlers, *(edge.target for edge in self._own.edges)}
+        signals = [edge for edge in self._edges if edge.by == "signal"]
+        by_others = [
+            replace(edge, sure=False)
+            for edge in signals
+            if edge.node in others
+            and edge.source in left
+            and not any(edge.target in flow.handlers for flow in self._flows.workflows)
+        ]
+        return [*self._own.edges, *(edge for edge in signals if edge.node in mine), *by_others]
 
     def _refused(self, target: str, edge: Edge) -> None:
         self._add(
@@ -399,8 +427,10 @@ class _Rules:
         lines = sorted({_line(other.node) for other in edges if other.file is edge.file})[1:]
         also = f" (also on line {', '.join(map(str, lines))})" if lines else ""
         why = "no worker takes a Flow in this state, so it stays there"
+        fix = self._advice(target)
         if edge.by == "step":
             why = "if the worker dies after this line, no other worker goes on with the Flow"
+            fix = "add a handler for it that does what comes after this line"
         self._add(
             "FLOW001",
             ERROR if sure else WARNING,
@@ -408,7 +438,7 @@ class _Rules:
             edge.source,
             f'"{edge.source}" goes to "{target}", which has no handler{also}',
             why + ("" if sure else "; not all of the code can be read, so this may be right"),
-            self._advice(target),
+            fix,
         )
 
     def _advice(self, state: str) -> str:

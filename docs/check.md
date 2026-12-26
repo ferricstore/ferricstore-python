@@ -82,7 +82,8 @@ some of the code cannot be read, an error becomes a warning.
 It follows `transition`, `ctx.step`, `ctx.advance`, `ctx.wait_for_children`, signals,
 `exhausted_to` of a retry policy, and functions of your own that a handler calls. Names of states
 may be constants, enums, or in a table such as `NEXT[answer]`. It knows workflows made with
-`client.workflow(...)` and with a class, sync and async, and handlers in other files.
+`client.workflow(...)` and with a class, sync and async, and handlers in other files, also those
+that a function such as `register(orders)` adds.
 
 ## States that wait
 
@@ -122,7 +123,8 @@ Python. Warnings do not fail the run.
 
 `--json` writes `workflows`, `errors`, `suppressed` and `not_checked` as numbers, `diagnostics`
 as a list with `code`, `severity`, `file`, `line`, `workflow`, `state`, `message`, `why` and
-`fix`, and `graph` with the states of each workflow.
+`fix`, `unread` as a list with the `file` and `line` of each place that is not checked and `what`
+is there, and `graph` with the states of each workflow.
 
 ## With an AI that writes code
 
@@ -150,8 +152,9 @@ After each change to a workflow, run `python -m ferricstore.check .` on the whol
   about that.
 - **Whether the workflow does the right thing.** It knows the way from state to state, not what
   you want.
-- **What is decided while the code runs.** `not checked` counts the places where it could not
-  read on, such as a computed name or a function in another package, and a `?` shows them.
+- **What is decided while the code runs.** It lists the places where it could not read on under
+  `not checked`, such as a computed name or a function in another package, and shows a `?` as the
+  way on. These are not mistakes: look at them yourself.
 - It follows both sides of every `if`, so it may show a way that never happens.
 
 ## See also

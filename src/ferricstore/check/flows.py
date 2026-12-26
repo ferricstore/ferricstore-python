@@ -12,6 +12,7 @@ from ferricstore.check.source import (
     Project,
     Scope,
     SourceFile,
+    Unread,
     has_open_arguments,
     keyword,
     returned_values,
@@ -19,6 +20,7 @@ from ferricstore.check.source import (
 
 _WORKFLOW_CLASSES = frozenset({"AsyncWorkflow", "FlowWorkflow", "Workflow"})
 _FIRST_STATE = "queued"
+_STATE_NAME = "the name of the state"
 
 
 @dataclass(frozen=True, eq=False)
@@ -57,10 +59,15 @@ class Workflow:
     first_is_given: bool = True
     retry_policy: Bound | None = None
     handlers: dict[str, Handler] = field(default_factory=dict)
-    # False when there are handlers, or base classes, that cannot be read.
-    complete: bool = True
+    # Names of states and base classes that cannot be read. It may have more handlers then.
+    unread: list[Unread] = field(default_factory=list)
     # False for an object that has handlers, but nothing shows how it was made.
     is_made_here: bool = True
+
+    @property
+    def complete(self) -> bool:
+        """Whether all of its handlers are known."""
+        return not self.unread
 
 
 @dataclass(frozen=True)
@@ -195,7 +202,7 @@ class _Finder:
         )
 
     def _class(self, class_: Bound) -> None:
-        lineage, from_sdk, complete = self._project.lineage(class_)
+        lineage, from_sdk, unread = self._project.lineage(class_)
         methods: dict[str, tuple[FunctionNode, Scope]] = {}
         for part in reversed(lineage):
             for name, bound in self._project.inner_scope(part.node, part.scope).names.items():
@@ -210,7 +217,8 @@ class _Finder:
                     and self._project.sdk_name(decorator.func, scope) == "state"
                 ):
                     states = self._handler_states(decorator, scope)
-                    complete = complete and states is not None
+                    if states is None:
+                        unread.append(Unread(decorator, scope.file, _STATE_NAME))
                     for state in states or ():
                         policy = _policy(decorator, scope)
                         handlers[state] = Handler(
@@ -221,7 +229,8 @@ class _Finder:
                             policy,
                             self._wrappers(function, scope, decorator),
                         )
-        if not handlers and not from_sdk & _WORKFLOW_CLASSES:
+        named = handlers or any(part.what == _STATE_NAME for part in unread)
+        if not named and not from_sdk & _WORKFLOW_CLASSES:
             return
         node = class_.node
         if not isinstance(node, ast.ClassDef):
@@ -229,7 +238,7 @@ class _Finder:
         type_ = self._class_value(class_, "type")
         first = self._class_value(class_, "initial_state")
         type_name = self._text(type_.node, type_.scope) if type_ is not None else None
-        default = Names((_FIRST_STATE,), sure=True) if complete else None
+        default = Names((_FIRST_STATE,), sure=True) if not unread else None
         self._by_node[node] = Workflow(
             type_name or node.name,
             type_name,
@@ -240,7 +249,7 @@ class _Finder:
             first is not None,
             self._class_value(class_, "retry_policy"),
             handlers,
-            complete,
+            unread,
         )
 
     def _class_value(self, class_: Bound, name: str) -> Bound | None:
@@ -287,6 +296,19 @@ class _Finder:
                     return flow
         return None
 
+    def _workflows_of(self, node: ast.expr, scope: Scope, steps: int = 0) -> list[Workflow]:
+        """The workflows an expression may be: a parameter is what each caller gives for it."""
+        flow = self._workflow_of(node, scope)
+        if flow is not None or steps > 5:
+            return [flow] if flow is not None else []
+        given = self._project.given(node, scope)
+        flows = [flow for each in given for flow in self._workflows_of(*each, steps + 1)]
+        return list(dict.fromkeys(flows))
+
+    def _only_workflow_of(self, node: ast.expr, scope: Scope) -> Workflow | None:
+        flows = self._workflows_of(node, scope)
+        return flows[0] if len(flows) == 1 else None
+
     # Handlers
 
     def _decorated(self, function: ast.FunctionDef | ast.AsyncFunctionDef, scope: Scope) -> None:
@@ -319,19 +341,20 @@ class _Finder:
             return
         if self._project.sdk_name(method, scope) is not None:
             return  # ``@ferricstore.state`` in a class.
-        flow = self._workflow_of(method.value, scope)
-        if flow is None:
+        flows = self._workflows_of(method.value, scope)
+        if not flows:
             if method.attr != "state" or not _uses_sdk(scope.file):
                 return
-            flow = self._part_of_a_workflow(method.value, scope)
+            flows = [self._part_of_a_workflow(method.value, scope)]
         states = self._handler_states(registration, scope)
-        if states is None:
-            flow.complete = False
         policy = _policy(registration, scope)
-        for state in states or ():
-            wrappers = self._wrappers(function, function_scope, registration)
-            handler = Handler(state, function, function_scope, node, policy, wrappers)
-            flow.handlers.setdefault(state, handler)
+        wrappers = self._wrappers(function, function_scope, registration)
+        for flow in flows:
+            if states is None:
+                flow.unread.append(Unread(registration, scope.file, _STATE_NAME))
+            for state in states or ():
+                handler = Handler(state, function, function_scope, node, policy, wrappers)
+                flow.handlers.setdefault(state, handler)
 
     def _wrappers(
         self, function: FunctionNode | None, scope: Scope, registration: ast.Call
@@ -363,8 +386,9 @@ class _Finder:
         for flow in self._by_node.values():
             if not flow.is_made_here and flow.scope is scope and flow.name == name:
                 return flow
+        unread = [Unread(owner, scope.file, "which workflow this is")]
         flow = Workflow(
-            name, None, scope.file, owner, scope, None, complete=False, is_made_here=False
+            name, None, scope.file, owner, scope, None, unread=unread, is_made_here=False
         )
         self._by_node[owner] = flow
         return flow
@@ -394,7 +418,7 @@ class _Finder:
             names_a_state = states is not None or has_open_arguments(call)
             started = self._text(keyword(call, "type"), scope)
             self._flows.starts.append(
-                Start(self._workflow_of(receiver, scope), started, names_a_state)
+                Start(self._only_workflow_of(receiver, scope), started, names_a_state)
             )
         elif name.startswith(("transition", "step", "advance")):
             self._mention(self._flows.entered, scope, keyword(call, "to_state"), None)
@@ -419,7 +443,7 @@ class _Finder:
             Signal(
                 self._project.name_list(keyword(call, "if_state"), scope),
                 self._project.names(enters, scope),
-                self._workflow_of(receiver, scope),
+                self._only_workflow_of(receiver, scope),
                 call,
                 scope.file,
             )
@@ -435,7 +459,7 @@ def _policy(call: ast.Call, scope: Scope) -> Bound | None:
 
 
 def _has_handlers(flow: Workflow) -> bool:
-    return bool(flow.handlers) or not (flow.complete or isinstance(flow.node, ast.ClassDef))
+    return bool(flow.handlers) or any(part.what == _STATE_NAME for part in flow.unread)
 
 
 def _variable(call: ast.Call, scope: Scope) -> str | None:

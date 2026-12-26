@@ -16,7 +16,8 @@ def as_json(report: Report) -> str:
             "workflows": len(report.views),
             "errors": count_errors(report),
             "suppressed": report.suppressed,
-            "not_checked": report.not_checked,
+            "not_checked": len(report.unread),
+            "unread": [asdict(place) for place in report.unread],
             "diagnostics": [asdict(diagnostic) for diagnostic in report.diagnostics],
             "graph": [asdict(view) for view in report.views],
         },
@@ -36,6 +37,10 @@ def as_text(report: Report) -> str:
             f"  fix: {found.fix}",
             "",
         ]
+    if report.unread:
+        lines.append("not checked, because it cannot be read before the program runs:")
+        lines += [f"  {place.file}:{place.line}: {place.what}" for place in report.unread]
+        lines.append("")
     if report.views:
         lines.append(_totals(report))
     else:
@@ -82,7 +87,7 @@ def _totals(report: Report) -> str:
             _count(errors, "error"),
             _count(len(report.diagnostics) - errors, "warning"),
             f"{report.suppressed} suppressed",
-            f"{report.not_checked} not checked",
+            f"{len(report.unread)} not checked",
         )
     )
 
