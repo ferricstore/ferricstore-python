@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from ferricstore import (
     WorkflowClient,
 )
 from ferricstore.async_workflow_context import AsyncWorkflowContext
+from ferricstore.durable_step import durable_step_value_name
 from ferricstore.workflow_models import WorkflowContext
 
 LARGE = b"x" * 70_000
@@ -112,3 +114,26 @@ def test_a_large_value_comes_whole(flavour: str) -> None:
 @pytest.mark.parametrize("flavour", ["sync", "async"])
 def test_a_record_says_by_itself_that_there_is_no_such_value(flavour: str) -> None:
     assert read(flavour, RECORD, "none") == ({}, [])
+
+
+# The result of a step
+
+
+STEP = durable_step_value_name("small")
+AFTER_A_STEP = replace(RECORD, value_refs={STEP: {"ref": "ref-small"}})
+
+
+@pytest.mark.parametrize("flavour", ["sync", "async"])
+def test_the_result_of_a_step_has_the_name_of_the_step(flavour: str) -> None:
+    assert read(flavour, AFTER_A_STEP, "small", "large")[0] == {"small": b"s"}
+
+
+@pytest.mark.parametrize("flavour", ["sync", "async"])
+def test_a_named_value_goes_before_a_step_of_the_same_name(flavour: str) -> None:
+    job = replace(RECORD, value_refs={STEP: {"ref": "ref-large"}, "small": {"ref": "ref-small"}})
+    assert read(flavour, job, "small")[0] == {"small": b"s"}
+
+
+@pytest.mark.parametrize("flavour", ["sync", "async"])
+def test_a_blank_name_is_no_step(flavour: str) -> None:
+    assert read(flavour, AFTER_A_STEP, " ")[0] == {}
