@@ -1141,8 +1141,7 @@ def test_the_steps_of_another_workflow_say_nothing_about_this_one(check: Checker
 @pytest.mark.parametrize(
     "more",
     [
-        'policy = RetryPolicy(exhausted_to="help")\n'
-        'flows.install_policy("order", retry_policy=policy)',
+        'flows.install_policy("order", retry_policy=RetryPolicy(exhausted_to="help"))',
         'flows.signal("order-1", signal="s", if_state="charge", transition_to="help")',
         'flows.signal("order-1", signal="s", if_state="charge", transition_to=anywhere)',
         'orders.start_and_claim("order-1", initial_state="help", worker="w")',
