@@ -72,9 +72,9 @@ some of the code cannot be read, an error becomes a warning.
 | Code | It means | What to do |
 | --- | --- | --- |
 | FLOW001 | A Flow goes to a state without a handler, or to one that only the server may put it in, such as `completed`. | Correct the name, add the handler, or return `complete()`. When the state [waits](#states-that-wait), say so. |
-| FLOW002 | New Flows start in a state without a handler. Without `initial_state` that is `queued`. | Correct `initial_state`, or add the handler. |
+| FLOW002 | New Flows start in a state without a handler. Without `initial_state` that is `queued`. [Children](children.md) always start in `queued`. | Correct `initial_state`, or add the handler. |
 | FLOW003 | The Flow goes round for ever: nothing on the way completes or fails it. An error when it never waits, and a warning when it does, because a subscription may be made like this. | Return `complete()` or `fail(...)` at some point. |
-| FLOW004 | A warning: no Flow comes to this state. | Go to it from another state. Keep it as long as [older Flows](workflow.md#change-a-workflow-that-is-running) may be in it. |
+| FLOW004 | A warning: no Flow comes to this state, or its handler never runs because it has a name such as `cancelled`, where only the server puts a Flow. | Go to it from another state, or change the name. Keep it as long as [older Flows](workflow.md#change-a-workflow-that-is-running) may be in it. |
 | FLOW005 | A warning: the name of the next state is computed, so it cannot be checked. | Write the names out, with an `if` for each. |
 | FLOW006 | A handler builds `transition(...)` or another outcome, or calls a function that does, and does not return it. A warning when it called a function and returns something else later. | Put `return` before it. A handler that returns nothing completes the Flow. |
 | FLOW000 | A warning: a `# flow:` comment that does nothing. | Write it as shown below. |
@@ -99,6 +99,28 @@ return transition("waiting_for_bank")  # flow: external
 Do not add a handler to such a state to silence the message. A worker would take the Flow at
 once, and nobody would be waited for. `--external waiting_for_bank` does the same as the
 comment, for one run.
+
+A wait [with a time limit](signals.md#wait-but-not-for-ever) is different: there the state has
+a handler, and the Flow goes to it with `run_at_ms`. The handler runs when the time has come,
+unless a signal moves the Flow before:
+
+<!-- not run: a part of a workflow -->
+```python
+import time
+
+from ferricstore import fail
+
+
+@orders.state("ask")
+def ask(ctx):
+    in_a_week = int(time.time() * 1000) + 7 * 24 * 60 * 60 * 1000
+    return transition("waiting_for_buyer", run_at_ms=in_a_week)
+
+
+@orders.state("waiting_for_buyer")
+def nobody_answered(ctx):
+    return fail(error="no answer in a week")
+```
 
 ## Keep a message quiet
 
@@ -138,7 +160,9 @@ After each change to a workflow, run `python -m ferricstore.check .` on the whol
 
 1. Compare the states it prints with what the workflow has to do. Look for a step that is missing.
 2. Correct each error as its `fix:` line says, and look at each warning.
-3. Never add a handler to a state that waits for a signal or a person. Mark it `# flow: external`.
+3. A state that waits for a signal or a person has no handler. Mark it `# flow: external`. Only
+   when the wait has a time limit, go there with `run_at_ms` and write a handler for what happens
+   when the time is over. This needs no second workflow.
 4. When you add `# flow: ignore`, write the reason in the comment and tell me.
 5. No errors means that the states fit together. It does not mean that the code is right: run
    the tests as well.

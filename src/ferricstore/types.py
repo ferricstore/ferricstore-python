@@ -954,6 +954,8 @@ class GovernanceOverview(_MappingResult):
 class ChildSpec:
     """One child to start with ``spawn_children``.
 
+    A child starts in the state ``queued``, so the workflow of its type needs a handler for it.
+
     Attributes:
         id: The child's id. Make it from the parent's id, so that a retry names the same
             child.

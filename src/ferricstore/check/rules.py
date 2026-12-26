@@ -8,9 +8,9 @@ import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 
-from ferricstore.check.flows import Flows, Mention, Workflow
+from ferricstore.check.flows import FIRST_STATE, Flows, Mention, Workflow
 from ferricstore.check.handlers import Edge, Place, Reading, read_handlers
-from ferricstore.check.source import Bound, Project, SourceFile, Unread, keyword
+from ferricstore.check.source import Bound, Project, SourceFile, Unread, has_a_time, keyword
 
 ERROR = "error"
 WARNING = "warning"
@@ -246,6 +246,8 @@ class _Rules:
         """Find everything that is wrong with this workflow."""
         self._missing_handlers()
         self._first_state()
+        self._first_state_of_children()
+        self._handlers_of_the_server()
         self._endless_loops()
         self._unreached_states()
         self._computed_targets()
@@ -261,10 +263,11 @@ class _Rules:
                 if target is not None:
                     edges.append(Edge(state, target, "retries", handler.node, handler.file))
         edges += [
-            Edge(source, target, "signal", signal.node, signal.file)
+            Edge(source, target, "signal", signal.node, signal.file, signal.enters.sure)
             for signal in self._signals
-            for source in (signal.leaves.values if signal.leaves else ())
-            for target in (signal.enters.values if signal.enters else ())
+            if signal.leaves and signal.enters
+            for source in signal.leaves.values
+            for target in signal.enters.values
         ]
         return edges
 
@@ -389,8 +392,12 @@ class _Rules:
             if edge.by not in ("wait", "retries") and not is_end_of_parent:
                 by_target.setdefault(edge.target, []).append(edge)
         for target, edges in by_target.items():
-            first = min(edges, key=lambda edge: (edge.file.label, _line(edge.node)))
-            if target in _RESERVED:
+            refused = target in _RESERVED
+            first = min(
+                edges,
+                key=lambda edge: (refused and not edge.sure, edge.file.label, _line(edge.node)),
+            )
+            if refused:
                 self._refused(target, first)
             elif self._needs_handler(target):
                 self._missing(target, first, edges)
@@ -403,21 +410,26 @@ class _Rules:
         left = {*self._flow.handlers, *(edge.target for edge in self._own.edges)}
         signals = [edge for edge in self._edges if edge.by == "signal"]
         by_others = [
-            replace(edge, sure=False)
+            # The server refuses its own states for every workflow.
+            edge if edge.target in _RESERVED else replace(edge, sure=False)
             for edge in signals
             if edge.node in others
             and edge.source in left
-            and not any(edge.target in flow.handlers for flow in self._flows.workflows)
+            and (
+                edge.target in _RESERVED
+                or not any(edge.target in flow.handlers for flow in self._flows.workflows)
+            )
         ]
         return [*self._own.edges, *(edge for edge in signals if edge.node in mine), *by_others]
 
     def _refused(self, target: str, edge: Edge) -> None:
         self._add(
             "FLOW001",
-            ERROR,
+            ERROR if edge.sure else WARNING,
             (edge.file, edge.node),
             edge.source,
-            f'"{edge.source}" goes to "{target}", which the server refuses',
+            f'"{edge.source}" {"goes" if edge.sure else "may go"} to "{target}", '
+            "which the server refuses",
             "only the server puts a Flow in this state, so the Flow is not moved",
             f"write {_RESERVED[target]}",
         )
@@ -431,6 +443,12 @@ class _Rules:
         if edge.by == "step":
             why = "if the worker dies after this line, no other worker goes on with the Flow"
             fix = "add a handler for it that does what comes after this line"
+        elif all(has_a_time(other.node) for other in edges):
+            why = "no worker takes a Flow in this state, also not when the time has come"
+            fix = (
+                f"{self._meant(target)}add a handler for it. It runs when the time has come, "
+                "unless a signal moves the Flow before"
+            )
         self._add(
             "FLOW001",
             ERROR if sure else WARNING,
@@ -441,13 +459,15 @@ class _Rules:
             fix,
         )
 
-    def _advice(self, state: str) -> str:
+    def _meant(self, state: str) -> str:
         close = difflib.get_close_matches(state, sorted(self._handled), n=1, cutoff=0.8)
-        meant = f'write "{close[0]}" if that is what you mean, or ' if close else ""
+        return f'write "{close[0]}" if that is what you mean, or ' if close else ""
+
+    def _advice(self, state: str) -> str:
         return (
-            f"{meant}add a handler for it. If the Flow waits there on purpose, for a signal or "
-            "another program, add no handler, which would end the wait: mark the line with "
-            "# flow: external"
+            f"{self._meant(state)}add a handler for it. If the Flow waits there on purpose, for a "
+            "signal or another program, add no handler, which would end the wait: mark the line "
+            "with # flow: external"
         )
 
     def _first_state(self) -> None:
@@ -472,6 +492,28 @@ class _Rules:
             self._advice(first)
             if flow.first_is_given
             else f'set initial_state to the first state, such as "{next(iter(flow.handlers))}"',
+        )
+
+    def _first_state_of_children(self) -> None:
+        flow = self._flow
+        if (
+            flow.type not in self._flows.child_types
+            or not flow.handlers
+            or not flow.is_made_here
+            or not self._needs_handler(FIRST_STATE)
+            or (flow.first is not None and FIRST_STATE in flow.first.values)
+        ):
+            return
+        self._add(
+            "FLOW002",
+            ERROR if self._is_all_read(FIRST_STATE) else WARNING,
+            (flow.file, flow.node),
+            FIRST_STATE,
+            f'children of type "{flow.type}" start in "{FIRST_STATE}", which has no handler',
+            "a ChildSpec always starts there: initial_state counts only for start(). No worker "
+            "takes the child, and its parent waits for ever",
+            f'call the first state "{FIRST_STATE}", in initial_state and at its handler. When '
+            "Flows of this type are also started in another way, a function may handle both states",
         )
 
     def _every_start_names_its_state(self) -> bool:
@@ -558,6 +600,20 @@ class _Rules:
             return None
         return set(self._flow.handlers) - reached
 
+    def _handlers_of_the_server(self) -> None:
+        for state in sorted(self._flow.handlers.keys() & _RESERVED.keys(), key=self._line_of):
+            handler = self._flow.handlers[state]
+            self._add(
+                "FLOW004",
+                WARNING,
+                (handler.file, handler.node),
+                state,
+                f'the handler of "{state}" never runs',
+                "only the server puts a Flow in this state, and no worker takes it from there",
+                "give the state another name, and end the Flow there with complete() or "
+                "fail(error=...)",
+            )
+
     def _unreached_states(self) -> None:
         # A forgotten ``return`` is told by itself, not once more for each state after it.
         meant = [
@@ -565,7 +621,7 @@ class _Rules:
             for place, outcome, _sure in self._own.dropped
             for target in (outcome.targets.values if outcome.targets else ())
         ]
-        waiting = self._unreached(meant) or set()
+        waiting = (self._unreached(meant) or set()) - _RESERVED.keys()
         while waiting:
             before = {
                 state: any(

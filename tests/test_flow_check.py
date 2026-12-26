@@ -620,6 +620,153 @@ def test_handlers_with_names_that_cannot_be_read_make_it_a_warning(check: Checke
     assert result.found == [("FLOW001", "warning", "charge")]
 
 
+def test_a_function_that_is_told_where_to_go_is_followed(check: Checker) -> None:
+    result = check(
+        """
+        trips = flows.workflow(type="trip", initial_state="flight")
+
+        def book(ctx, kind, to_state, *, otherwise="undo"):
+            try:
+                ctx.step(name=kind, run=lambda: kind, to_state=to_state)
+            except LookupError:
+                return leave(otherwise)
+            return None
+
+        def leave(state):
+            return transition(state)
+
+        @trips.state("flight")
+        def flight(ctx):
+            return book(ctx, "flight", "hotel") or hotel(ctx)
+
+        @trips.state("hotel")
+        def hotel(ctx):
+            return book(ctx, "hotel", to_state="done", otherwise="undo_flight") or done(ctx)
+
+        @trips.state("done")
+        def done(ctx):
+            return complete()
+
+        @trips.state("undo")
+        def undo(ctx):
+            return fail(error="sold out")
+        """
+    )
+    # Only the hotel goes to "undo_flight": what one call gives counts for that call only.
+    assert result.found == [("FLOW001", "error", "hotel")]
+    assert result.goes_to() == {
+        "flight": ["hotel", "undo"],
+        "hotel": ["done", "undo_flight"],
+        "undo_flight": [],
+        "done": ["completed"],
+        "undo": ["failed"],
+    }
+    assert result.data["unread"] == []
+
+
+@pytest.mark.parametrize(
+    ("make", "call"),
+    [
+        ("def go(ctx, state):\n    state = state.lower()", "go(ctx, 'SHIP')"),
+        ("def go(ctx, *state):", "go(ctx, 'ship')"),
+        ("def go(ctx, **state):", "go(ctx, state='ship')"),
+        ("def go(ctx, state):", "go(ctx, *ctx.payload)"),
+        ("def go(ctx, state=None):", "go(ctx, **ctx.payload)"),
+        ("def go(ctx, state='ship'):", "go(ctx, **ctx.payload)"),
+        ("def go(ctx, state=None):", "go(ctx)"),
+        ("def go(ctx, state):", "go(ctx, ctx.payload)"),
+    ],
+)
+def test_where_a_function_is_told_to_go_is_not_guessed(
+    check: Checker, make: str, call: str
+) -> None:
+    result = check(
+        f"""
+orders = flows.workflow(type="order", initial_state="charge")
+
+{make}
+    return transition(state)
+
+@orders.state("charge")
+def charge(ctx):
+    return {call}
+"""
+    )
+    assert result.found == [("FLOW005", "warning", "charge")]
+
+
+def test_functions_that_give_each_other_a_state_are_followed(check: Checker) -> None:
+    result = check(
+        """
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        def first(ctx, state):
+            return second(ctx, state if ctx.payload else "help")
+
+        def second(ctx, state):
+            return first(ctx, state) if ctx.attempt else transition(state)
+
+        @orders.state("charge")
+        def charge(ctx):
+            return first(ctx, "ship")
+
+        @orders.state("ship")
+        def ship(ctx):
+            return complete()
+        """
+    )
+    assert result.found == [("FLOW001", "error", "charge")]
+    assert result.goes_to()["charge"] == ["ship", "help"]
+
+
+def test_a_step_that_raises_does_not_move_the_flow(check: Checker) -> None:
+    result = check(
+        """
+        trips = flows.workflow(type="trip", initial_state="flight")
+
+        @trips.state("flight")
+        def flight(ctx):
+            try:
+                ctx.step(name="flight", run=book, to_state="hotel")
+            except LookupError:
+                return transition("sorry")
+            return hotel(ctx)
+
+        @trips.state("hotel")
+        def hotel(ctx):
+            try:
+                ctx.step(name="hotel", run=book, to_state="car")
+                notify(ctx.id)
+            except LookupError:
+                return transition("undo_flight")
+            return car(ctx)
+
+        @trips.state("car")
+        def car(ctx):
+            try:
+                return finish(ctx.step(name="car", run=book, to_state="done"))
+            except LookupError:
+                return transition("undo_hotel")
+
+        def finish(ticket):
+            return complete(result=ticket)
+
+        @trips.state("sorry")
+        @trips.state("undo_flight")
+        @trips.state("undo_hotel")
+        @trips.state("done")
+        def end(ctx):
+            return fail(error="sold out")
+        """
+    )
+    graph = result.goes_to()
+    # Only code after a step in the same ``try`` can fail when the Flow is in the next state.
+    assert graph["flight"] == ["hotel", "sorry"]
+    assert graph["hotel"] == ["car", "undo_flight"]
+    assert sorted(graph["car"]) == ["done", "undo_flight", "undo_hotel"]
+    assert "undo_hotel" in graph["done"]
+
+
 def test_names_that_one_line_gives_together_are_read(check: Checker) -> None:
     result = check(
         """
@@ -847,6 +994,69 @@ def test_a_class_with_a_base_that_cannot_be_read_gets_warnings_only(check: Check
     assert result.found == [("FLOW001", "warning", "one")]
 
 
+@pytest.mark.parametrize("sender", ["subs", "client"])
+def test_a_signal_to_a_state_of_the_server_is_an_error(check: Checker, sender: str) -> None:
+    result = check(
+        f"""
+        subs = flows.workflow(type="subscription", initial_state="charge")
+
+        def cancel(client, subscription_id):
+            {sender}.signal(
+                subscription_id,
+                signal="cancel",
+                if_state=["wait_month", "awaiting_card"],
+                transition_to="cancelled",
+            )
+
+        @subs.state("charge")
+        def charge(ctx):
+            return transition("wait_month")
+
+        @subs.state("cancelled")
+        def cancelled(ctx):
+            return complete()
+        """
+    )
+    assert result.found == [
+        ("FLOW001", "error", "wait_month"),
+        ("FLOW004", "warning", "cancelled"),
+    ]
+    assert "refuses" in result.data["diagnostics"][0]["message"]
+
+
+def test_a_name_that_may_be_one_of_the_server_is_a_warning(check: Checker) -> None:
+    result = check(
+        """
+        ENDS = {"yes": "done", "no": "completed"}
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        @orders.state("charge")
+        def charge(ctx):
+            return transition(ENDS[ctx.payload])
+
+        @orders.state("done")
+        def done(ctx):
+            return complete()
+        """
+    )
+    assert result.found == [("FLOW001", "warning", "charge")]
+
+
+def test_a_wait_with_a_time_limit_needs_a_handler(check: Checker) -> None:
+    result = check(
+        """
+        orders = flows.workflow(type="order", initial_state="review")
+
+        @orders.state("review")
+        def review(ctx):
+            return transition("waiting", run_at_ms=ctx.payload["deadline"])
+        """
+    )
+    diagnostic = result.only("FLOW001")
+    assert "when the time has come" in diagnostic["fix"]
+    assert "external" not in diagnostic["fix"]
+
+
 # FLOW002: the state a Flow starts in
 
 
@@ -934,6 +1144,72 @@ def test_a_program_that_only_starts_flows_needs_no_handlers(check: Checker) -> N
     )
     assert result.codes == []
     assert result.data["workflows"] == 0
+
+
+def test_children_start_in_queued_whatever_the_workflow_says(check: Checker) -> None:
+    code = """
+        from ferricstore import ChildSpec
+
+        SCENE = "scene"
+        films = flows.workflow(type="film", initial_state="start")
+        scenes = flows.workflow(type=SCENE, initial_state="render")
+
+        @films.state("start")
+        def start(ctx):
+            ctx.wait_for_children(
+                [ChildSpec(f"{ctx.id}:{name}", SCENE) for name in ctx.payload],
+                wait_state="rendering",
+                success="join",
+                failure="join",
+            )
+
+        @films.state("join")
+        def join(ctx):
+            return complete()
+
+        @scenes.state("render")
+        def render(ctx):
+            return complete()
+        """
+    result = check(code)
+    diagnostic = result.only("FLOW002")
+    assert (diagnostic["severity"], diagnostic["workflow"]) == ("error", "scene")
+    assert diagnostic["state"] == "queued"
+    assert "children" in diagnostic["message"]
+    assert "initial_state" in diagnostic["fix"]
+    # A handler for it, or one for both ways to start, is right.
+    assert check(code.replace('"render"', '"queued"')).found == []
+    one = '        @scenes.state("render")\n'
+    assert check(code.replace(one, one + one.replace("render", "queued"))).found == []
+
+
+def test_children_of_a_type_that_is_not_known_are_left_alone(check: Checker) -> None:
+    result = check(
+        """
+        from ferricstore import ChildSpec
+
+        films = flows.workflow(type="film", initial_state="start")
+        scenes = flows.workflow(type="scene", initial_state="render")
+
+        @films.state("start")
+        def start(ctx):
+            ctx.wait_for_children(
+                [ChildSpec("a", ctx.payload), ChildSpec("b", "sound")],
+                wait_state="rendering",
+                success="join",
+                failure="join",
+            )
+
+        @films.state("join")
+        def join(ctx):
+            return complete()
+
+        @scenes.state("render")
+        def render(ctx):
+            return complete()
+        """
+    )
+    assert result.found == []
 
 
 # FLOW003: no way to an end
@@ -1356,6 +1632,26 @@ def test_what_cannot_be_read_counts_once(check: Checker) -> None:
         """
     )
     assert result.data["not_checked"] == 1
+
+
+@pytest.mark.parametrize("state", ["completed", "failed", "cancelled", "running"])
+def test_a_handler_for_a_state_of_the_server_never_runs(check: Checker, state: str) -> None:
+    result = check(
+        f"""
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        @orders.state("charge")
+        def charge(ctx):
+            return complete()
+
+        @orders.state("{state}")
+        def clean_up(ctx):
+            return complete()
+        """
+    )
+    diagnostic = result.only("FLOW004")
+    assert diagnostic["severity"] == "warning"
+    assert "never runs" in diagnostic["message"]
 
 
 # FLOW005: a target that cannot be read

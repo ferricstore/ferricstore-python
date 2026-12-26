@@ -11,6 +11,7 @@ import tokenize
 import warnings
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -32,8 +33,6 @@ class Imported(NamedTuple):
 
 class Parameter(NamedTuple):
     """A name that the caller of a function fills in."""
-
-    place: int
 
 
 class Unreadable(NamedTuple):
@@ -162,8 +161,8 @@ class _Binder:
     def _function(self, node: FunctionNode, scope: Scope) -> None:
         outside: list[ast.AST] = [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
         inner = self._inner(node, scope)
-        for index, name in enumerate(parameters(node)):
-            inner.bind(name, node.lineno, Parameter(index))
+        for name in parameters(node):
+            inner.bind(name, node.lineno, Parameter())
         if isinstance(node, ast.Lambda):
             self.visit_all(outside, scope)
             self.visit(node.body, inner)
@@ -240,12 +239,43 @@ def parameters(node: FunctionNode) -> list[str]:
     return found + ([args.kwarg.arg] if args.kwarg else [])
 
 
+def arguments(call: ast.Call, function: FunctionNode, skipped: int = 0) -> dict[str, ast.expr]:
+    """What a call gives for the parameters of a function, as far as it can be read.
+
+    ``skipped`` is 1 for a method, which gets ``self`` without being given it.
+    """
+    args = function.args
+    by_place = [arg.arg for arg in (*args.posonlyargs, *args.args)][skipped:]
+    # Nobody knows how many arguments ``*values`` stands for.
+    known = takewhile(lambda value: not isinstance(value, ast.Starred), call.args)
+    given = dict(zip(by_place, known, strict=False))
+    by_name = {arg.arg for arg in (*args.args, *args.kwonlyargs)}
+    given.update({item.arg: item.value for item in call.keywords if item.arg in by_name})
+    return given
+
+
+def defaults(call: ast.Call, function: FunctionNode) -> dict[str, ast.expr]:
+    """What parameters are when a call does not give them. Empty when that cannot be told."""
+    if has_open_arguments(call) or any(isinstance(value, ast.Starred) for value in call.args):
+        return {}
+    args = function.args
+    places = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+    found = dict(zip(reversed(places), reversed(args.defaults), strict=False))
+    pairs = zip(args.kwonlyargs, args.kw_defaults, strict=True)
+    return found | {arg.arg: value for arg, value in pairs if value is not None}
+
+
 def is_static(function: ast.AST) -> bool:
     """Whether a method is called without its object."""
     return any(
         isinstance(decorator, ast.Name) and decorator.id == "staticmethod"
         for decorator in getattr(function, "decorator_list", ())
     )
+
+
+def gets_self(function: FunctionNode, scope: Scope | None) -> bool:
+    """Whether this is a method, so that a call does not give its first parameter."""
+    return scope is not None and isinstance(scope.node, ast.ClassDef) and not is_static(function)
 
 
 def _is_self(node: ast.expr, scope: Scope) -> bool:
@@ -255,8 +285,12 @@ def _is_self(node: ast.expr, scope: Scope) -> bool:
     inner: Scope | None = scope
     while inner is not None and not isinstance(inner.node, ast.ClassDef):
         if node.id in inner.names:
-            is_method = inner.parent is not None and isinstance(inner.parent.node, ast.ClassDef)
-            return is_method and inner.names[node.id][0][1] == Parameter(0)
+            function = inner.node
+            return (
+                isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                and gets_self(function, inner.parent)
+                and parameters(function)[:1] == [node.id]
+            )
         inner = inner.parent
     return False
 
@@ -269,6 +303,12 @@ def keyword(call: ast.Call, *names: str) -> ast.expr | None:
 def has_open_arguments(call: ast.Call) -> bool:
     """Whether a call passes ``**something``, so that not all of its arguments can be read."""
     return any(item.arg is None for item in call.keywords)
+
+
+def has_a_time(node: ast.AST) -> bool:
+    """Whether a move says when the next handler runs: ``run_at_ms=deadline``."""
+    time = keyword(node, "run_at_ms") if isinstance(node, ast.Call) else None
+    return time is not None and not (isinstance(time, ast.Constant) and time.value is None)
 
 
 def returned_values(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.expr]:
@@ -356,17 +396,14 @@ class Project:
         if bound is None or not isinstance(node, ast.Name) or not isinstance(bound[0], Parameter):
             return []
         owner = bound[1]
-        place = bound[0].place
-        if owner.parent is not None and isinstance(owner.parent.node, ast.ClassDef):
-            place -= not is_static(owner.node)
-        found: list[tuple[ast.expr, Scope]] = []
-        for call, where in self._calls_of(owner.node):
-            value = keyword(call, node.id)
-            if value is None and 0 <= place < len(call.args) and not has_open_arguments(call):
-                value = call.args[place]
-            if value is not None:
-                found.append((value, where))
-        return found
+        function = owner.node
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return []
+        skipped = gets_self(function, owner.parent)
+        calls = [
+            (arguments(call, function, skipped), where) for call, where in self._calls_of(function)
+        ]
+        return [(given[node.id], where) for given, where in calls if node.id in given]
 
     def _calls_of(self, function: ast.AST) -> list[tuple[ast.Call, Scope]]:
         if self._callers is None:
@@ -400,9 +437,7 @@ class Project:
         if isinstance(node, ast.Await):
             return self.names(node.value, scope, steps + 1)
         if isinstance(node, ast.IfExp):
-            return _together(
-                [self.names(part, scope, steps + 1) for part in (node.body, node.orelse)]
-            )
+            return either([self.names(part, scope, steps + 1) for part in (node.body, node.orelse)])
         if isinstance(node, ast.Name):
             bound = self._bindings(node.id, scope)
             if bound is not None and len(bound[0]) > 1:
@@ -410,7 +445,7 @@ class Project:
                     self.names(value, bound[1], steps + 1) if isinstance(value, ast.expr) else None
                     for _line, value in bound[0]
                 ]
-                together = _together(parts)
+                together = either(parts)
                 return together and Names(together.values, sure=False)
         elif isinstance(node, (ast.Subscript, ast.Call)):
             return self._from_a_table(node, scope, steps + 1) or self._returned(
@@ -453,7 +488,7 @@ class Project:
                 for each, value in zip(keys, values, strict=True)
                 if isinstance(each, ast.Constant) and each.value == key.value
             ]
-        together = _together(
+        together = either(
             [self.names(value, found.scope, steps) for value in values]
             + [self.names(other, scope, steps) for other in others]
         )
@@ -470,12 +505,12 @@ class Project:
             return None
         inner = self.inner_scope(found.node, found.scope)
         answers = sorted(returned_values(found.node), key=lambda answer: answer.lineno)
-        return _together([self.names(answer, inner, steps) for answer in answers])
+        return either([self.names(answer, inner, steps) for answer in answers])
 
     def name_list(self, node: ast.expr | None, scope: Scope) -> Names | None:
         """The texts in a list, tuple or set, or the one text that is given in place of one."""
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            return _together([self.names(part, scope) for part in node.elts])
+            return either([self.names(part, scope) for part in node.elts])
         if isinstance(node, (ast.Name, ast.Attribute)):
             found = self.resolve(node, scope)
             if isinstance(found, Bound) and isinstance(found.node, (ast.List, ast.Tuple, ast.Set)):
@@ -638,7 +673,8 @@ def is_standard(found: Found | None) -> bool:
     return root in sys.stdlib_module_names or root == "builtins"
 
 
-def _together(parts: Sequence[Names | None]) -> Names | None:
+def either(parts: Sequence[Names | None]) -> Names | None:
+    """The texts of several expressions, of which the code uses one."""
     values: dict[str, None] = {}
     sure = True
     for part in parts:

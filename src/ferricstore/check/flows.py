@@ -19,7 +19,8 @@ from ferricstore.check.source import (
 )
 
 _WORKFLOW_CLASSES = frozenset({"AsyncWorkflow", "FlowWorkflow", "Workflow"})
-_FIRST_STATE = "queued"
+# Where a Flow starts when nothing else is said, and where each child starts.
+FIRST_STATE = "queued"
 _STATE_NAME = "the name of the state"
 
 
@@ -111,6 +112,8 @@ class Flows:
     # States that Flows are put in by other calls than an outcome or a signal.
     entered: list[Mention] = field(default_factory=list)
     starts: list[Start] = field(default_factory=list)
+    # The types that a ``ChildSpec`` names.
+    child_types: set[str] = field(default_factory=set)
 
 
 def find_flows(project: Project) -> Flows:
@@ -171,11 +174,11 @@ class _Finder:
         # Async workflows name their states, and start in the first unless one is "queued".
         states = keyword(call, "states")
         if states is None:
-            return Names((_FIRST_STATE,), sure=True), False
+            return Names((FIRST_STATE,), sure=True), False
         listed = self._project.name_list(states, scope)
         if listed is None or not listed.values:
             return None, False
-        first = _FIRST_STATE if _FIRST_STATE in listed.values else listed.values[0]
+        first = FIRST_STATE if FIRST_STATE in listed.values else listed.values[0]
         return Names((first,), listed.sure), False
 
     def _classes(self) -> None:
@@ -238,7 +241,7 @@ class _Finder:
         type_ = self._class_value(class_, "type")
         first = self._class_value(class_, "initial_state")
         type_name = self._text(type_.node, type_.scope) if type_ is not None else None
-        default = Names((_FIRST_STATE,), sure=True) if not unread else None
+        default = Names((FIRST_STATE,), sure=True) if not unread else None
         self._by_node[node] = Workflow(
             type_name or node.name,
             type_name,
@@ -401,9 +404,10 @@ class _Finder:
             self._signal(call, scope)
         elif self._project.sdk_name(call.func, scope) == "ChildSpec":
             type_ = call.args[1] if len(call.args) > 1 else keyword(call, "type")
-            queued = Names((_FIRST_STATE,), sure=True)
-            mention = Mention(self._text(type_, scope), queued, scope.file)
-            self._flows.entered.append(mention)
+            queued = Names((FIRST_STATE,), sure=True)
+            named = self._text(type_, scope)
+            self._flows.entered.append(Mention(named, queued, scope.file))
+            self._flows.child_types |= {named} if named is not None else set()
         elif self._project.sdk_name(call.func, scope) == "RetryPolicy":
             self._mention(self._flows.entered, scope, keyword(call, "exhausted_to"), None)
         elif "claim" in name or name == "queue":
@@ -485,6 +489,7 @@ def _uses_sdk(file: SourceFile) -> bool:
 
 
 __all__ = [
+    "FIRST_STATE",
     "Flows",
     "Handler",
     "Mention",
