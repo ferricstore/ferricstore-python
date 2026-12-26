@@ -48,7 +48,13 @@ from ferricstore.worker_execution import wait_for_worker
 from ferricstore.worker_lease import LeaseKeeper, keeps_leases
 from ferricstore.worker_recovery import ServerPauses, Settlement, concerns_one_batch
 from ferricstore.workflow_execution import apply_taken_batch, handle_held_batch, settled_result
-from ferricstore.workflow_routing import claims_same, put_back, route_jobs, stamp_jobs
+from ferricstore.workflow_routing import (
+    claims_same,
+    put_back,
+    release_unhandled,
+    route_jobs,
+    stamp_jobs,
+)
 from ferricstore.workflow_runtime import Workflow
 from ferricstore.workflow_types import WorkflowWorkerResult
 
@@ -735,11 +741,15 @@ class WorkflowWorker:
             asked,
             lambda state: state in self.states and self.workflow._serves(state, asked),
         )
-        released = put_back(self.workflow.client, routed.elsewhere)
+        batches = self._drain.hold_states(routed.here)
+        try:
+            released = put_back(self.workflow.client, routed.elsewhere)
+        except BaseException:
+            release_unhandled(self.workflow.client, batches)
+            raise
         result = self._merge_results(
             result, WorkflowWorkerResult(claimed=len(jobs), released=released)
         )
-        batches = self._drain.hold_states(routed.here)
         refusal: Exception | None = None
         for index, held in enumerate(batches):
             try:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ferricstore.batch_core import batch_results, require_batch_items, run_async_fanout
-from ferricstore.errors import FerricStoreError
+from ferricstore.errors import FerricStoreError, RequestOutcomeUnknownError
 from ferricstore.protocol_commands import (
     _compact_pipeline_payload_from_raw,
 )
@@ -325,6 +325,11 @@ class AsyncProtocolBatchMixin:
         if not commands:
             return []
         self._check_batch_item_count(len(commands))
+        ensure_connected = getattr(self, "_ensure_connected", None)
+        if callable(ensure_connected) and (
+            hasattr(self, "_connect_lock") or "_ensure_connected" in getattr(self, "__dict__", {})
+        ):
+            await ensure_connected()
 
         lane_id = 1 if routed_lane is None else routed_lane
         request = self._request if routed_lane is None else self._request_on_lane
@@ -335,25 +340,32 @@ class AsyncProtocolBatchMixin:
             else None
         )
         if _is_complete_and_claim_pair(commands):
-            ensure_connected = getattr(self, "_ensure_connected", None)
-            if callable(ensure_connected):
-                await ensure_connected()
             fused_payload = _try_complete_and_claim_payload(self, commands, protocol_commands)
             if fused_payload is not None:
-                response = await request(
-                    _OP_FLOW_COMPLETE_AND_CLAIM,
-                    lane_id,
-                    fused_payload,
-                    _FLAG_CUSTOM_PAYLOAD,
+                wait_s = (
+                    prepared_commands[1].wait_s
+                    if prepared_commands is not None and len(prepared_commands) == 2
+                    else _command_wait_s(commands[1])
                 )
+                if wait_s:
+                    response = await request(
+                        _OP_FLOW_COMPLETE_AND_CLAIM,
+                        lane_id,
+                        fused_payload,
+                        _FLAG_CUSTOM_PAYLOAD,
+                        wait_s=wait_s,
+                    )
+                else:
+                    response = await request(
+                        _OP_FLOW_COMPLETE_AND_CLAIM,
+                        lane_id,
+                        fused_payload,
+                        _FLAG_CUSTOM_PAYLOAD,
+                    )
                 complete_value, claim_value = _unpack_complete_and_claim_value(
                     self._response_value(response)
                 )
-                if isinstance(complete_value, BaseException):
-                    raise complete_value
-                if isinstance(claim_value, BaseException):
-                    raise claim_value
-                return [complete_value, claim_value]
+                return batch_results([complete_value, claim_value])
 
         flow_many_payloads = self._compact_flow_many_payloads(commands, protocol_commands)
         if flow_many_payloads is not None:
@@ -376,18 +388,28 @@ class AsyncProtocolBatchMixin:
             )
             return batch_results([answer for group in groups for answer in group])
 
+        batch_wait_s = _batch_wait_s(commands, prepared_commands)
         compact_payload = self._build_compact_raw_pipeline(
             commands,
             values_only=True,
             protocol_commands=protocol_commands,
         )
         if compact_payload is not None:
-            response = await request(
-                _OP_PIPELINE,
-                lane_id,
-                compact_payload,
-                _FLAG_CUSTOM_PAYLOAD,
-            )
+            if batch_wait_s:
+                response = await request(
+                    _OP_PIPELINE,
+                    lane_id,
+                    compact_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    wait_s=batch_wait_s,
+                )
+            else:
+                response = await request(
+                    _OP_PIPELINE,
+                    lane_id,
+                    compact_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                )
             values = require_batch_items(
                 self._response_value(response),
                 len(commands),
@@ -400,35 +422,14 @@ class AsyncProtocolBatchMixin:
         if protocol_commands is None:
             protocol_commands = [self._build_protocol_command(*command) for command in commands]
         if not _pipeline_frame_supported(protocol_commands):
-            if routed_lane is None:
-                return [await self.execute_command(*command) for command in commands]
-            values = []
-            for index, (raw_command, command) in enumerate(
-                zip(commands, protocol_commands, strict=True)
-            ):
-                command_lane = command.lane_id if routed_lane is None else routed_lane
-                wait_s = (
-                    prepared_commands[index].wait_s
-                    if prepared_commands is not None
-                    else _command_wait_s(raw_command)
-                )
-                if wait_s:
-                    response = await request(
-                        command.opcode,
-                        command_lane,
-                        command.payload,
-                        command.flags,
-                        wait_s=wait_s,
-                    )
-                else:
-                    response = await request(
-                        command.opcode,
-                        command_lane,
-                        command.payload,
-                        command.flags,
-                    )
-                values.append(self._response_value(response))
-            return values
+            return await _execute_async_batch_sequential(
+                self,
+                request,
+                commands,
+                protocol_commands,
+                routed_lane=routed_lane,
+                prepared_commands=prepared_commands,
+            )
 
         batch_commands = [
             {
@@ -439,11 +440,11 @@ class AsyncProtocolBatchMixin:
             }
             for idx, command in enumerate(protocol_commands)
         ]
-        response = await request(
-            _OP_PIPELINE,
-            lane_id,
-            {"atomicity": "none", "commands": batch_commands, "return": "compact"},
-        )
+        pipeline_body = {"atomicity": "none", "commands": batch_commands, "return": "compact"}
+        if batch_wait_s:
+            response = await request(_OP_PIPELINE, lane_id, pipeline_body, wait_s=batch_wait_s)
+        else:
+            response = await request(_OP_PIPELINE, lane_id, pipeline_body)
 
         values = require_batch_items(
             self._response_value(response),
@@ -452,6 +453,66 @@ class AsyncProtocolBatchMixin:
         )
 
         return batch_results(_batch_answers(values, self._batch_item_value))
+
+
+def _batch_wait_s(
+    commands: list[tuple[Any, ...]],
+    prepared_commands: list[PreparedCommand] | None = None,
+) -> float:
+    if prepared_commands is not None and len(prepared_commands) == len(commands):
+        return sum(prepared.wait_s for prepared in prepared_commands)
+    return sum(_command_wait_s(command) for command in commands)
+
+
+async def _execute_async_batch_sequential(
+    host: Any,
+    request: Any,
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand],
+    *,
+    routed_lane: int | None,
+    prepared_commands: list[PreparedCommand] | None,
+) -> list[Any]:
+    values: list[Any] = []
+    if routed_lane is None:
+        for command in commands:
+            try:
+                values.append(await host.execute_command(*command))
+            except RequestOutcomeUnknownError:
+                raise
+            except FerricStoreError as error:
+                values.append(error)
+        return batch_results(values)
+    for index, (raw_command, proto_command) in enumerate(
+        zip(commands, protocol_commands, strict=True)
+    ):
+        wait_s = (
+            prepared_commands[index].wait_s
+            if prepared_commands is not None
+            else _command_wait_s(raw_command)
+        )
+        try:
+            if wait_s:
+                response = await request(
+                    proto_command.opcode,
+                    routed_lane,
+                    proto_command.payload,
+                    proto_command.flags,
+                    wait_s=wait_s,
+                )
+            else:
+                response = await request(
+                    proto_command.opcode,
+                    routed_lane,
+                    proto_command.payload,
+                    proto_command.flags,
+                )
+            values.append(host._response_value(response))
+        except RequestOutcomeUnknownError:
+            raise
+        except FerricStoreError as error:
+            values.append(error)
+    return batch_results(values)
 
 
 __all__ = ["AsyncProtocolBatchMixin"]

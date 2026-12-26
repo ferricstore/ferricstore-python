@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+from ferricstore.batch_core import batch_results
 from ferricstore.claim_preference import _validate_window
 from ferricstore.config_validation import validate_partition_key_sequence
 from ferricstore.errors import FerricStoreError
@@ -39,6 +40,7 @@ from ferricstore.protocol_flow_codec import (
 )
 from ferricstore.protocol_framing import frame_parts
 from ferricstore.protocol_framing import send_frames as _send_frames
+from ferricstore.protocol_pipeline_codec import _command_wait_s
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
 
@@ -116,25 +118,37 @@ def _try_execute_complete_and_claim(
     lane_id: int,
     commands: list[tuple[Any, ...]],
     protocol_commands: list[ProtocolCommand] | None,
+    *,
+    wait_s: float | None = None,
 ) -> list[Any] | None:
     if not _is_complete_and_claim_pair(commands):
         return None
-    host._ensure_connected()
+    ensure_connected = getattr(host, "_ensure_connected", None)
+    if callable(ensure_connected) and (
+        hasattr(host, "_connect_lock") or "_ensure_connected" in getattr(host, "__dict__", {})
+    ):
+        ensure_connected()
     fused_payload = _try_complete_and_claim_payload(host, commands, protocol_commands)
     if fused_payload is None:
         return None
-    response = request(
-        _OP_FLOW_COMPLETE_AND_CLAIM,
-        lane_id,
-        fused_payload,
-        _FLAG_CUSTOM_PAYLOAD,
-    )
+    effective_wait_s = _command_wait_s(commands[1]) if wait_s is None else wait_s
+    if effective_wait_s:
+        response = request(
+            _OP_FLOW_COMPLETE_AND_CLAIM,
+            lane_id,
+            fused_payload,
+            _FLAG_CUSTOM_PAYLOAD,
+            wait_s=effective_wait_s,
+        )
+    else:
+        response = request(
+            _OP_FLOW_COMPLETE_AND_CLAIM,
+            lane_id,
+            fused_payload,
+            _FLAG_CUSTOM_PAYLOAD,
+        )
     complete_value, claim_value = _unpack_complete_and_claim_value(host._response_value(response))
-    if isinstance(complete_value, BaseException):
-        raise complete_value
-    if isinstance(claim_value, BaseException):
-        raise claim_value
-    return [complete_value, claim_value]
+    return batch_results([complete_value, claim_value])
 
 
 def sync_handle_unsolicited(adapter: Any, response: ProtocolResponse) -> None:

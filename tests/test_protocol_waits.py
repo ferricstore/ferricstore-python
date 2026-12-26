@@ -37,8 +37,10 @@ class Clock:
         ("XREAD", ("COUNT", 1, "BLOCK", 250, "STREAMS", "s", "$"), 0.25),
         ("XREAD", ("COUNT", 1, "STREAMS", "s", "$"), 0.0),
         ("FLOW.CLAIM_DUE", ("BLOCK", "WORKER", "BLOCK", "BLOCK", 700), 0.7),
+        ("FLOW.CLAIM_DUE", ("mail", "WORKER", "w1", "BLOCK", 0), math.inf),
         ("FLOW.CLAIM_DUE", ("mail", "WORKER", "w1"), 0.0),
         ("FLOW.SCHEDULE.FIRE_DUE", ("BLOCK", 900), 0.9),
+        ("FLOW.SCHEDULE.FIRE_DUE", ("BLOCK", 0), math.inf),
         ("GET", ("a",), 0.0),
     ],
 )
@@ -202,5 +204,73 @@ def test_async_waiting_commands_hold_up_no_other_lane() -> None:
         for task in waiting:
             task.cancel()
         await asyncio.gather(*waiting, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_waiting_lanes_heap_stays_bounded_over_many_cycles() -> None:
+    lanes = WaitingLanes()
+    for _ in range(2_000):
+        lane, give_back = lanes.take(30.0, otherwise=1)
+        assert lane == FIRST_WAITING_LANE
+        assert give_back is not None
+        assert len(lanes._free) <= lanes_module.MAX_WAITING_LANES
+        give_back()
+    for _ in range(2_000):
+        lane, give_back = lanes.take(math.inf, otherwise=1)
+        assert lane == FIRST_WAITING_LANE
+        assert give_back is not None
+        assert len(lanes._free) <= lanes_module.MAX_WAITING_LANES
+        give_back()
+
+
+def test_sync_submit_timeout_does_not_prematurely_reuse_waiting_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    adapter, sent = sync_adapter(monkeypatch)
+    future = adapter.submit_command(*CLAIM)
+    [(request_id, _wire)] = list(adapter._pending.items())
+
+    # Client-side expiration fails the future while the server is still blocked for 5s.
+    adapter._expire_pending_request(request_id)
+    assert future.done() and future.exception() is not None
+
+    # Lane must NOT be reused immediately before the 5s server wait elapses.
+    adapter.submit_command(*CLAIM)
+    assert sent == [FIRST_WAITING_LANE, FIRST_WAITING_LANE + 1]
+
+    # Once the 5s server wait elapses, the timed-out lane becomes reusable again.
+    clock.now += 5.1
+    adapter.submit_command(*CLAIM)
+    assert sent[2] == FIRST_WAITING_LANE
+
+
+def test_waiting_lanes_reset_on_sync_and_async_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, sent = sync_adapter(monkeypatch)
+    adapter.submit_command(*POP)
+    adapter.submit_command(*POP)
+    assert sent == [FIRST_WAITING_LANE, FIRST_WAITING_LANE + 1]
+
+    # Simulate disconnect/reconnect transport reset.
+    adapter._close_transport(mark_closed=False)
+    adapter.submit_command(*POP)
+    assert sent[2] == FIRST_WAITING_LANE
+
+    async def run() -> None:
+        async_adapter = AsyncProtocolAdapter(heartbeat_interval=None)
+        lane_first, stale_give_back = async_adapter._waiting_lanes.take(math.inf, otherwise=1)
+        assert lane_first == FIRST_WAITING_LANE
+        assert stale_give_back is not None
+
+        await async_adapter._close_transport(mark_closed=False)
+
+        # Reconnect gets lane 0 again, and a stale callback from the old connection is ignored.
+        lane_after, _ = async_adapter._waiting_lanes.take(math.inf, otherwise=1)
+        assert lane_after == FIRST_WAITING_LANE
+        stale_give_back()
+        lane_next, _ = async_adapter._waiting_lanes.take(math.inf, otherwise=1)
+        assert lane_next == FIRST_WAITING_LANE + 1
+        await async_adapter.close()
 
     asyncio.run(run())

@@ -23,6 +23,7 @@ from ferricstore.config_validation import (
 from ferricstore.errors import (
     FerricStoreError,
     InvalidCommandError,
+    RequestOutcomeUnknownError,
 )
 from ferricstore.lifecycle_core import (
     AsyncCloseCoordinator,
@@ -809,12 +810,26 @@ class AsyncTopologyProtocolAdapterPool(
                 if inspect.isawaitable(values):
                     values = await values
                 return list(values)
-            return [await target.adapter.execute_command(*args) for args in raw_commands]
+            values_list: list[Any] = []
+            for args in raw_commands:
+                try:
+                    values_list.append(await target.adapter.execute_command(*args))
+                except RequestOutcomeUnknownError:
+                    raise
+                except FerricStoreError as error:
+                    values_list.append(error)
+            return batch_results(values_list)
 
         async def execute_planned_group(group: Any) -> list[Any]:
             try:
                 return await execute_group(group.target, group.commands)
             except FerricStoreError as error:
+                if (
+                    error.results is None
+                    and len(group.commands) == 1
+                    and not isinstance(error, RequestOutcomeUnknownError)
+                ):
+                    return [error]
                 return refused_batch_results(error, len(group.commands))
 
         leases: list[EndpointAdapterLease[tuple[str, int]]] = []

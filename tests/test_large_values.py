@@ -140,3 +140,45 @@ def test_the_large_result_of_a_child_comes_whole(flavour: str) -> None:
 
     assert [child.result for child in group.children] == [LARGE]
     assert len(reads) == 1
+
+
+def test_omitted_payload_read_uses_whole_value_bytes_when_any_size_is_missing() -> None:
+    from ferricstore.command_grammar import WHOLE_VALUE_BYTES
+    from ferricstore.omitted_payloads import fill_omitted_payloads, omitted_payload_read
+    from ferricstore.types import FlowRecord
+
+    sized = FlowRecord.from_resp(
+        {
+            b"id": b"f1",
+            b"type": b"order",
+            b"state": b"running",
+            b"payload_omitted": True,
+            b"payload_ref": b"ref-1",
+            b"payload_size": 70_000,
+        }
+    )
+    unsized = FlowRecord.from_resp(
+        {
+            b"id": b"f2",
+            b"type": b"order",
+            b"state": b"running",
+            b"payload_omitted": True,
+            b"payload_ref": b"ref-2",
+        }
+    )
+    read = omitted_payload_read([sized, unsized], payload=True, payload_max_bytes=None)
+    assert read is not None
+    indexes, args = read
+    assert indexes == [0, 1]
+    assert args == ["FLOW.VALUE.MGET", "ref-1", "ref-2", "MAX_BYTES", WHOLE_VALUE_BYTES]
+
+    # If the server still returns an omission dict for one item, do not overwrite record.payload.
+    filled = fill_omitted_payloads(
+        [sized, unsized],
+        indexes,
+        [ENCODED, {b"ref": b"ref-2", b"value_omitted": True, b"value_size": 200_000}],
+        JsonCodec(),
+    )
+    assert filled[0].payload == LARGE
+    assert filled[1].payload is None
+    assert filled[1].payload_omitted is True

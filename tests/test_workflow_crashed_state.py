@@ -326,3 +326,113 @@ def test_async_waiting_worker_names_its_states_and_puts_back_the_others() -> Non
         assert (result.claimed, result.applied, result.released) == (2, 1, 1)
 
     asyncio.run(run())
+
+
+def test_put_back_failure_releases_held_local_jobs_and_leaves_drain_clean() -> None:
+    class _ReleaseTrackingClient(FakeClient):
+        def __init__(self, *flows: Any) -> None:
+            super().__init__(*flows, broken=True)
+            self.released_ids: list[str] = []
+
+        def release_many(self, _partition: Any, items: Any, **_kw: Any) -> list[bytes]:
+            self.released_ids.extend(item.id for item in items)
+            return [b"OK"] * len(items)
+
+    sync_client = _ReleaseTrackingClient(record("local-ok", "charge"), record("other", "ship"))
+    ran: list[tuple[str, str]] = []
+    worker = orders(sync_client, ran, charge={}).worker()
+    with pytest.raises(FerricStoreError, match="disk is full"):
+        worker.run_once()
+    assert ran == []
+    assert sync_client.released_ids == ["local-ok"]
+    assert worker._drain.batches() == []
+    worker.close()
+
+    class _AsyncReleaseTrackingClient(_ReleaseTrackingClient):
+        async def claim_flows(self, type: str, **options: Any) -> list[Any]:  # type: ignore[override]
+            return super().claim_flows(type, **options)
+
+        async def claim_due(self, type: str, **options: Any) -> list[Any]:  # type: ignore[override]
+            return super().claim_flows(type, **options)
+
+        async def transition_many(  # type: ignore[override]
+            self, partition: Any, **options: Any
+        ) -> list[Any]:
+            return super().transition_many(partition, **options)
+
+        async def release_many(  # type: ignore[override]
+            self, partition: Any, items: Any, **kw: Any
+        ) -> list[bytes]:
+            return super().release_many(partition, items, **kw)
+
+    async def run_async() -> None:
+        async_client = _AsyncReleaseTrackingClient(
+            compact("local-ok", "charge"), compact("other", "ship")
+        )
+        async_ran: list[tuple[str, str]] = []
+        wf = async_orders(async_client, async_ran, "charge")
+        with pytest.raises(FerricStoreError, match="disk is full"):
+            await wf.run_once()
+        assert async_ran == []
+        assert async_client.released_ids == ["local-ok"]
+        assert wf._drain.batches() == []
+        await wf.close()
+
+    asyncio.run(run_async())
+
+
+def test_missing_and_reserved_run_state_are_handled_without_crashing() -> None:
+    class _ReleasingClient(FakeClient):
+        def __init__(self, *flows: Any) -> None:
+            super().__init__(*flows)
+            self.released_ids: list[str] = []
+
+        def release_many(self, _partition: Any, items: Any, **_kw: Any) -> list[bytes]:
+            self.released_ids.extend(item.id for item in items)
+            return [b"OK"] * len(items)
+
+    # Multi-state claim (asked=None) where one job has run_state=None and another has "running".
+    sync_client = _ReleasingClient(
+        compact("good", "charge"),
+        compact("missing", None),
+        compact("reserved", "running"),
+        compact("terminal", "completed"),
+    )
+    ran: list[tuple[str, str]] = []
+    wf = orders(sync_client, ran, charge=COMPACT, ship=COMPACT)
+    result = wf.worker(block_ms=1_000).run_once()
+    assert ran == [("charge", "good")]
+    assert sync_client.moved == []
+    assert sync_client.released_ids == ["missing", "reserved", "terminal"]
+    assert (result.claimed, result.applied, result.released) == (4, 1, 3)
+
+    class _AsyncReleasingClient(_ReleasingClient):
+        async def claim_flows(self, type: str, **options: Any) -> list[Any]:  # type: ignore[override]
+            return super().claim_flows(type, **options)
+
+        async def complete_many(  # type: ignore[override]
+            self, partition: Any, jobs: Any, **options: Any
+        ) -> list[Any]:
+            return super().complete_many(partition, jobs, **options)
+
+        async def release_many(  # type: ignore[override]
+            self, partition: Any, items: Any, **kw: Any
+        ) -> list[bytes]:
+            return super().release_many(partition, items, **kw)
+
+    async def run_async() -> None:
+        async_client = _AsyncReleasingClient(
+            compact("good", "charge"),
+            compact("missing", None),
+            compact("reserved", "running"),
+        )
+        async_ran: list[tuple[str, str]] = []
+        a_wf = async_orders(async_client, async_ran, "charge", "ship", block_ms=1_000)
+        a_result = await a_wf.run_once()
+        assert async_ran == [("charge", "good")]
+        assert async_client.moved == []
+        assert async_client.released_ids == ["missing", "reserved"]
+        assert (a_result.claimed, a_result.applied, a_result.released) == (3, 1, 2)
+        await a_wf.close()
+
+    asyncio.run(run_async())

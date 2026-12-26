@@ -156,6 +156,16 @@ class QueueWorkerClaimPlanHost(Protocol):
         drain_count: int,
     ) -> bool: ...
 
+    def _has_pending_refusal(self) -> bool: ...
+
+    def _drain_pending_completions(
+        self,
+        *,
+        block: bool,
+        limit: int | None = None,
+        deadline: CloseDeadline | None = None,
+    ) -> QueueFlowWorkerResult: ...
+
     def _submit_async_complete_and_claim(
         self,
         handled: _HandledBatch,
@@ -452,6 +462,8 @@ def drain_claim_plan(
 
     if pending_complete is not None:
         result = self._finish_handled_batch(pending_complete, result)
+    if self._has_pending_refusal():
+        result = self._merge_results(result, self._drain_pending_completions(block=False))
 
     return result
 

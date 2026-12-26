@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
+import threading
+import weakref
+from collections import OrderedDict
 from typing import Any, Final, TypeVar
 
 from ferricstore.batch_core import refused_batch_results
@@ -12,6 +14,7 @@ from ferricstore.errors import (
     FerricStoreError,
     FlowNotFoundError,
     FlowWrongStateError,
+    InvalidCommandError,
     OverloadedError,
     RequestOutcomeUnknownError,
     StaleLeaseError,
@@ -30,12 +33,43 @@ _AFTER_STEP: Final = "after a step"
 LOST_FLOW_ERRORS: Final = (StaleLeaseError, FlowWrongStateError, FlowNotFoundError)
 
 _Failure = TypeVar("_Failure", bound=BaseException)
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_WEAK: weakref.WeakKeyDictionary[BaseException, str] = weakref.WeakKeyDictionary()
+_FALLBACK_BOUNDED: OrderedDict[int, tuple[BaseException, str]] = OrderedDict()
+_MAX_FALLBACK_MARKS: Final = 256
 
 
 def _mark(error: _Failure, origin: str) -> _Failure:
-    with contextlib.suppress(Exception):
+    try:
         setattr(error, _MARK, origin)
+    except (AttributeError, TypeError):
+        with _FALLBACK_LOCK:
+            try:
+                _FALLBACK_WEAK[error] = origin
+            except TypeError:
+                key = id(error)
+                _FALLBACK_BOUNDED[key] = (error, origin)
+                _FALLBACK_BOUNDED.move_to_end(key)
+                while len(_FALLBACK_BOUNDED) > _MAX_FALLBACK_MARKS:
+                    _FALLBACK_BOUNDED.popitem(last=False)
     return error
+
+
+def _origin(error: BaseException) -> str | None:
+    origin = getattr(error, _MARK, None)
+    if isinstance(origin, str):
+        return origin
+    with _FALLBACK_LOCK:
+        try:
+            weak_origin = _FALLBACK_WEAK.get(error)
+        except TypeError:
+            weak_origin = None
+        if weak_origin is not None:
+            return weak_origin
+        entry = _FALLBACK_BOUNDED.get(id(error))
+        if entry is not None and entry[0] is error:
+            return entry[1]
+    return None
 
 
 def from_handler(error: _Failure) -> _Failure:
@@ -45,7 +79,7 @@ def from_handler(error: _Failure) -> _Failure:
 
 def is_from_handler(error: BaseException) -> bool:
     """Whether a handler raised it."""
-    return getattr(error, _MARK, None) is not None
+    return _origin(error) is not None
 
 
 def is_after_step(error: BaseException) -> bool:
@@ -53,7 +87,7 @@ def is_after_step(error: BaseException) -> bool:
 
     The Flow waits then for the end of its lease, and the worker can go on.
     """
-    return getattr(error, _MARK, None) == _AFTER_STEP
+    return _origin(error) == _AFTER_STEP
 
 
 def lost_the_server(error: BaseException) -> bool:
@@ -88,6 +122,8 @@ def concerns_one_batch(error: BaseException) -> bool:
 
 def is_local_failure(error: BaseException) -> bool:
     """Whether it was raised here, before the server was asked."""
+    if isinstance(error, InvalidCommandError):
+        return error.raw is None and error.results is None
     return not isinstance(error, (FerricStoreError, OSError, asyncio.TimeoutError))
 
 

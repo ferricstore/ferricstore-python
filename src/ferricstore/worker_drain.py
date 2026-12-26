@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
+from functools import partial
 from typing import Any, Final, Protocol, cast
 
 from ferricstore.batch_core import BatchValueMatcher
@@ -32,6 +33,8 @@ DEFAULT_DRAIN_TIMEOUT_S: Final = 25.0
 """Under the 30 seconds that Kubernetes and most spot notices give."""
 
 _CANCEL_UNWIND_GRACE_S: Final = 0.5
+_RENEWALS_IN_A_LEASE: Final = 3
+_SHORTEST_RENEWAL_PAUSE_S: Final = 0.001
 
 HeldJob = ClaimedFlow | FlowRecord
 
@@ -44,6 +47,9 @@ class Keeper(Protocol):
 
     def wake(self, held: HeldJobs) -> None:
         """Look again at what is held, when this batch comes before all others."""
+
+    def empty(self) -> None:
+        """Nothing is held any more."""
 
 
 class _Unfinished(Enum):
@@ -87,6 +93,8 @@ class HeldJobs(list[HeldJob]):
         self.lease_ms = 0
         self.renew_at = 0.0
         self.renewing = False
+        self._job_lease_ms: list[int] = [0] * len(self)
+        self._job_renew_at: list[float] = [0.0] * len(self)
         self._refused_leases: dict[int, bytes] = {}
         self._lost_leases: set[int] = set()
 
@@ -121,6 +129,73 @@ class HeldJobs(list[HeldJob]):
     def follow(self, job: HeldJob, context: Any) -> None:
         """Take the job's lease from its handler's context, where a step renews it."""
         self._contexts[id(job)] = context
+        for index, held_job in enumerate(self):
+            if held_job is job:
+                if hasattr(context, "_lease_listener"):
+                    context._lease_listener = partial(self.update_lease, index)
+                break
+
+    def init_leases(self, lease_ms: int, renew_at: float) -> None:
+        """Initialize the per-job lease lengths and first renewal time."""
+        self.lease_ms = lease_ms
+        self.renew_at = renew_at
+        self._job_lease_ms = [lease_ms] * len(self)
+        self._job_renew_at = [renew_at] * len(self)
+
+    def update_lease(self, index: int, lease_ms: int) -> None:
+        """Record a new active lease length for one job and wake the keeper if sooner."""
+        if lease_ms <= 0 or not 0 <= index < len(self):
+            return
+        pause_s = max(lease_ms / 1000 / _RENEWALS_IN_A_LEASE, _SHORTEST_RENEWAL_PAUSE_S)
+        renew_at = time.monotonic() + pause_s
+        with self.drain.lock:
+            if self.settled:
+                return
+            self._job_lease_ms[index] = lease_ms
+            self._job_renew_at[index] = renew_at
+            self._recompute_renew_at_locked()
+            keeper = self.drain.keeper
+        if keeper is not None:
+            keeper.wake(self)
+
+    def _recompute_renew_at_locked(self) -> None:
+        next_at = float("inf")
+        for index, answer in enumerate(self._answers):
+            if (
+                index in self._lost_leases
+                or answer is _Unfinished.HANDED_BACK
+                or _left_its_lease(answer)
+            ):
+                continue
+            job_renew_at = self._job_renew_at[index]
+            if job_renew_at < next_at:
+                next_at = job_renew_at
+        self.renew_at = next_at
+
+    def due_leases(self, now: float) -> list[tuple[int, HeldJob, int]]:
+        """The leases due at ``now``, as ``(index, job, lease_ms)``, advancing their next time."""
+        with self.drain.lock:
+            if self.settled:
+                return []
+            due: list[tuple[int, HeldJob, int]] = []
+            for index, (job, answer) in enumerate(zip(self, self._answers, strict=True)):
+                if (
+                    index in self._lost_leases
+                    or answer is _Unfinished.HANDED_BACK
+                    or _left_its_lease(answer)
+                ):
+                    continue
+                if self._job_renew_at[index] <= now:
+                    lease_ms = self._job_lease_ms[index] or self.lease_ms
+                    pause_s = max(
+                        lease_ms / 1000 / _RENEWALS_IN_A_LEASE,
+                        _SHORTEST_RENEWAL_PAUSE_S,
+                    )
+                    self._job_renew_at[index] = now + pause_s
+                    current = self._contexts[id(job)].job if id(job) in self._contexts else job
+                    due.append((index, current, lease_ms))
+            self._recompute_renew_at_locked()
+            return due
 
     def leases(self) -> list[tuple[int, HeldJob]]:
         """The leases to renew, by the index of their job."""
@@ -141,6 +216,7 @@ class HeldJobs(list[HeldJob]):
         A lease is lost when it was refused twice: the first time a step may just have
         given the Flow a new one.
         """
+        lost_changed = False
         for (index, job), answer in zip(jobs, answers, strict=True):
             refusal = answer if isinstance(answer, Exception) else many_item_error(answer)
             if refusal is None:
@@ -149,8 +225,12 @@ class HeldJobs(list[HeldJob]):
                 continue
             elif self._refused_leases.get(index) == job.lease_token:
                 self._lost_leases.add(index)
+                lost_changed = True
             else:
                 self._refused_leases[index] = job.lease_token
+        if lost_changed:
+            with self.drain.lock:
+                self._recompute_renew_at_locked()
 
     def answer(self, index: int, outcome: Any) -> None:
         self._answers[index] = outcome
@@ -281,7 +361,11 @@ class WorkerDrain:
         self.draining = False
         self.reason = None
         with self.lock:
+            had_held = bool(self._held)
             self._held.clear()
+            keeper = self.keeper
+        if had_held and keeper is not None:
+            keeper.empty()
 
     def hold(self, jobs: Sequence[HeldJob], state_name: str = "") -> HeldJobs:
         """Hold jobs claimed together, unless they were held as they were claimed ahead."""
@@ -318,6 +402,8 @@ class WorkerDrain:
 
     def forget(self, held: HeldJobs) -> None:
         self._held.pop(id(held), None)
+        if not self._held and self.keeper is not None:
+            self.keeper.empty()
 
     def take_all(self) -> list[HeldJobs]:
         """Every batch still with its handlers, now the caller's to settle."""

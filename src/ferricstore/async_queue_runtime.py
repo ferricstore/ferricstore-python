@@ -648,6 +648,11 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             if not self._stop_event.is_set():
                 raise
         finally:
+            if self._prefetched_jobs:
+                prefetched = self._prefetched_jobs
+                self._prefetched_jobs = []
+                if isinstance(prefetched, HeldJobs):
+                    prefetched.settle()
             self._running = False
             self._phase = "stopped"
             self._active_task = None
@@ -977,6 +982,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 and self._running
                 and not self._stop_event.is_set()
                 and not self._drain.draining
+                and self._refusal is None
                 and self.fuse_complete_claim
             ),
             has_jobs=bool(handled.jobs),

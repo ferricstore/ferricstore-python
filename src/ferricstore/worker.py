@@ -1147,8 +1147,18 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             batch_handler=batch_handler,
         )
 
+    def _has_pending_refusal(self) -> bool:
+        return any(
+            future.done() and not future.cancelled() and future.exception() is not None
+            for future in self._pending_completions
+        )
+
     def _can_claim_more(self) -> bool:
-        return not self._stop_event.is_set() and not self._drain.draining
+        return (
+            not self._stop_event.is_set()
+            and not self._drain.draining
+            and not self._has_pending_refusal()
+        )
 
     def _should_fuse_complete_claim(
         self,

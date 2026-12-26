@@ -44,6 +44,7 @@ _unwrapped_command_values = _http_command_policy.unwrapped_command_values
 _HTTP_STRUCTURED_FLOW_COMMANDS = frozenset(
     {
         "FLOW.CREATE",
+        "FLOW.POLICY.SET",
         "FLOW.QUERY",
         "FLOW.VALUE.MGET",
         "FLOW.STEP_CONTINUE",
@@ -1011,7 +1012,16 @@ def _structured_flow_command(values: list[Any], index: int, *, compact: bool) ->
     else:
         protocol_command = build_protocol_command(name, *values[1:])
         if protocol_command.opcode == _OP_COMMAND_EXEC:
-            return _structured_command_exec(values, index, compact=compact)
+            if not isinstance(protocol_command.payload, Mapping):
+                raise InvalidCommandError(
+                    "COMMAND_EXEC requires a structured native payload over HTTP"
+                )
+            encode = _compact_value if compact else _json_value
+            return {
+                "command": "COMMAND_EXEC",
+                "opcode": protocol_command.opcode,
+                "payload": encode(protocol_command.payload),
+            }
         if not isinstance(protocol_command.payload, Mapping):
             raise InvalidCommandError(f"{name} cannot use a compact native payload over HTTP")
         payload = protocol_command.payload

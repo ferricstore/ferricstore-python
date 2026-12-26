@@ -65,6 +65,7 @@ from ferricstore.worker_core import (
     validate_worker_idle_timing,
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S
+from ferricstore.worker_lease import AsyncLeaseKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 
@@ -401,8 +402,14 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             raise RuntimeError("queue flow is closed")
         if any(not task.done() for task in self._tasks):
             raise RuntimeError("queue flow already started")
+        old_workers = self._workers
         self._workers = [self._build_worker(index) for index in range(self.workers)]
         self._tasks = [worker.start(handler) for worker in self._workers]
+        for old_worker in old_workers:
+            old_worker._drain.reset()
+            keeper = old_worker._drain.keeper
+            if isinstance(keeper, AsyncLeaseKeeper):
+                keeper.stop()
         return self._tasks
 
     async def join(self) -> list[QueueFlowWorkerResult]:

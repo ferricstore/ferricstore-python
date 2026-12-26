@@ -210,3 +210,36 @@ def test_an_async_session_works_once_and_closes_its_connection() -> None:
         assert session.calls.count("closed") == 1
 
     asyncio.run(run())
+
+
+def test_multi_false_normal_exit_reraises_discard_cleanup_failure() -> None:
+    class FailingUnwatch(SyncSession):
+        def answer(self, *args: Any) -> Any:
+            if args[0] == "UNWATCH":
+                raise ConnectionError("connection lost during unwatch")
+            return super().answer(*args)
+
+    session = FailingUnwatch()
+    with (
+        pytest.raises(ConnectionError, match="connection lost during unwatch"),
+        FlowClient(Pool(session)).transaction(watch=["stock"], multi=False),
+    ):
+        pass
+
+
+def test_async_multi_false_normal_exit_reraises_discard_cleanup_failure() -> None:
+    class FailingUnwatch(AsyncSession):
+        def answer(self, *args: Any) -> Any:
+            if args[0] == "UNWATCH":
+                raise ConnectionError("connection lost during unwatch")
+            return super().answer(*args)
+
+    async def run() -> None:
+        session = FailingUnwatch()
+        with pytest.raises(ConnectionError, match="connection lost during unwatch"):
+            async with AsyncFlowClient(AsyncPool(session)).transaction(
+                watch=["stock"], multi=False
+            ):
+                pass
+
+    asyncio.run(run())

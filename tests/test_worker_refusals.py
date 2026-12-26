@@ -203,7 +203,7 @@ def test_another_refusal_is_raised_after_the_next_claims_had_their_turn(kind: st
             lambda: queue_worker(kind, server, fuse_complete_claim=True, batch_size=2, **options),
             lambda job: "done",
         )
-    assert {"a", "c", "d"} <= set(server.completed)
+    assert sorted(server.completed) == ["a", "c", "d"]
 
 
 def test_flows_lost_in_the_background_are_counted() -> None:
@@ -315,3 +315,213 @@ def test_an_async_worker_can_be_started_again_after_it_ended(starts: str) -> Non
 
 def test_a_job_has_its_state() -> None:
     assert job("a", "ready").run_state == "ready"
+
+
+def test_sync_run_once_drains_pending_fused_completion_refusal() -> None:
+    server = FusingServer(["a", "b"], ["c", "d"], ["e", "f"])
+    server.refusals["b"] = FerricStoreError("ERR result too large")
+    worker = queue_worker(
+        "sync",
+        server,
+        fuse_complete_claim=True,
+        batch_size=2,
+        claim_drain_batches=3,
+    )
+    try:
+        with pytest.raises(FerricStoreError, match="too large"):
+            worker.run_once(lambda _job: "done")
+        assert sorted(server.completed) == ["a", "c", "d"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_local_invalid_command_error_is_isolated_while_server_invalid_command_raises(
+    kind: str,
+) -> None:
+    from ferricstore import AsyncFlowClient, AsyncProtocolAdapter, FlowClient, ProtocolAdapter
+    from ferricstore.errors import InvalidCommandError
+    from ferricstore.worker_recovery import is_local_failure
+
+    # Local InvalidCommandError (raw=None) vs server InvalidCommandError (raw set).
+    assert is_local_failure(InvalidCommandError("protocol strings must contain valid UTF-8"))
+    assert not is_local_failure(
+        InvalidCommandError("ERR syntax error", raw={"status": "error", "message": "ERR syntax"})
+    )
+
+    class _PassthroughCodec:
+        def encode(self, value: Any) -> Any:
+            return value
+
+        def decode(self, value: Any) -> Any:
+            return value
+
+    class _LocalEncodingServer(Server):
+        """Mimics ProtocolAdapter raising local InvalidCommandError on unpaired UTF-8 surrogates."""
+
+        def __init__(self, *batches: Any) -> None:
+            super().__init__(*batches)
+            self.codec = _PassthroughCodec()  # type: ignore[assignment]
+            self.executor = (
+                object.__new__(AsyncProtocolAdapter)
+                if kind == "async"
+                else object.__new__(ProtocolAdapter)
+            )
+            self.executor.compression = "none"
+            self.executor.max_pending_request_bytes = 1024 * 1024
+
+        def _check_wire(self, item: Any, result: Any) -> None:
+            from ferricstore.protocol_codec import encode_value
+
+            command = self.executor._build_protocol_command(
+                "FLOW.COMPLETE",
+                item.id,
+                item.lease_token,
+                "FENCING",
+                item.fencing_token,
+                "RESULT",
+                result,
+            )
+            if isinstance(command.payload, dict):
+                encode_value(command.payload)
+
+        def complete_jobs(self, jobs: Any, *, result: Any = None, **kw: Any) -> list[Any]:
+            for item in jobs:
+                self._check_wire(item, result)
+            return super().complete_jobs(jobs, result=result, **kw)
+
+        def complete_job_results(self, results: Any) -> Any:
+            for item, result in results:
+                self._check_wire(item, result)
+            return super().complete_job_results(results)
+
+        def apply_job_mutations(self, mutations: Any) -> Any:
+            for mutation in mutations:
+                if "result" in mutation.options:
+                    self._check_wire(mutation.job, mutation.options["result"])
+            return super().apply_job_mutations(mutations)
+
+    # Queue worker: one job returns NaN (raises local InvalidCommandError in protocol_codec).
+    q_server = _LocalEncodingServer(["a", "bad", "b"])
+    q_result = once(
+        kind,
+        lambda: queue_worker(kind, q_server),
+        lambda j: float("nan") if j.id == "bad" else "ok",
+    )
+    assert q_server.completed == {"a": "ok", "b": "ok"}
+    assert list(q_server.failed) == ["bad"]
+    assert "what the handler returned cannot be stored" in q_server.failed["bad"]
+    assert (q_result.completed, q_result.failed) == (2, 1)
+
+    # Workflow worker: same isolation for local InvalidCommandError.
+    w_server = _LocalEncodingServer(["a", "bad", "b"])
+    w_result = once(
+        kind,
+        lambda: workflow_worker(
+            kind,
+            w_server,
+            {"queued": lambda ctx: complete(result=float("nan") if ctx.id == "bad" else "ok")},
+        ),
+    )
+    assert w_server.completed == {"a": "ok", "b": "ok"}
+    assert list(w_server.failed) == ["bad"]
+    assert w_result.applied == 3
+
+    # Verify server InvalidCommandError (with raw payload) still raises.
+    server_err_server = Server(["a"])
+    server_err_server.refusals["a"] = InvalidCommandError(
+        "ERR syntax error", raw=[b"error", b"ERR syntax error"]
+    )
+    with pytest.raises(InvalidCommandError, match="ERR syntax error"):
+        once(kind, lambda: queue_worker(kind, server_err_server), lambda _j: "done")
+    assert FlowClient is not None and AsyncFlowClient is not None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_single_item_fallback_never_resends_already_succeeded_jobs(kind: str) -> None:
+    class _CountingServer(Server):
+        complete_job_results = None  # type: ignore[assignment]
+        apply_job_mutations = None  # type: ignore[assignment]
+
+        def __init__(self, *batches: Any) -> None:
+            super().__init__(*batches)
+            self.complete_calls: list[str] = []
+
+        def complete(self, id: str, *, result: Any = None, **kw: Any) -> bytes:
+            self.complete_calls.append(id)
+            if id in self.completed:
+                raise StaleLeaseError("ERR stale flow lease (duplicate completion!)")
+            self._store(result)
+            self.completed[id] = result
+            return b"OK"
+
+        def complete_jobs(self, jobs: Any, *, result: Any = None, **kwargs: Any) -> Any:
+            for item in jobs:
+                self.complete_calls.append(item.id)
+                if item.id in self.completed:
+                    raise StaleLeaseError("ERR stale flow lease (duplicate completion!)")
+            return super().complete_jobs(jobs, result=result, **kwargs)
+
+    # Queue worker single-item fallback (no complete_job_results on Server)
+    q_server = _CountingServer(["a", "bad", "b"])
+    q_result = once(
+        kind,
+        lambda: queue_worker(kind, q_server),
+        lambda j: object() if j.id == "bad" else f"done-{j.id}",
+    )
+    assert q_server.complete_calls == ["a", "bad", "b"]
+    assert q_server.completed == {"a": "done-a", "b": "done-b"}
+    assert list(q_server.failed) == ["bad"]
+    assert (q_result.completed, q_result.failed, q_result.lost) == (2, 1, 0)
+
+    # Workflow worker single-item fallback (no apply_job_mutations on Server)
+    w_server = _CountingServer(["a", "bad", "b"])
+    w_result = once(
+        kind,
+        lambda: workflow_worker(
+            kind,
+            w_server,
+            {
+                "queued": lambda ctx: complete(
+                    result=object() if ctx.id == "bad" else f"done-{ctx.id}"
+                )
+            },
+        ),
+    )
+    assert w_server.complete_calls == ["a", "bad", "b"]
+    assert w_server.completed == {"a": "done-a", "b": "done-b"}
+    assert list(w_server.failed) == ["bad"]
+    assert (w_result.applied, w_result.lost) == (3, 0)
+
+
+def test_worker_recovery_mark_works_on_frozen_and_slotted_exceptions() -> None:
+    from dataclasses import dataclass
+
+    from ferricstore.worker_recovery import (
+        _AFTER_STEP,
+        _mark,
+        from_handler,
+        is_after_step,
+        is_from_handler,
+        lost_the_server,
+    )
+
+    @dataclass(frozen=True)
+    class FrozenConnectionError(ConnectionError):
+        detail: str
+
+    @dataclass(frozen=True, slots=True)
+    class FrozenSlottedConnectionError(ConnectionError):
+        detail: str
+
+    for err in (FrozenConnectionError("x"), FrozenSlottedConnectionError("y")):
+        assert not is_from_handler(err)
+        assert lost_the_server(err)
+        from_handler(err)
+        assert is_from_handler(err)
+        assert not lost_the_server(err)
+
+    after_step_err = FrozenSlottedConnectionError("after")
+    _mark(after_step_err, _AFTER_STEP)
+    assert is_from_handler(after_step_err)
+    assert is_after_step(after_step_err)

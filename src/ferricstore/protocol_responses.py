@@ -885,6 +885,7 @@ def _decode_protocol_response(
             body,
             _STATUS.size,
             budget=DecodeBudget(collection_limit),
+            allow_duplicate_map_keys=status != _STATUS_OK,
         )
         if value_end != len(body):
             raise FerricStoreError("protocol response value has trailing bytes")

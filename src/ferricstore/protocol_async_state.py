@@ -660,6 +660,9 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._heartbeat_task = None
         self._queued_write_bytes = 0
         reset_hello_negotiation(self)
+        waiting_lanes = getattr(self, "_waiting_lanes", None)
+        if waiting_lanes is not None:
+            waiting_lanes.reset()
         retired_writers = getattr(self, "_retired_writers", None)
         if retired_writers is None:
             retired_writers = RetryableResourceSet(())

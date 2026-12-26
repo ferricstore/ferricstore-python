@@ -1526,7 +1526,7 @@ def test_public_http_adapters_saturate_overflowed_batch_deadlines(
     assert observed == [threading.TIMEOUT_MAX]
 
 
-def test_nonblocking_flow_claim_zero_keeps_the_implicit_http_deadline() -> None:
+def test_flow_claim_block_zero_disables_http_deadline_while_nonblocking_keeps_it() -> None:
     observed: list[float | None] = []
     adapter = HttpAdapter("https://proxy.example.com", timeout=0.02)
 
@@ -1560,10 +1560,110 @@ def test_nonblocking_flow_claim_zero_keeps_the_implicit_http_deadline() -> None:
             )
             is None
         )
+        assert (
+            adapter.execute_command(
+                "FLOW.CLAIM_DUE",
+                "jobs",
+                "WORKER",
+                "worker-1",
+                "LEASE_MS",
+                1_000,
+                "LIMIT",
+                1,
+            )
+            is None
+        )
     finally:
         adapter.close()
 
-    assert observed[0] is not None and observed[0] < 0.03
+    assert observed[0] is None
+    assert observed[1] is not None and observed[1] < 0.03
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("async_adapter", [False, True])
+def test_install_policy_over_http_structured_and_retention_forms(
+    compact: bool,
+    async_adapter: bool,
+) -> None:
+    from ferricstore import AsyncFlowClient, FlowClient, FlowStatePolicy
+
+    policy_response = {"type": "order", "generation": 1}
+
+    def responder(_envelope: dict[str, Any]) -> Response:
+        return (
+            200,
+            {
+                "encoding": "ferricstore-msgpack-v1" if compact else "ferricstore-json-v1",
+                "results": [{"status": "ok", "value": policy_response}],
+            },
+            {},
+        )
+
+    with proxy_server(responder) as (url, state):
+        if async_adapter:
+
+            async def run() -> None:
+                adapter = AsyncHttpAdapter(url, compact=compact)
+                client = AsyncFlowClient(adapter)
+                try:
+                    await client.install_policy(
+                        "order",
+                        indexed_attributes=["tenant", "country"],
+                        states={"queued": FlowStatePolicy(max_running=3)},
+                    )
+                    await client.install_policy(
+                        "order",
+                        indexed_attributes=["tenant", "country"],
+                        retention_ttl_ms=86_400_000,
+                        history_max_events=500,
+                        replace=True,
+                    )
+                finally:
+                    await adapter.close()
+
+            asyncio.run(run())
+        else:
+            adapter = HttpAdapter(url, compact=compact)
+            client = FlowClient(adapter)
+            try:
+                client.install_policy(
+                    "order",
+                    indexed_attributes=["tenant", "country"],
+                    states={"queued": FlowStatePolicy(max_running=3)},
+                )
+                client.install_policy(
+                    "order",
+                    indexed_attributes=["tenant", "country"],
+                    retention_ttl_ms=86_400_000,
+                    history_max_events=500,
+                    replace=True,
+                )
+            finally:
+                adapter.close()
+
+    assert len(state.requests) == 2
+
+    structured = _decode_wire(state.requests[0]["commands"][0])
+    assert structured["command"] == "FLOW.POLICY.SET"
+    assert structured["opcode"] == 0x021E
+    assert structured["payload"] == {
+        "type": "order",
+        "replace": False,
+        "indexed_attributes": ["tenant", "country"],
+        "states": {"queued": {"governance": {"limits": {"running": {"limit": 3}}}}},
+    }
+
+    text_fallback = _decode_wire(state.requests[1]["commands"][0])
+    assert text_fallback["command"] == "COMMAND_EXEC"
+    assert text_fallback["opcode"] == 0x0100
+    assert text_fallback["payload"]["command"] == "FLOW.POLICY.SET"
+    args = text_fallback["payload"]["args"]
+    assert all(isinstance(arg, (str, bytes)) for arg in args)
+    assert args[args.index("REPLACE") + 1] == "true"
+    assert args[args.index("INDEXED_ATTRIBUTES") + 1] == '["tenant", "country"]'
+    assert args[args.index("RETENTION_TTL_MS") + 1] == "86400000"
+    assert args[args.index("HISTORY_MAX_EVENTS") + 1] == "500"
 
 
 def test_async_blocking_command_uses_the_same_extended_deadline() -> None:

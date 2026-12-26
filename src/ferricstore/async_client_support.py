@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from ferricstore.async_client_state import _AsyncClientMixinBase
 from ferricstore.client_helpers import (
+    _append_claimed_items_args,
     _append_fenced_items_args,
     _append_read_options,
     _flow_record,
@@ -39,20 +40,7 @@ class _AsyncClientSupportMixin(_AsyncClientMixinBase):
         items: Sequence[ClaimedFlow | FencedItem],
         command: str,
     ) -> builtins.list[Any]:
-        mixed = partition_key is None
-        args.append("ITEMS")
-        for item in items:
-            if mixed:
-                if item.partition_key is None:
-                    raise ValueError(f"mixed {command} items require partition_key")
-                args.extend([item.id, item.partition_key, item.lease_token, item.fencing_token])
-            else:
-                if item.partition_key is not None and item.partition_key != partition_key:
-                    raise ValueError(
-                        f"{command} item partition_key does not match batch partition_key"
-                    )
-                args.extend([item.id, item.lease_token, item.fencing_token])
-        return args
+        return _append_claimed_items_args(args, partition_key, items, command)
 
     def _append_fenced_items(
         self,

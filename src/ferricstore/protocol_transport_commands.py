@@ -13,6 +13,7 @@ from ferricstore.protocol_compact_budget import transport_compact_encoding_polic
 from ferricstore.protocol_constants import (
     _FLAG_CUSTOM_PAYLOAD,
     _OP_FLOW_CLAIM_DUE,
+    _OP_PIPELINE,
     _SUPPORTED_SCHEMES,
     _TLS_SCHEMES,
     ProtocolCommand,
@@ -120,8 +121,16 @@ def compact_flow_many_for_adapter(
     pending_limit, compression = _transport_config(adapter)
     with transport_compact_encoding_policy(pending_limit, compression):
         if protocol_commands is None:
-            return builder(commands)
-        return builder(commands, protocol_commands=protocol_commands)
+            payloads = builder(commands)
+        else:
+            payloads = builder(commands, protocol_commands=protocol_commands)
+    if (
+        payloads is not None
+        and not getattr(adapter, "_compact_pipeline", True)
+        and any(opcode == _OP_PIPELINE for opcode, _payload, _count in payloads)
+    ):
+        return None
+    return payloads
 
 
 def build_topology_protocol_command(

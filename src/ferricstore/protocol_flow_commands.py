@@ -484,6 +484,8 @@ def _policy_needs_text(args: tuple[Any, ...]) -> bool:
 
 
 def _policy_text_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
+    if len(args) >= 2 and _command_token(args[-2]) == "REQUEST_CONTEXT":
+        return (*(_policy_text_arg(value) for value in args[:-2]), args[-2], args[-1])
     return tuple(_policy_text_arg(value) for value in args)
 
 

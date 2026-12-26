@@ -3456,3 +3456,153 @@ def test_async_protocol_bounds_total_pending_request_bytes() -> None:
         await adapter.close()
 
     asyncio.run(run())
+
+
+def test_async_first_lazy_batch_connects_before_choosing_compact_pipeline() -> None:
+    async def run() -> None:
+        adapter = AsyncProtocolAdapter(timeout=None, heartbeat_interval=None)
+        connected_calls = 0
+        captured: list[tuple[int, Any, int]] = []
+
+        async def fake_ensure_connected() -> None:
+            nonlocal connected_calls
+            connected_calls += 1
+            # Simulate HELLO with ferricstore2 (no compact pipeline support).
+            adapter._compact_pipeline = False
+
+        async def fake_request(
+            opcode: int,
+            lane_id: int,
+            payload: Any,
+            flags: int = 0,
+            **_kwargs: Any,
+        ) -> ProtocolResponse:
+            captured.append((opcode, payload, flags))
+            return ProtocolResponse(lane_id, opcode, 1, 0, 0, [[b"ok", b"OK"], [b"ok", b"OK"]])
+
+        adapter._ensure_connected = fake_ensure_connected  # type: ignore[method-assign]
+        adapter._request = fake_request  # type: ignore[method-assign]
+
+        result = await adapter.execute_batch([("SET", "k1", "v1"), ("SET", "k2", "v2")])
+        assert result == [b"OK", b"OK"]
+        assert connected_calls == 1
+        assert len(captured) == 1
+        opcode, payload, flags = captured[0]
+        assert opcode == protocol_module._OP_PIPELINE
+        assert flags == 0
+        assert isinstance(payload, dict)
+        await adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        [
+            (
+                "FLOW.STEP_CONTINUE",
+                "f1",
+                b"lease-1",
+                "running",
+                "next",
+                "FENCING",
+                1,
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+            (
+                "FLOW.STEP_CONTINUE",
+                "f2",
+                b"lease-2",
+                "running",
+                "next",
+                "FENCING",
+                2,
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+        ],
+        [
+            (
+                "FLOW.START_AND_CLAIM",
+                "f1",
+                "TYPE",
+                "order",
+                "INITIAL_STATE",
+                "queued",
+                "WORKER",
+                "w1",
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+            (
+                "FLOW.START_AND_CLAIM",
+                "f2",
+                "TYPE",
+                "order",
+                "INITIAL_STATE",
+                "queued",
+                "WORKER",
+                "w1",
+                "LEASE_MS",
+                30_000,
+                "NOW",
+                100,
+            ),
+        ],
+        [
+            ("FLOW.VALUE.PUT", b"v1", "NOW", 100),
+            ("FLOW.VALUE.PUT", b"v2", "NOW", 100),
+        ],
+    ],
+)
+def test_flow_many_pipeline_opcodes_respect_compact_pipeline_flag(
+    commands: list[tuple[Any, ...]],
+) -> None:
+    sync_adapter = object.__new__(ProtocolAdapter)
+    sync_adapter.compression = "none"
+    sync_adapter.max_pending_request_bytes = 1024 * 1024
+    sync_adapter._compact_pipeline = True
+    assert sync_adapter._compact_flow_many_payloads(commands, None) is not None
+
+    sync_adapter._compact_pipeline = False
+    assert sync_adapter._compact_flow_many_payloads(commands, None) is None
+
+    async_adapter = object.__new__(AsyncProtocolAdapter)
+    async_adapter.compression = "none"
+    async_adapter.max_pending_request_bytes = 1024 * 1024
+    async_adapter._compact_pipeline = False
+    assert async_adapter._compact_flow_many_payloads(commands, None) is None
+
+
+def test_sync_submit_pipeline_request_respects_compact_pipeline_false() -> None:
+    adapter = object.__new__(ProtocolAdapter)
+    adapter.compression = "none"
+    adapter.max_pending_request_bytes = 1024 * 1024
+    adapter._compact_pipeline = False
+    captured: dict[str, Any] = {}
+
+    def submit(
+        opcode: int,
+        lane_id: int,
+        payload: Any,
+        flags: int = 0,
+        **_kwargs: Any,
+    ) -> tuple[int, Future[ProtocolResponse]]:
+        captured.update(opcode=opcode, payload=payload, flags=flags)
+        fut: Future[ProtocolResponse] = Future()
+        fut.set_result(ProtocolResponse(lane_id, opcode, 1, 0, 0, [[b"ok", b"OK"]]))
+        return 1, fut
+
+    adapter._submit_request = submit  # type: ignore[method-assign]
+    built = [adapter._build_protocol_command("SET", "k", "v")]
+    adapter._submit_pipeline_request(built, raw_commands=None, compact=True)
+    assert captured["flags"] == 0
+    assert isinstance(captured["payload"], dict)

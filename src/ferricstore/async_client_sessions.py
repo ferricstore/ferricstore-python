@@ -531,6 +531,8 @@ class AsyncTransactionSession:
             try:
                 await self.discard()
             except BaseException as cleanup:
+                if exc is None:
+                    raise
                 raise_primary_with_cleanup(exc, tb, cleanup)
 
     async def execute(self) -> Any:

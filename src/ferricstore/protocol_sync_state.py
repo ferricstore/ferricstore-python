@@ -651,6 +651,9 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
             self._sock = None
             self._connection_ready = False
         reset_hello_negotiation(self)
+        waiting_lanes = getattr(self, "_waiting_lanes", None)
+        if waiting_lanes is not None:
+            waiting_lanes.reset()
         retired_sockets = getattr(self, "_retired_sockets", None)
         if retired_sockets is None:
             retired_sockets = RetryableResourceSet(())

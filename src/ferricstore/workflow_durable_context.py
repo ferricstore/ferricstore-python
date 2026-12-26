@@ -55,9 +55,13 @@ class SyncDurableWorkflowContextMixin:
     state_name: str
     _applied_step: AppliedWorkflowStep | None
 
-    def _lease_ms(self) -> int:
+    def _lease_ms(self, target_state: str | None = None) -> int:
         """Tell how long the worker holds this Flow, which is what it renews with."""
         raise NotImplementedError
+
+    def _update_active_lease_ms(self, lease_ms: int) -> None:
+        """Keep the new active lease length and tell the lease keeper."""
+        return None
 
     def advance(
         self,
@@ -113,13 +117,14 @@ class SyncDurableWorkflowContextMixin:
         """
 
         self._raise_if_uncertain()
+        resolved_lease_ms = self._lease_ms(to_state) if lease_ms is None else lease_ms
         try:
             refreshed = cast(
                 ClaimedFlow,
                 self.client.advance(
                     self.job,
                     to_state=to_state,
-                    lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
+                    lease_ms=resolved_lease_ms,
                     now_ms=now_ms,
                 ),
             )
@@ -127,6 +132,7 @@ class SyncDurableWorkflowContextMixin:
             self._record_uncertain_step(exc.original)
             raise exc.original from exc
         self._record_applied_step(refreshed)
+        self._update_active_lease_ms(resolved_lease_ms)
         return refreshed
 
     def step(
@@ -189,19 +195,30 @@ class SyncDurableWorkflowContextMixin:
 
         self._raise_if_uncertain()
         previous = self.job
+        resolved_lease_ms = self._lease_ms(to_state) if lease_ms is None else lease_ms
+        if callable(run):
+
+            def run_with_lease() -> Any:
+                self._update_active_lease_ms(resolved_lease_ms)
+                return run()
+
+            step_run: Callable[[], Any] = run_with_lease
+        else:
+            step_run = run
         try:
             refreshed, result = self.client.step(
                 previous,
                 name=name,
-                run=run,
+                run=step_run,
                 to_state=to_state,
-                lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
+                lease_ms=resolved_lease_ms,
                 now_ms=now_ms,
             )
         except DurableStepOutcomeUnknownError as exc:
             self._record_uncertain_step(exc.original)
             raise exc.original from exc
         self._record_step_result(previous, refreshed, result)
+        self._update_active_lease_ms(resolved_lease_ms)
         return result
 
     def wait_for_children(
@@ -348,9 +365,13 @@ class AsyncDurableWorkflowContextMixin:
     state_name: str
     _applied_step: AppliedWorkflowStep | None
 
-    def _lease_ms(self) -> int:
+    def _lease_ms(self, target_state: str | None = None) -> int:
         """Tell how long the worker holds this Flow, which is what it renews with."""
         raise NotImplementedError
+
+    def _update_active_lease_ms(self, lease_ms: int) -> None:
+        """Keep the new active lease length and tell the lease keeper."""
+        return None
 
     async def advance(
         self,
@@ -406,13 +427,14 @@ class AsyncDurableWorkflowContextMixin:
         """
 
         self._raise_if_uncertain()
+        resolved_lease_ms = self._lease_ms(to_state) if lease_ms is None else lease_ms
         try:
             refreshed = cast(
                 ClaimedFlow,
                 await self.client.advance(
                     self.job,
                     to_state=to_state,
-                    lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
+                    lease_ms=resolved_lease_ms,
                     now_ms=now_ms,
                 ),
             )
@@ -420,6 +442,7 @@ class AsyncDurableWorkflowContextMixin:
             self._record_uncertain_step(exc.original)
             raise exc.original from exc
         self._record_applied_step(refreshed)
+        self._update_active_lease_ms(resolved_lease_ms)
         return refreshed
 
     async def step(
@@ -482,19 +505,30 @@ class AsyncDurableWorkflowContextMixin:
 
         self._raise_if_uncertain()
         previous = self.job
+        resolved_lease_ms = self._lease_ms(to_state) if lease_ms is None else lease_ms
+        if callable(run):
+
+            def run_with_lease() -> Any:
+                self._update_active_lease_ms(resolved_lease_ms)
+                return run()
+
+            step_run: Callable[[], Any] = run_with_lease
+        else:
+            step_run = run
         try:
             refreshed, result = await self.client.step(
                 previous,
                 name=name,
-                run=run,
+                run=step_run,
                 to_state=to_state,
-                lease_ms=self._lease_ms() if lease_ms is None else lease_ms,
+                lease_ms=resolved_lease_ms,
                 now_ms=now_ms,
             )
         except DurableStepOutcomeUnknownError as exc:
             self._record_uncertain_step(exc.original)
             raise exc.original from exc
         self._record_step_result(previous, refreshed, result)
+        self._update_active_lease_ms(resolved_lease_ms)
         return result
 
     async def wait_for_children(

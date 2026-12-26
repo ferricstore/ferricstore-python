@@ -662,15 +662,17 @@ class WorkflowFlowCommands:
             >>> held.state
             'running'
         """
-        if id is None:
-            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
-        return self.client.extend_lease(
+        used_lease_ms = kwargs.setdefault("lease_ms", self._ctx._lease_ms()) if id is None else None
+        record = self.client.extend_lease(
             self._ctx.id if id is None else id,
             self._ctx.lease_token if lease_token is None else lease_token,
             fencing_token=self._ctx.fencing_token if fencing_token is None else fencing_token,
             partition_key=self._partition(partition_key),
             **kwargs,
         )
+        if id is None and type(used_lease_ms) is int:
+            self._ctx._update_active_lease_ms(used_lease_ms)
+        return record
 
     def transition(
         self,
@@ -768,7 +770,7 @@ class WorkflowFlowCommands:
             True
         """
         if id is None:
-            kwargs.setdefault("lease_ms", self._ctx._lease_ms())
+            kwargs.setdefault("lease_ms", self._ctx._lease_ms(to_state))
         return self.client.step_continue(
             self._ctx.id if id is None else id,
             lease_token=self._ctx.lease_token if lease_token is None else lease_token,
@@ -1778,6 +1780,8 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         self.state_name = state_name
         # The worker renews with this state's lease, also after a step to another.
         self._held_in = state_name
+        self._active_lease_ms: int | None = None
+        self._lease_listener: Callable[[int], None] | None = None
         self.flow = WorkflowFlowCommands(self)
         self._applied_step: AppliedWorkflowStep | None = None
         self._governance_attributes: dict[str, Any] = {}
@@ -1908,10 +1912,22 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         fetched = self.client.value_mget(refs, max_bytes=self._value_max_bytes())
         return dict(zip(found, fetched, strict=True))
 
-    def _lease_ms(self) -> int:
+    def _lease_ms(self, target_state: str | None = None) -> int:
+        if target_state is not None:
+            target_config = self.workflow._states.get(target_state)
+            if target_config is not None and target_config.lease_ms is not None:
+                return target_config.lease_ms
+        if self._active_lease_ms is not None:
+            return self._active_lease_ms
         if self._held_in in self.workflow._states:
             return self.workflow.lease_ms(self._held_in)
         return 30_000
+
+    def _update_active_lease_ms(self, lease_ms: int) -> None:
+        if type(lease_ms) is int and lease_ms > 0:
+            self._active_lease_ms = lease_ms
+            if self._lease_listener is not None:
+                self._lease_listener(lease_ms)
 
     def _value_max_bytes(self) -> int | None:
         config = self.workflow._states.get(self.state_name)

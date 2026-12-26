@@ -6,6 +6,31 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Fixed fused `FLOW.COMPLETE_AND_CLAIM` (`0x025C`), unfused sequential batch
+  fallbacks, and multi-shard 1-item topology batch refusals (sync and async) so
+  `error.results` and `error.claimed` are always populated, partial completion
+  failures are never swallowed when claiming hits a running limit, and `wait_s`
+  is forwarded for blocking claims and native `_OP_PIPELINE` batches.
+- Fixed `install_policy` over HTTP (`HttpAdapter` and `AsyncHttpAdapter`) by
+  encoding `FLOW.POLICY.SET` through the structured native descriptor (`0x021E`)
+  and preserving text-normalized arguments on the `COMMAND_EXEC` fallback for
+  type-level retention options.
+- Fixed `WaitingLanes` unbounded heap growth over long-lived connections,
+  prevented premature lane reuse when a sync submitted request times out while
+  the server is still blocked, and reset waiting lanes on disconnect/reconnect.
+- Fixed `FLOW.CLAIM_DUE ... BLOCK 0` wait calculation so it returns `math.inf`
+  matching the SDK contract and server semantics.
+- Fixed `TransactionSession.__exit__` and `AsyncTransactionSession.__aexit__`
+  crashing with `AttributeError` when `discard()` fails on normal exit with
+  `multi=False`.
+- Fixed lazy `AsyncProtocolAdapter` first batch negotiation and gated compact
+  `_OP_PIPELINE` emission (`FLOW.STEP_CONTINUE`, `FLOW.START_AND_CLAIM`,
+  `FLOW.VALUE.PUT`, and `_submit_pipeline_request`) on `_compact_pipeline`.
+- Fixed worker lease renewal, refusal draining, local encoding error isolation,
+  crashed-flow routing, async `FencedItem` validation parity, scoped duplicate
+  map key tolerance on non-OK error frames, `__slots__`/frozen exception origin
+  marking, and omitted-payload hydration when `payload_size` is missing.
+
 ## 0.21.0 - 2026-12-26
 
 - Fixed workflow workers that ran the handler of the wrong state after a crash,

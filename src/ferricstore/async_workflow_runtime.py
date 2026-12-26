@@ -86,7 +86,12 @@ from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
 from ferricstore.worker_recovery import ServerPauses, Settlement
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
-from ferricstore.workflow_routing import put_back_async, route_jobs, stamp_jobs
+from ferricstore.workflow_routing import (
+    put_back_async,
+    release_unhandled_async,
+    route_jobs,
+    stamp_jobs,
+)
 from ferricstore.workflow_types import (
     Complete,
     Fail,
@@ -767,8 +772,12 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         stamp_jobs(jobs, self.type, asked)
         self._set_current_phase("handle")
         routed = route_jobs(jobs, asked, self.handlers.__contains__)
-        released = await put_back_async(self.client, routed.elsewhere)
         batches = self._drain.hold_states(routed.here)
+        try:
+            released = await put_back_async(self.client, routed.elsewhere)
+        except BaseException:
+            await release_unhandled_async(self.client, batches)
+            raise
         handled = await handle_held_batches(self, self._drain, batches, self.type)
         return self._merge(
             handled,

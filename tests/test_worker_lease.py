@@ -110,7 +110,16 @@ def test_a_workflow_worker_renews_with_the_lease_of_the_state(kind: str) -> None
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_workflow_worker_can_leave_renewal_to_the_handler(kind: str) -> None:
     server = Server(["a"])
-    handlers = {"queued": lambda ctx: time.sleep(0.05)}
+
+    async def slow_async(ctx: Any) -> Any:
+        await asyncio.sleep(0.05)
+        return complete()
+
+    def slow_sync(ctx: Any) -> Any:
+        time.sleep(0.05)
+        return complete()
+
+    handlers = {"queued": slow_async if kind == "async" else slow_sync}
     once(
         kind,
         lambda: workflow_worker(kind, server, handlers, lease_ms=30, lease_renewal=False),
@@ -248,5 +257,277 @@ def test_the_config_reaches_every_worker() -> None:
         assert (built.lease_ms, built.lease_renewal) == (7_000, False)
         flow = AsyncWorkflowClient(client, worker_config=config).workflow(type="t")  # type: ignore[arg-type]
         assert (flow.lease_ms, flow.lease_renewal) == (7_000, False)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_shorter_explicit_lease_in_advance_and_extend_lease_wakes_keeper(kind: str) -> None:
+    from ferricstore import FlowWorkflow
+    from ferricstore.async_worker import AsyncWorkflow
+
+    class _StepServer(Server):
+        def extend_lease(
+            self,
+            id: str,
+            lease_token: bytes,
+            *,
+            lease_ms: int,
+            **kwargs: Any,
+        ) -> Any:
+            return super().extend_lease(id, lease_token=lease_token, lease_ms=lease_ms, **kwargs)
+
+        def advance(
+            self, job: ClaimedFlow, *, to_state: str, lease_ms: int = 30_000, **_kw: Any
+        ) -> ClaimedFlow:
+            return ClaimedFlow(
+                id=job.id,
+                partition_key=job.partition_key,
+                lease_token=f"{job.id}:adv".encode(),
+                fencing_token=job.fencing_token + 1,
+                type=job.type,
+                run_state=to_state,
+            )
+
+        def step(
+            self,
+            job: ClaimedFlow,
+            *,
+            name: str,
+            run: Any,
+            to_state: str,
+            lease_ms: int = 30_000,
+            **_kw: Any,
+        ) -> tuple[ClaimedFlow, Any]:
+            self.extend_lease(
+                job.id,
+                lease_token=job.lease_token,
+                fencing_token=job.fencing_token,
+                lease_ms=lease_ms,
+                partition_key=job.partition_key,
+            )
+            value = run()
+            return self.advance(job, to_state=to_state, lease_ms=lease_ms), value
+
+    class _AsyncStepServer(AsyncServer):
+        async def advance(self, job: ClaimedFlow, **kw: Any) -> ClaimedFlow:
+            return self._server.advance(job, **kw)  # type: ignore[attr-defined,no-any-return]
+
+        async def step(self, job: ClaimedFlow, **kw: Any) -> tuple[ClaimedFlow, Any]:
+            self._server.extend_lease(
+                job.id,
+                lease_token=job.lease_token,
+                fencing_token=job.fencing_token,
+                lease_ms=kw.get("lease_ms", 30_000),
+                partition_key=job.partition_key,
+            )
+            val = kw["run"]()
+            if asyncio.iscoroutine(val):
+                val = await val
+            return self._server.advance(job, to_state=kw["to_state"], lease_ms=kw["lease_ms"]), val  # type: ignore[attr-defined]
+
+    # Long initial lease (60_000 ms), then ctx.advance(..., lease_ms=60) shortens it -> keeper
+    # immediately wakes and renews at 60 ms!
+    server = _StepServer(["a"])
+    if kind == "sync":
+        wf = FlowWorkflow(server, type="t", initial_state="slow")  # type: ignore[arg-type]
+
+        @wf.state("slow", lease_ms=60_000, claim_record=False, claim_payload=False)
+        def slow(ctx: Any) -> Any:
+            ctx.advance(to_state="fast", lease_ms=60)
+            time.sleep(0.08)
+            return complete()
+
+        worker = wf.worker()
+        try:
+            worker.run_once()
+        finally:
+            worker.close()
+    else:
+
+        async def run_async() -> None:
+            wf = AsyncWorkflow(
+                _AsyncStepServer(server),
+                type="t",
+                states=["slow"],
+                initial_state="slow",
+                lease_ms=60_000,
+                idle_sleep_s=0.001,
+            )
+
+            @wf.state("slow", exception_policy="raise")
+            async def slow_async(ctx: Any) -> Any:
+                await ctx.advance(to_state="fast", lease_ms=60)
+                await asyncio.sleep(0.08)
+                return complete()
+
+            try:
+                await wf.run_once()
+            finally:
+                await wf.close()
+
+        asyncio.run(run_async())
+
+    assert any(entry == ("a", b"a:adv", 60) for entry in server.renewed)
+
+    # Also test target state's own configured lease_ms in sync FlowWorkflow with ctx.step().
+    if kind == "sync":
+        target_server = _StepServer(["b"])
+        wf2 = FlowWorkflow(target_server, type="t", initial_state="slow")  # type: ignore[arg-type]
+
+        @wf2.state("slow", lease_ms=60_000, claim_record=False, claim_payload=False)
+        def slow_to_target(ctx: Any) -> Any:
+            ctx.step(name="work", run=lambda: time.sleep(0.08), to_state="fast")
+            time.sleep(0.08)
+            return complete()
+
+        @wf2.state("fast", lease_ms=60, claim_record=False, claim_payload=False)
+        def fast_state(ctx: Any) -> Any:
+            return complete()
+
+        worker2 = wf2.worker()
+        try:
+            worker2.run_once()
+        finally:
+            worker2.close()
+        assert any(entry == ("b", b"b:adv", 60) for entry in target_server.renewed)
+
+    # Explicit longer lease_ms in ctx.advance and shorter lease_ms in ctx.flow.extend_lease.
+    longer_server = _StepServer(["c"])
+    if kind == "sync":
+        wf_long = FlowWorkflow(longer_server, type="t", initial_state="fast")  # type: ignore[arg-type]
+
+        @wf_long.state("fast", lease_ms=60, claim_record=False, claim_payload=False)
+        def fast_to_long(ctx: Any) -> Any:
+            ctx.advance(to_state="long", lease_ms=60_000)
+            time.sleep(0.06)
+            ctx.flow.extend_lease(lease_ms=60)
+            time.sleep(0.08)
+            return complete()
+
+        w_long = wf_long.worker()
+        try:
+            w_long.run_once()
+        finally:
+            w_long.close()
+    else:
+
+        async def run_long_async() -> None:
+            wf_long = AsyncWorkflow(
+                _AsyncStepServer(longer_server),
+                type="t",
+                states=["fast"],
+                initial_state="fast",
+                lease_ms=60,
+                idle_sleep_s=0.001,
+            )
+
+            @wf_long.state("fast", exception_policy="raise")
+            async def fast_to_long_async(ctx: Any) -> Any:
+                await ctx.advance(to_state="long", lease_ms=60_000)
+                await asyncio.sleep(0.06)
+                await ctx.flow.extend_lease(lease_ms=60)
+                await asyncio.sleep(0.08)
+                return complete()
+
+            try:
+                await wf_long.run_once()
+            finally:
+                await wf_long.close()
+
+        asyncio.run(run_long_async())
+
+    # After extend_lease(lease_ms=60), both the call and the keeper renewed the advanced lease
+    # at 60 ms (>= 2 entries).
+    assert longer_server.renewed.count(("c", b"c:adv", 60)) >= 2
+    # During the 60s advance window before extend_lease(60), it did not renew at the old 60ms rate
+    # with the old pre-advance token.
+    assert not any(token == b"c" for _id, token, _ms in longer_server.renewed)
+
+
+def test_lease_keeper_exits_promptly_on_empty_and_clears_thread_on_error() -> None:
+    server = Server()
+    drain = WorkerDrain()
+    keeper = LeaseKeeper(server, drain, lambda _state: 60_000)
+    drain.keeper = keeper
+
+    # Even with a 60s lease, settling wakes _look_again so the thread exits promptly.
+    held = drain.hold([job("a")])
+    thread = keeper._thread
+    assert thread is not None and thread.is_alive()
+    started = time.monotonic()
+    held.settle()
+    wait_for(lambda: keeper._thread is None and not thread.is_alive())
+    assert time.monotonic() - started < 1.0
+
+    # close() joins cleanly even if an in-flight renewal is running.
+    entered = threading.Event()
+    release_renew = threading.Event()
+
+    def slow_extend(*_args: Any, **_kwargs: Any) -> bytes:
+        entered.set()
+        release_renew.wait(2.0)
+        return b"OK"
+
+    server.extend_lease = slow_extend  # type: ignore[method-assign]
+    keeper2 = LeaseKeeper(server, drain, lambda _state: 30)
+    drain.keeper = keeper2
+    held2 = drain.hold([job("b")])
+    assert entered.wait(2.0)
+    closer = threading.Thread(target=keeper2.close)
+    closer.start()
+    time.sleep(0.02)
+    assert closer.is_alive()
+    release_renew.set()
+    closer.join(timeout=2.0)
+    assert not closer.is_alive()
+    assert keeper2._thread is None
+    held2.settle()
+
+
+def test_async_worker_cancel_clears_prefetched_jobs_and_restart_stops_old_keepers() -> None:
+    from ferricstore.async_worker import AsyncQueueFlow
+    from ferricstore.worker_lease import AsyncLeaseKeeper
+
+    async def scenario() -> None:
+        # 1. External cancellation of _run_loop settles _prefetched_jobs so renewal stops.
+        server = Server(["a"])
+        worker = queue_worker("async", server, lease_ms=60)
+        prefetched = worker._drain.hold([job("prefetched")])
+        worker._prefetched_jobs = prefetched
+        gate = asyncio.Event()
+
+        async def blocking_handler(_job: Any) -> str:
+            gate.set()
+            await asyncio.sleep(10)
+            return "done"
+
+        task = worker.start(blocking_handler)
+        await asyncio.wait_for(gate.wait(), timeout=2.0)
+        # Re-populate _prefetched_jobs as if fused prefetch happened before cancellation.
+        worker._prefetched_jobs = worker._drain.hold([job("orphan")])
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert worker._prefetched_jobs == []
+        assert worker._drain.batches() == []
+        await worker.close()
+
+        # 2. AsyncQueueFlow.start() restart stops old workers' keepers.
+        server2 = Server(["a"])
+        flow = AsyncQueueFlow(AsyncServer(server2), type="t", lease_ms=60, idle_sleep_s=0.001)
+        server2.out_of_claims = flow.stop
+        flow.start(lambda _job: "done")
+        first_workers = list(flow._workers)
+        await flow.join()
+        server2.claims.append(["b"])
+        flow.start(lambda _job: "done")
+        for old_worker in first_workers:
+            keeper = old_worker._drain.keeper
+            assert isinstance(keeper, AsyncLeaseKeeper)
+            assert keeper._closed is True
+            assert keeper._timer is None
+        await flow.join()
+        await flow.close()
 
     asyncio.run(scenario())

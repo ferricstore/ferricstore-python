@@ -857,11 +857,11 @@ class AsyncProtocolAdapter(
             async with self._write_lock:
                 payload, flags = compact_preferred_claim_request(self, opcode, payload, flags)
                 request_id = self._next_request_id()
+                self._reserve_pending_request(request_id)
                 lane_id, give_back = select_lane(
                     self, lane_id, exact_lane=exact_lane, wait_s=wait_s
                 )
                 future = loop.create_future()
-                self._reserve_pending_request(request_id)
                 self._pending[request_id] = future
                 _response_identity_map(self)[request_id] = ResponseIdentity(
                     lane_id=lane_id,
@@ -931,7 +931,13 @@ class AsyncProtocolAdapter(
                     client_trace.update(trace)
             return await future
         finally:
-            if give_back is not None and future is not None and not future.cancelled():
+            if (
+                give_back is not None
+                and future is not None
+                and future.done()
+                and not future.cancelled()
+                and future.exception() is None
+            ):
                 give_back()
             if request_id is not None:
                 self._pending.pop(request_id, None)

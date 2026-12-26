@@ -2914,3 +2914,28 @@ def test_async_admin_flow_wrappers_build_readable_commands_and_normalize_respons
         )
 
     run(main())
+
+
+def test_async_claimed_items_validates_lease_and_fencing_parity_with_sync() -> None:
+    async def main() -> None:
+        executor = FakeAsyncExecutor()
+        client = AsyncFlowClient(executor)
+
+        with pytest.raises(ValueError, match="lease_token"):
+            await client.complete_many(
+                "tenant-a",
+                [FencedItem(id="f1", lease_token=None, fencing_token=1)],
+            )
+        with pytest.raises(ValueError, match="lease_token"):
+            await client.complete_many(
+                "tenant-a",
+                [FencedItem(id="f1", lease_token=b"", fencing_token=1)],
+            )
+        with pytest.raises(ValueError, match="fencing_token"):
+            await client.complete_many(
+                "tenant-a",
+                [FencedItem(id="f1", lease_token=b"lease-1", fencing_token=-1)],
+            )
+        assert executor.calls == []
+
+    run(main())

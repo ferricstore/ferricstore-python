@@ -61,7 +61,7 @@ from ferricstore.protocol_responses import (
 from ferricstore.protocol_retry import request_may_mutate, request_outcome_error
 from ferricstore.protocol_sync_state import _SyncProtocolStateMixin
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
-from ferricstore.protocol_waiting_lanes import select_lane
+from ferricstore.protocol_waiting_lanes import release_lane_on_response, select_lane
 
 
 class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
@@ -482,8 +482,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
             request_id = self._next_request_id()
             lane_id, give_back = select_lane(self, lane_id, exact_lane=exact_lane, wait_s=wait_s)
             future: Future[ProtocolResponse] = Future()
-            if give_back is not None:
-                future.add_done_callback(lambda _future: give_back())
+            release_lane_on_response(future, give_back)
             if expected_collection_items is None:
                 expected_collection_items = _expected_payload_collection_items(opcode, payload)
             client_trace: dict[str, Any] | None = None

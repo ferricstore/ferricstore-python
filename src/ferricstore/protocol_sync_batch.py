@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from ferricstore.batch_core import batch_results, require_batch_items
 from ferricstore.command_waits import timeout_with_wait
-from ferricstore.errors import FerricStoreError
+from ferricstore.errors import FerricStoreError, RequestOutcomeUnknownError
 from ferricstore.lifecycle_core import (
     DeferredCallbackFuture,
     raise_primary_with_cleanup,
@@ -61,7 +61,7 @@ from ferricstore.protocol_response_values import _batch_answers, _flow_many_grou
 from ferricstore.protocol_responses import _ok_scalar, _pipeline_pair_list
 from ferricstore.protocol_retry import request_may_mutate
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
-from ferricstore.protocol_waiting_lanes import select_lane
+from ferricstore.protocol_waiting_lanes import release_lane_on_response, select_lane
 
 
 class SyncProtocolBatchHost(Protocol):
@@ -195,6 +195,7 @@ class SyncProtocolBatchHost(Protocol):
         expected_count: int,
         *,
         routed_lane: int | None = None,
+        wait_s: float = 0.0,
     ) -> Future[ProtocolResponse]: ...
 
     def _pipeline_item_futures(
@@ -210,6 +211,7 @@ class SyncProtocolBatchHost(Protocol):
         raw_commands: list[tuple[Any, ...]] | None = None,
         compact: bool = True,
         routed_lane: int | None = None,
+        wait_s: float = 0.0,
     ) -> list[Future[Any]]: ...
 
     def _build_compact_raw_pipeline(
@@ -505,6 +507,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             if prepared_commands is not None
             else None
         )
+        batch_wait_s = _batch_wait_s(commands, prepared_commands)
         compact_payload = self._build_compact_raw_pipeline(
             commands,
             values_only=True,
@@ -515,6 +518,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                 compact_payload,
                 len(commands),
                 routed_lane=routed_lane,
+                wait_s=batch_wait_s,
             )
             self._complete_batch_future(response_future, len(commands), future)
             return future
@@ -553,6 +557,11 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                 nonlocal remaining
                 try:
                     value = item_future.result()
+                except FerricStoreError as exc:
+                    if isinstance(exc, RequestOutcomeUnknownError):
+                        try_set_future_exception(future, exc)
+                        return
+                    value = exc
                 except Exception as exc:
                     try_set_future_exception(future, exc)
                     return
@@ -563,7 +572,12 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
                     results[index] = value
                     remaining -= 1
                     if remaining == 0:
-                        try_set_future_result(future, results)
+                        try:
+                            resolved = batch_results(results)
+                        except Exception as exc:
+                            try_set_future_exception(future, exc)
+                        else:
+                            try_set_future_result(future, resolved)
 
             for index, item in enumerate(item_futures):
                 item.add_done_callback(partial(complete_items, index))
@@ -574,6 +588,7 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             compact=False,
             values_only=True,
             routed_lane=routed_lane,
+            wait_s=batch_wait_s,
         )
         self._complete_batch_future(response_future, len(protocol_commands), future)
         return future
@@ -684,14 +699,25 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         _expected_count: int,
         *,
         routed_lane: int | None = None,
+        wait_s: float = 0.0,
     ) -> Future[ProtocolResponse]:
         submit = self._submit_request if routed_lane is None else self._submit_request_on_lane
-        _request_id, response_future = submit(
-            _OP_PIPELINE,
-            1 if routed_lane is None else routed_lane,
-            payload,
-            _FLAG_CUSTOM_PAYLOAD,
-        )
+        lane = 1 if routed_lane is None else routed_lane
+        if wait_s:
+            _request_id, response_future = submit(
+                _OP_PIPELINE,
+                lane,
+                payload,
+                _FLAG_CUSTOM_PAYLOAD,
+                wait_s=wait_s,
+            )
+        else:
+            _request_id, response_future = submit(
+                _OP_PIPELINE,
+                lane,
+                payload,
+                _FLAG_CUSTOM_PAYLOAD,
+            )
         return response_future
 
     def _submit_pipeline(
@@ -701,12 +727,14 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         raw_commands: list[tuple[Any, ...]] | None = None,
         compact: bool = True,
         routed_lane: int | None = None,
+        wait_s: float = 0.0,
     ) -> list[Future[Any]]:
         response_future = self._submit_pipeline_request(
             commands,
             raw_commands=raw_commands,
             compact=compact,
             routed_lane=routed_lane,
+            wait_s=wait_s,
         )
         return self._pipeline_item_futures(response_future, len(commands))
 
@@ -751,8 +779,9 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         compact: bool = True,
         values_only: bool = False,
         routed_lane: int | None = None,
+        wait_s: float = 0.0,
     ) -> Future[ProtocolResponse]:
-        if not compact:
+        if not compact or not getattr(self, "_compact_pipeline", True):
             compact_payload = None
         elif raw_commands is not None:
             compact_payload = self._build_compact_raw_pipeline(
@@ -779,12 +808,22 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             payload = {"atomicity": "none", "commands": pipeline_commands, "return": "compact"}
 
         submit = self._submit_request if routed_lane is None else self._submit_request_on_lane
-        _request_id, response_future = submit(
-            _OP_PIPELINE,
-            1 if routed_lane is None else routed_lane,
-            payload,
-            flags,
-        )
+        lane = 1 if routed_lane is None else routed_lane
+        if wait_s:
+            _request_id, response_future = submit(
+                _OP_PIPELINE,
+                lane,
+                payload,
+                flags,
+                wait_s=wait_s,
+            )
+        else:
+            _request_id, response_future = submit(
+                _OP_PIPELINE,
+                lane,
+                payload,
+                flags,
+            )
         return response_future
 
     def _value_future(self, response_future: Future[ProtocolResponse]) -> Future[Any]:
@@ -927,23 +966,38 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             else None
         )
         fast_flow = _try_execute_fast_flow_pipeline(
-            self, request, lane_id, commands, protocol_commands
+            self,
+            request,
+            lane_id,
+            commands,
+            protocol_commands,
+            prepared_commands=prepared_commands,
         )
         if fast_flow is not None:
             return fast_flow
 
+        batch_wait_s = _batch_wait_s(commands, prepared_commands)
         compact_payload = self._build_compact_raw_pipeline(
             commands,
             values_only=True,
             protocol_commands=protocol_commands,
         )
         if compact_payload is not None:
-            response = request(
-                _OP_PIPELINE,
-                lane_id,
-                compact_payload,
-                _FLAG_CUSTOM_PAYLOAD,
-            )
+            if batch_wait_s:
+                response = request(
+                    _OP_PIPELINE,
+                    lane_id,
+                    compact_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                    wait_s=batch_wait_s,
+                )
+            else:
+                response = request(
+                    _OP_PIPELINE,
+                    lane_id,
+                    compact_payload,
+                    _FLAG_CUSTOM_PAYLOAD,
+                )
             values = require_batch_items(
                 self._response_value(response),
                 len(commands),
@@ -956,35 +1010,14 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         if protocol_commands is None:
             protocol_commands = [self._build_protocol_command(*command) for command in commands]
         if not _pipeline_frame_supported(protocol_commands):
-            if routed_lane is None:
-                return [self.execute_command(*command) for command in commands]
-            values = []
-            for index, (raw_command, command) in enumerate(
-                zip(commands, protocol_commands, strict=True)
-            ):
-                command_lane = command.lane_id if routed_lane is None else routed_lane
-                wait_s = (
-                    prepared_commands[index].wait_s
-                    if prepared_commands is not None
-                    else _command_wait_s(raw_command)
-                )
-                if wait_s:
-                    response = request(
-                        command.opcode,
-                        command_lane,
-                        command.payload,
-                        command.flags,
-                        wait_s=wait_s,
-                    )
-                else:
-                    response = request(
-                        command.opcode,
-                        command_lane,
-                        command.payload,
-                        command.flags,
-                    )
-                values.append(self._response_value(response))
-            return values
+            return _execute_batch_sequential(
+                self,
+                request,
+                commands,
+                protocol_commands,
+                routed_lane=routed_lane,
+                prepared_commands=prepared_commands,
+            )
 
         batch_commands = [
             {
@@ -995,11 +1028,11 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
             }
             for idx, command in enumerate(protocol_commands)
         ]
-        response = request(
-            _OP_PIPELINE,
-            lane_id,
-            {"atomicity": "none", "commands": batch_commands, "return": "compact"},
-        )
+        pipeline_body = {"atomicity": "none", "commands": batch_commands, "return": "compact"}
+        if batch_wait_s:
+            response = request(_OP_PIPELINE, lane_id, pipeline_body, wait_s=batch_wait_s)
+        else:
+            response = request(_OP_PIPELINE, lane_id, pipeline_body)
 
         values = require_batch_items(
             self._response_value(response),
@@ -1010,14 +1043,88 @@ class SyncProtocolBatchMixin(_SyncProtocolBatchBase):
         return batch_results(_batch_answers(values, self._batch_item_value))
 
 
+def _batch_wait_s(
+    commands: list[tuple[Any, ...]],
+    prepared_commands: list[PreparedCommand] | None = None,
+) -> float:
+    if prepared_commands is not None and len(prepared_commands) == len(commands):
+        return sum(prepared.wait_s for prepared in prepared_commands)
+    return sum(_command_wait_s(command) for command in commands)
+
+
+def _execute_batch_sequential(
+    host: Any,
+    request: Callable[..., ProtocolResponse],
+    commands: list[tuple[Any, ...]],
+    protocol_commands: list[ProtocolCommand],
+    *,
+    routed_lane: int | None,
+    prepared_commands: list[PreparedCommand] | None,
+) -> list[Any]:
+    values: list[Any] = []
+    if routed_lane is None:
+        for command in commands:
+            try:
+                values.append(host.execute_command(*command))
+            except RequestOutcomeUnknownError:
+                raise
+            except FerricStoreError as error:
+                values.append(error)
+        return batch_results(values)
+    for index, (raw_command, proto_command) in enumerate(
+        zip(commands, protocol_commands, strict=True)
+    ):
+        wait_s = (
+            prepared_commands[index].wait_s
+            if prepared_commands is not None
+            else _command_wait_s(raw_command)
+        )
+        try:
+            if wait_s:
+                response = request(
+                    proto_command.opcode,
+                    routed_lane,
+                    proto_command.payload,
+                    proto_command.flags,
+                    wait_s=wait_s,
+                )
+            else:
+                response = request(
+                    proto_command.opcode,
+                    routed_lane,
+                    proto_command.payload,
+                    proto_command.flags,
+                )
+            values.append(host._response_value(response))
+        except RequestOutcomeUnknownError:
+            raise
+        except FerricStoreError as error:
+            values.append(error)
+    return batch_results(values)
+
+
 def _try_execute_fast_flow_pipeline(
     host: Any,
     request: Callable[..., ProtocolResponse],
     lane_id: int,
     commands: list[tuple[Any, ...]],
     protocol_commands: list[ProtocolCommand] | None,
+    *,
+    prepared_commands: list[PreparedCommand] | None = None,
 ) -> list[Any] | None:
-    fused = _try_execute_complete_and_claim(host, request, lane_id, commands, protocol_commands)
+    wait_s = (
+        prepared_commands[1].wait_s
+        if prepared_commands is not None and len(prepared_commands) == 2
+        else None
+    )
+    fused = _try_execute_complete_and_claim(
+        host,
+        request,
+        lane_id,
+        commands,
+        protocol_commands,
+        wait_s=wait_s,
+    )
     if fused is not None:
         return fused
     flow_many_payloads = host._compact_flow_many_payloads(commands, protocol_commands)
@@ -1028,10 +1135,6 @@ def _try_execute_fast_flow_pipeline(
         response = request(opcode, lane_id, payload, _FLAG_CUSTOM_PAYLOAD)
         answers.extend(_flow_many_group_answers(response, host._response_value, count))
     return batch_results(answers)
-
-
-def _answered(give_back: Callable[[], None], _future: Future[ProtocolResponse]) -> None:
-    give_back()
 
 
 def _submit_commands_on_host(
@@ -1104,6 +1207,7 @@ def _submit_commands_on_host(
             _set_wire_future_sources(claim_future, [fused_response_future])
             return [complete_future, claim_future]
 
+    batch_wait_s = _batch_wait_s(commands, prepared_commands)
     compact_payload = host._build_compact_raw_pipeline(
         commands,
         values_only=False,
@@ -1114,6 +1218,7 @@ def _submit_commands_on_host(
             compact_payload,
             len(commands),
             routed_lane=routed_lane,
+            wait_s=batch_wait_s,
         )
         return host._pipeline_item_futures(compact_response_future, len(commands))
 
@@ -1124,6 +1229,7 @@ def _submit_commands_on_host(
             protocol_commands,
             compact=False,
             routed_lane=routed_lane,
+            wait_s=batch_wait_s,
         )
 
     pending: list[tuple[int, Future[ProtocolResponse]]] = []
@@ -1147,8 +1253,7 @@ def _submit_commands_on_host(
                     exact_lane=routed_lane is not None,
                     wait_s=wait_s,
                 )
-                if give_back is not None:
-                    response_future.add_done_callback(partial(_answered, give_back))
+                release_lane_on_response(response_future, give_back)
                 expected_collection_items = (
                     prepared.expected_collection_items
                     if prepared is not None
