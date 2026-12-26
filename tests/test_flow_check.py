@@ -11,76 +11,15 @@ import re
 import subprocess
 import sys
 import textwrap
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from ferricstore.check.cli import main
 from tests.documentation_examples import GUIDES, ROOT, guide_examples
+from tests.flow_checker import IMPORTS, Checker
 
 OWN_GUIDE = ROOT / "docs" / "check.md"
-
-_IMPORTS = """\
-from ferricstore import WorkflowClient, complete, fail, release, retry, transition
-flows = WorkflowClient.from_url("ferric://127.0.0.1:6388")
-"""
-
-
-@dataclass(frozen=True)
-class Checked:
-    """What one run of the command said."""
-
-    exit_code: int
-    data: dict[str, Any]
-
-    @property
-    def found(self) -> list[tuple[str, str, str | None]]:
-        return [(d["code"], d["severity"], d["state"]) for d in self.data["diagnostics"]]
-
-    @property
-    def codes(self) -> list[str]:
-        return [d["code"] for d in self.data["diagnostics"]]
-
-    def only(self, code: str) -> dict[str, Any]:
-        assert self.codes == [code]
-        diagnostic: dict[str, Any] = self.data["diagnostics"][0]
-        return diagnostic
-
-    def goes_to(self, workflow: str | None = None) -> dict[str, list[str]]:
-        [graph] = [graph for graph in self.data["graph"] if workflow in (None, graph["workflow"])]
-        return {
-            state["state"]: [step["state"] for step in state["next"]] + state["ends"]
-            for state in graph["states"]
-        }
-
-
-class Checker:
-    """Writes files and runs the command on them."""
-
-    def __init__(self, root: Path, capsys: pytest.CaptureFixture[str]) -> None:
-        self.root = root
-        self._capsys = capsys
-
-    def write(self, name: str, code: str) -> Path:
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(textwrap.dedent(code), encoding="utf-8")
-        return path
-
-    def run(self, *args: str) -> tuple[int, str, str]:
-        exit_code = main([*args, str(self.root)])
-        out, err = self._capsys.readouterr()
-        return exit_code, out, err
-
-    def __call__(self, code: str, *args: str, imports: str = _IMPORTS) -> Checked:
-        self.write("app.py", imports + textwrap.dedent(code))
-        return self.files(*args)
-
-    def files(self, *args: str) -> Checked:
-        exit_code, out, _err = self.run("--json", *args)
-        return Checked(exit_code, json.loads(out))
 
 
 @pytest.fixture
@@ -347,6 +286,39 @@ def test_children_that_lead_to_a_state_without_a_handler(check: Checker) -> None
     assert '"give_up"' in result.only("FLOW001")["message"]
 
 
+@pytest.mark.parametrize(
+    ("options", "codes"),
+    [
+        ('on_child_failed="ignore"', []),
+        ('on_child_failed="ignore", wait="all"', []),
+        ('on_child_failed="fail_parent"', ["FLOW001"]),
+        # When every child failed, there is no first one that went well.
+        ('on_child_failed="ignore", wait="any"', ["FLOW001"]),
+        ("on_child_failed=setting()", ["FLOW001"]),
+        ('on_child_failed="ignore", wait=setting()', ["FLOW001"]),
+    ],
+)
+def test_the_state_after_a_failed_child_counts_only_when_a_flow_can_come_there(
+    check: Checker, options: str, codes: list[str]
+) -> None:
+    result = check(
+        f"""
+        photos = flows.workflow(type="photo", initial_state="split")
+
+        @photos.state("split")
+        def split(ctx):
+            ctx.wait_for_children(
+                [], wait_state="resizing", success="publish", failure="lost", {options}
+            )
+
+        @photos.state("publish")
+        def publish(ctx):
+            return complete()
+        """
+    )
+    assert result.codes == codes
+
+
 def test_success_and_failure_of_other_calls_are_no_states(check: Checker) -> None:
     result = check(
         """
@@ -460,7 +432,7 @@ def test_names_of_states_may_be_constants(check: Checker) -> None:
 def test_handlers_may_be_in_other_files(check: Checker) -> None:
     check.write(
         "shop/flow.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             """
             orders = flows.workflow(type="order", initial_state="charge")
@@ -502,7 +474,7 @@ def test_handlers_may_be_in_other_files(check: Checker) -> None:
 def test_two_programs_may_share_the_states_of_a_type(check: Checker) -> None:
     check.write(
         "cashier.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             """
             orders = flows.workflow(type="order", initial_state="charge")
@@ -515,7 +487,7 @@ def test_two_programs_may_share_the_states_of_a_type(check: Checker) -> None:
     )
     check.write(
         "packer.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             """
             packing = flows.workflow(type="order", initial_state="charge")
@@ -1336,7 +1308,7 @@ def test_a_decorator_of_your_own_may_be_the_way_out(check: Checker) -> None:
             return wrap
         """
     assert check(own + code).codes == []
-    assert check(code, imports=_IMPORTS + "from limits import at_most\n").codes == []
+    assert check(code, imports=IMPORTS + "from limits import at_most\n").codes == []
 
 
 def test_a_decorator_that_makes_no_outcome_adds_no_way(check: Checker) -> None:
@@ -2096,7 +2068,7 @@ def test_comments_in_strings_are_text(check: Checker) -> None:
 def test_the_text_shows_the_workflow_and_how_to_fix_it(check: Checker) -> None:
     path = check.write(
         "app.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             """
             orders = flows.workflow(type="order", initial_state="charge")
@@ -2131,7 +2103,7 @@ def test_the_text_shows_the_workflow_and_how_to_fix_it(check: Checker) -> None:
         "the Flow\n"
         '  fix: return transition("ship")\n'
         "\n"
-        "1 workflow, 1 error, 0 warnings, 0 suppressed, 0 not checked\n"
+        "1 workflow, 1 error, 0 warnings, 0 recommendations, 0 suppressed, 0 not checked\n"
     )
 
 
@@ -2187,7 +2159,7 @@ def test_the_places_that_cannot_be_read_are_named(check: Checker) -> None:
 def test_the_text_names_the_places_that_cannot_be_read(check: Checker) -> None:
     path = check.write(
         "app.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             """
             from somewhere import states
@@ -2214,7 +2186,7 @@ def test_the_text_names_the_places_that_cannot_be_read(check: Checker) -> None:
         "not checked, because it cannot be read before the program runs:\n"
         f"  {path}:12: the name of the state\n"
         "\n"
-        "1 workflow, 0 errors, 0 warnings, 0 suppressed, 1 not checked\n"
+        "1 workflow, 0 errors, 0 warnings, 0 recommendations, 0 suppressed, 1 not checked\n"
     )
 
 
@@ -2270,7 +2242,7 @@ def test_a_long_choice_is_read_in_no_time(check: Checker) -> None:
     parts = " or ".join(f"(None if ctx.payload == {i} else ctx.id)" for i in range(60))
     script = check.write(
         "app.py",
-        _IMPORTS
+        IMPORTS
         + textwrap.dedent(
             f"""
             orders = flows.workflow(type="order", initial_state="charge")
@@ -2325,16 +2297,16 @@ def test_wrong_options_are_bad_input(capsys: pytest.CaptureFixture[str]) -> None
 
 def test_installed_packages_are_not_your_code(check: Checker) -> None:
     check.write("env/pyvenv.cfg", "")
-    check.write("env/lib/site.py", _IMPORTS + _TYPO.format(""))
-    check.write(".hidden/app.py", _IMPORTS + _TYPO.format(""))
-    check.write("node_modules/x/app.py", _IMPORTS + _TYPO.format(""))
+    check.write("env/lib/site.py", IMPORTS + _TYPO.format(""))
+    check.write(".hidden/app.py", IMPORTS + _TYPO.format(""))
+    check.write("node_modules/x/app.py", IMPORTS + _TYPO.format(""))
     assert check.files().data["workflows"] == 0
 
 
 def test_a_path_given_twice_is_checked_once(
     check: Checker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = check.write("app.py", _IMPORTS + _TYPO.format(""))
+    path = check.write("app.py", IMPORTS + _TYPO.format(""))
     assert main(["--json", str(path), str(check.root)]) == 1
     assert json.loads(capsys.readouterr().out)["workflows"] == 1
 
@@ -2432,6 +2404,16 @@ def test_the_guide_shows_what_the_command_prints(
     assert f"```text\n{printed}```" in OWN_GUIDE.read_text(encoding="utf-8")
 
 
+def test_the_recipe_of_the_guide_does_what_the_rule_says(check: Checker) -> None:
+    [recipe] = [
+        each.code for each in guide_examples()[OWN_GUIDE] if "INSERT INTO done" in each.code
+    ]
+    check.write("app.py", recipe)
+    assert check.files().codes == []
+    check.write("app.py", recipe.replace("if saved.rowcount == 1:", "if True:"))
+    assert check.files().codes == ["FLOW103"]
+
+
 def test_the_guide_describes_every_rule() -> None:
     source = (ROOT / "src/ferricstore/check/rules.py").read_text(encoding="utf-8")
     rows = re.findall(r"^\| (FLOW\d+) \|", OWN_GUIDE.read_text(encoding="utf-8"), re.MULTILINE)
@@ -2450,3 +2432,15 @@ def test_the_guides_have_no_errors(check: Checker, guide: Path) -> None:
     result = check.files()
     errors = [d for d in result.data["diagnostics"] if d["severity"] == "error"]
     assert errors == []
+
+
+@pytest.mark.parametrize("terms", [400, 2000])
+def test_code_that_is_nested_too_deeply(check: Checker, terms: int) -> None:
+    """Exit code 1 would say that the workflow has an error."""
+    text = " + ".join(["ctx.id"] * terms)
+    before = 'deep = flows.workflow(type="deep", initial_state="start")\n@deep.state("start")\n'
+    code = f"{before}def start(ctx):\n    print({text})\n    return complete()\n"
+    check.write("app.py", IMPORTS + code)
+    exit_code, out, err = check.run()
+    assert (exit_code, out) == (2, "")
+    assert "nested too deeply" in err

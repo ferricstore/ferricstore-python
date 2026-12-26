@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from dataclasses import asdict
 
-from ferricstore.check.rules import ERROR, Report, StateView, WorkflowView
+from ferricstore.check.rules import ERROR, RECOMMENDATION, WARNING, Report, StateView, WorkflowView
 
 
 def as_json(report: Report) -> str:
@@ -51,7 +51,7 @@ def as_text(report: Report) -> str:
 
 def count_errors(report: Report) -> int:
     """How many of the diagnostics are errors."""
-    return sum(found.severity == ERROR for found in report.diagnostics)
+    return _count_of(report, ERROR)
 
 
 def _workflow(view: WorkflowView) -> Iterator[str]:
@@ -79,13 +79,17 @@ def _notes(state: StateView) -> str:
     return f"  ({'; '.join(notes)})" if notes else ""
 
 
+def _count_of(report: Report, severity: str) -> int:
+    return sum(found.severity == severity for found in report.diagnostics)
+
+
 def _totals(report: Report) -> str:
-    errors = count_errors(report)
     return ", ".join(
         (
             _count(len(report.views), "workflow"),
-            _count(errors, "error"),
-            _count(len(report.diagnostics) - errors, "warning"),
+            _count(count_errors(report), "error"),
+            _count(_count_of(report, WARNING), "warning"),
+            _count(_count_of(report, RECOMMENDATION), "recommendation"),
             f"{report.suppressed} suppressed",
             f"{len(report.unread)} not checked",
         )

@@ -14,6 +14,7 @@ from ferricstore.check.source import (
     SourceFile,
     Unread,
     has_open_arguments,
+    is_none,
     keyword,
     returned_values,
 )
@@ -64,6 +65,8 @@ class Workflow:
     unread: list[Unread] = field(default_factory=list)
     # False for an object that has handlers, but nothing shows how it was made.
     is_made_here: bool = True
+    # Whether its Flows are kept in partitions. An id is unique only in its own.
+    has_partitions: bool = False
 
     @property
     def complete(self) -> bool:
@@ -98,6 +101,7 @@ class Start:
     workflow: Workflow | None
     type: str | None
     names_a_state: bool
+    names_a_partition: bool
 
 
 @dataclass
@@ -163,6 +167,7 @@ class _Finder:
             first,
             given,
             _policy(call, scope),
+            has_partitions=not is_none(keyword(call, "partition_by", "partition_key")),
         )
 
     def _first_state(self, call: ast.Call, scope: Scope) -> tuple[Names | None, bool]:
@@ -253,6 +258,7 @@ class _Finder:
             self._class_value(class_, "retry_policy"),
             handlers,
             unread,
+            has_partitions=self._class_value(class_, "partition_by") is not None,
         )
 
     def _class_value(self, class_: Bound, name: str) -> Bound | None:
@@ -421,9 +427,9 @@ class _Finder:
             receiver = call.func.value if isinstance(call.func, ast.Attribute) else call.func
             names_a_state = states is not None or has_open_arguments(call)
             started = self._text(keyword(call, "type"), scope)
-            self._flows.starts.append(
-                Start(self._only_workflow_of(receiver, scope), started, names_a_state)
-            )
+            in_partition = not is_none(keyword(call, "partition_key"))
+            flow = self._only_workflow_of(receiver, scope)
+            self._flows.starts.append(Start(flow, started, names_a_state, in_partition))
         elif name.startswith(("transition", "step", "advance")):
             self._mention(self._flows.entered, scope, keyword(call, "to_state"), None)
 
