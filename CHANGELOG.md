@@ -6,6 +6,8 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.21.1 - 2026-12-26
+
 - Fixed fused `FLOW.COMPLETE_AND_CLAIM` (`0x025C`), unfused sequential batch
   fallbacks, and multi-shard 1-item topology batch refusals (sync and async) so
   `error.results` and `error.claimed` are always populated, partial completion

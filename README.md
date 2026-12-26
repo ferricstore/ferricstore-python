@@ -116,14 +116,14 @@ other services an idempotency key.
 | To start it | one binary | a Docker image |
 
 The client code is the same. Start with ferricstore2 unless you need what only the other has.
-Python SDK `0.21.0` requires FerricStore `0.11.4` or newer.
+Python SDK `0.21.1` requires FerricStore `0.11.4` or newer.
 
 Clients connect with `ferric://`, `ferrics://` (TLS) or `https://`: see
 [Connect to a server](docs/transports.md).
 
 ## Status
 
-Public alpha `0.21.0`. The API may change before `1.0`; the
+Public alpha `0.21.1`. The API may change before `1.0`; the
 [changelog](https://github.com/ferricstore/ferricstore-python/blob/main/CHANGELOG.md) says
 what did. [Project status](docs/status.md) says what is stable enough to try, and
 [Production](docs/production.md) what to set before you rely on it.
