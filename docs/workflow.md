@@ -219,7 +219,8 @@ def hotel(ctx):
 
 @trips.state("confirm")
 def confirm(ctx):
-    return complete(result=[ctx.value("flight"), ctx.value("hotel")])
+    print("booked:", ctx.value("flight")["ticket"], ctx.value("hotel")["ticket"])
+    return complete()
 
 
 trips.start("trip-1")
@@ -229,6 +230,7 @@ print(trips.worker(block_ms=1_000).run_once().applied, trips.get("trip-1").state
 ```text
 booking the flight
 booking the hotel
+booked: flight-77 hotel-77
 1 completed
 ```
 

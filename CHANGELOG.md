@@ -17,6 +17,9 @@ The project is currently public alpha. APIs may change before `1.0`.
   `ctx.step` to move to a state without a handler, so a Flow whose worker died right after
   the step stayed there. Each state has a handler now, and both programs run until the
   Flow is completed.
+- Fixed `ctx.value(name)` for the result of a step, sync and async. The guides and comments
+  say that a later state reads what `ctx.step(name="flight", ...)` stored with
+  `ctx.value("flight")`, but it returned `None`, also after a crash.
 - Fixed fused `FLOW.COMPLETE_AND_CLAIM` (`0x025C`), unfused sequential batch
   fallbacks, and multi-shard 1-item topology batch refusals (sync and async) so
   `error.results` and `error.claimed` are always populated, partial completion
