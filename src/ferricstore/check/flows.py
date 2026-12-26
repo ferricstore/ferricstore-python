@@ -416,6 +416,8 @@ class _Finder:
             self._flows.child_types |= {named} if named is not None else set()
         elif self._project.sdk_name(call.func, scope) == "RetryPolicy":
             self._mention(self._flows.entered, scope, keyword(call, "exhausted_to"), None)
+        elif name == "schedule_create":
+            self._schedule(keyword(call, "target"), scope)
         elif "claim" in name or name == "queue":
             states = keyword(call, "state", "states")
             type_ = keyword(call, "type") or (call.args[0] if call.args else None)
@@ -432,6 +434,21 @@ class _Finder:
             self._flows.starts.append(Start(flow, started, names_a_state, in_partition))
         elif name.startswith(("transition", "step", "advance")):
             self._mention(self._flows.entered, scope, keyword(call, "to_state"), None)
+
+    def _schedule(self, target: ast.expr | None, scope: Scope) -> None:
+        """The Flow that a schedule makes each time. Without a state it starts in ``queued``."""
+        fields = _written_fields(target)
+        if fields is None:
+            # It may be filled elsewhere, and start anywhere.
+            self._flows.entered.append(Mention(None, None, scope.file))
+            return
+        type_ = self._text(fields.get("type"), scope)
+        state = fields.get("state")
+        states = Names((FIRST_STATE,), sure=True)
+        named = states if state is None else self._project.name_list(state, scope)
+        self._flows.entered.append(Mention(type_, named, scope.file))
+        in_partition = not is_none(fields.get("partition_key"))
+        self._flows.starts.append(Start(None, type_, True, in_partition))
 
     def _mention(
         self,
@@ -458,6 +475,22 @@ class _Finder:
                 scope.file,
             )
         )
+
+
+def _written_fields(table: ast.expr | None) -> dict[str, ast.expr] | None:
+    """The entries of ``{"type": "order"}`` or ``dict(type="order")``, when all can be read."""
+    if isinstance(table, ast.Call) and isinstance(table.func, ast.Name) and not table.args:
+        if table.func.id != "dict" or has_open_arguments(table):
+            return None
+        return {item.arg: item.value for item in table.keywords if item.arg is not None}
+    if not isinstance(table, ast.Dict):
+        return None
+    fields = {
+        key.value: value
+        for key, value in zip(table.keys, table.values, strict=True)
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+    return fields if len(fields) == len(table.keys) else None
 
 
 _UNKNOWN = ast.Constant(None)

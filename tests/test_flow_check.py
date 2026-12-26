@@ -1369,6 +1369,39 @@ def test_a_signal_is_a_way_out_of_a_loop(check: Checker) -> None:
 # FLOW004: a state that is never reached
 
 
+@pytest.mark.parametrize(
+    ("target", "codes"),
+    [
+        # Without a state it starts in "queued", whatever the workflow says.
+        ('{"type": "order"}', []),
+        ('dict(type="order")', []),
+        ('{"type": "order", **more}', []),
+        ('{"type": "other"}', ["FLOW004"]),
+        ('{"type": "order", "state": "charge"}', ["FLOW004"]),
+        ("target", []),
+    ],
+)
+def test_a_schedule_starts_flows(check: Checker, target: str, codes: list[str]) -> None:
+    result = check(
+        f"""
+        orders = flows.workflow(type="order", initial_state="charge")
+
+        @orders.state("charge")
+        def charge(ctx):
+            return complete()
+
+        @orders.state("queued")
+        def queued(ctx):
+            return complete()
+
+        target = {{"type": "order"}}
+        target["state"] = "queued"
+        flows.flow.schedule_create("nightly", every_ms=1000, target={target})
+        """
+    )
+    assert result.codes == codes
+
+
 def test_a_state_that_nothing_leads_to(check: Checker) -> None:
     result = check(
         """
@@ -1427,6 +1460,7 @@ def test_the_steps_of_another_workflow_say_nothing_about_this_one(check: Checker
         'flows.signal("order-1", signal="s", if_state="charge", transition_to=anywhere)',
         'orders.start_and_claim("order-1", initial_state="help", worker="w")',
         'flows.flow.create("order-1", type="order", state="help")',
+        'flows.flow.schedule_create("s", every_ms=9, target={"type": "order", "state": "help"})',
         'flows.flow.transition("order-1", from_state="charge", to_state="help")',
     ],
 )
