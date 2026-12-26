@@ -740,7 +740,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
 
         Raises:
             FerricStoreError: The server could not take the Flows back. FerricStore
-                0.12.26 cannot: there they come free when their lease runs out.
+                0.12 cannot: there they come free when their lease runs out.
 
         Example:
             Stop well when the system asks for it::

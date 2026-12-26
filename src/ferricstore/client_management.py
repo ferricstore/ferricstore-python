@@ -1418,7 +1418,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Args:
             name: The function's name.
-            scope: Leave it out: FerricStore 0.12.26 refuses a call that has it.
+            scope: Leave it out: FerricStore 0.12 refuses a call that has it.
             request_context: Facts about who asks, such as ``{"subject": "user-7"}``, sent
                 with the request. The server uses them only from a login it trusts to say so.
 

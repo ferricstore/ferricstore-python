@@ -110,7 +110,7 @@ Each call is one request, and each batch too. What is different:
 | Subscriptions: Pub/Sub, [push](push.md) | yes | no |
 | Transactions with `WATCH` | yes | no |
 | Requests under way at once | many on one connection | one for each connection, or `http2=True` |
-| Largest request | 64 MiB | 1 MiB, unless you raise it here and at the server |
+| Largest request | server `max_frame_bytes` (default 16 MiB); 64 MiB in flight | 1 MiB, unless you raise it here and at the server |
 | Sign in | user and password, or none | user and password over `https://`, or a gateway's `bearer_token` |
 
 - `max_connections` is 1 when you leave it out. Give a program with many threads more, and
