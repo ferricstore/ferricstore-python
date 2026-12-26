@@ -40,7 +40,7 @@ pip install ferricstore
 Python 3.10 or newer. Then start a server on your machine:
 
 ```sh
-VERSION=0.2.14 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
+VERSION=0.2.15 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
 curl -L https://github.com/ferricstore/ferricstore2/releases/download/v$VERSION/ferricstore2-v$VERSION-$PLATFORM.tar.gz | tar -xz
 ./ferricstore2-v$VERSION-$PLATFORM/ferricstore2 --data-dir ./flows
 ```

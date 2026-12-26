@@ -2979,7 +2979,7 @@ class DataCommandsMixin:
         Args:
             streams: Each stream and the last id you have seen; ``"0"`` reads from the
                 start. To begin at the newest entry use the ``last-generated-id`` of
-                ``xinfo``. ``"$"`` means the same, but FerricStore 0.12.26 does not wake a
+                ``xinfo``. ``"$"`` means the same, but FerricStore up to 0.12.26 does not wake a
                 reader that waits with it.
             count: The most entries to return per stream.
             block_ms: How long to wait when there is nothing new; ``0`` waits without
