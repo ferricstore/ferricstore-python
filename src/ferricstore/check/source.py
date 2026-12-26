@@ -19,6 +19,8 @@ FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 _SDK = "ferricstore"
 _SKIPPED_FOLDERS = frozenset({"__pycache__", "node_modules", "site-packages"})
 _COMMENT = re.compile(r"#\s*flow:\s*([^#]*)")
+# Functions of Python that make a list of another one, with the same things in it.
+_COPIES = frozenset(f"builtins.{name}" for name in ("frozenset", "list", "set", "sorted", "tuple"))
 # A chain of names this long is a loop of names.
 _MAX_STEPS = 50
 
@@ -509,13 +511,32 @@ class Project:
 
     def name_list(self, node: ast.expr | None, scope: Scope) -> Names | None:
         """The texts in a list, tuple or set, or the one text that is given in place of one."""
+        held = self._held(node, scope)
+        return self.names(node, scope) if held is None else either(held)
+
+    def _held(
+        self, node: ast.expr | None, scope: Scope, steps: int = 0
+    ) -> list[Names | None] | None:
+        """The texts in ``[*OPEN, "paid"]`` or ``list(OPEN)``. ``None`` when it is no list."""
+        if steps > _MAX_STEPS:
+            return None
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            return either([self.names(part, scope) for part in node.elts])
-        if isinstance(node, (ast.Name, ast.Attribute)):
-            found = self.resolve(node, scope)
-            if isinstance(found, Bound) and isinstance(found.node, (ast.List, ast.Tuple, ast.Set)):
-                return self.name_list(found.node, found.scope)
-        return self.names(node, scope)
+            texts: list[Names | None] = []
+            for part in node.elts:
+                if isinstance(part, ast.Starred):
+                    texts += self._held(part.value, scope, steps + 1) or [None]
+                else:
+                    texts.append(self.names(part, scope))
+            return texts
+        found = self.resolve(node, scope) if node is not None else None
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(found, Bound):
+            if isinstance(found.node, ast.expr) and found.node is not node:
+                return self._held(found.node, found.scope, steps + 1)
+        elif isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+            maker = self.resolve(node.func, scope)
+            if isinstance(maker, Outside) and maker.name in _COPIES:
+                return self._held(node.args[0], scope, steps + 1)
+        return None
 
     def mentions(self, text: str) -> list[ast.Constant]:
         """Every place where the code has exactly this text in quotes."""

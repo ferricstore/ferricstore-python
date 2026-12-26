@@ -1024,6 +1024,39 @@ def test_a_signal_to_a_state_of_the_server_is_an_error(check: Checker, sender: s
     assert "refuses" in result.data["diagnostics"][0]["message"]
 
 
+@pytest.mark.parametrize(
+    ("states", "found"),
+    [
+        ("list(WAITING)", True),
+        ("sorted(set(WAITING))", True),
+        ('[*WAITING, "charge"]', True),
+        ("WAITING", True),
+        ("list(anything)", False),
+        ("[*anything]", False),
+        ('list("wait")', False),
+        ("list(WAITING, key=len)", False),
+        ("mine(WAITING)", False),
+    ],
+)
+def test_the_states_that_a_signal_leaves_may_be_a_list_of_a_list(
+    check: Checker, states: str, found: bool
+) -> None:
+    result = check(
+        f"""
+        from somewhere import anything, mine
+
+        WAITING = ("wait", "wait_card")
+        subs = flows.workflow(type="subscription", initial_state="charge")
+        flows.signal("a", signal="cancel", if_state={states}, transition_to="cancelled")
+
+        @subs.state("charge")
+        def charge(ctx):
+            return transition("wait")  # flow: external
+        """
+    )
+    assert result.found == ([("FLOW001", "error", "wait")] if found else [])
+
+
 def test_a_name_that_may_be_one_of_the_server_is_a_warning(check: Checker) -> None:
     result = check(
         """
