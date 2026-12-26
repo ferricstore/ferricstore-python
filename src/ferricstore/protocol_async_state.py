@@ -213,6 +213,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._auth_required = False
         self._authenticated = False
         self._negotiated_capabilities: Any = None
+        self._server_max_frame_bytes: int | None = None
         self._compact_pipeline = True
         self._compact_pubsub_publish = self._compact_stream_xadd = False
         self._claim_preference = False

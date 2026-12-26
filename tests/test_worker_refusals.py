@@ -525,3 +525,686 @@ def test_worker_recovery_mark_works_on_frozen_and_slotted_exceptions() -> None:
     _mark(after_step_err, _AFTER_STEP)
     assert is_from_handler(after_step_err)
     assert is_after_step(after_step_err)
+
+
+def _wire_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return str(value)
+
+
+def _wire_get(mapping: dict[Any, Any], key: str) -> Any:
+    if key in mapping:
+        return mapping[key]
+    return mapping.get(key.encode("utf-8"))
+
+
+class _NativeWorkerFrameLimitServer:
+    """In-process loopback native server advertising ``max_frame_bytes`` for worker tests."""
+
+    def __init__(self, claims: list[list[str]], *, max_frame_bytes: int) -> None:
+        import socket
+        import threading
+
+        self.max_frame_bytes = max_frame_bytes
+        self.claims = [list(batch) for batch in claims]
+        self.connections = 0
+        self.oversized_frames = 0
+        self.completed: dict[str, Any] = {}
+        self.failed: dict[str, str] = {}
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(8)
+        self._sock.settimeout(0.05)
+        self._threads: list[threading.Thread] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        import threading
+
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            thread = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True)
+            self._threads.append(thread)
+            thread.start()
+
+    @staticmethod
+    def _recv_exact(conn: Any, size: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = conn.recv(size - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _handle_command(self, opcode: int, payload: Any) -> Any:
+        from ferricstore.protocol_constants import _OP_PIPELINE, _OP_STARTUP, _OPCODES
+        from tests.flow_query_contract import with_flow_query_contract
+
+        if opcode in {_OPCODES["HELLO"], _OP_STARTUP}:
+            return {
+                "protocol": "ferricstore-native",
+                "version": 1,
+                "auth_required": False,
+                "capabilities": with_flow_query_contract(
+                    {
+                        "response_codecs": {"compact_response_opcodes": {}},
+                        "limits": {
+                            "max_response_bytes": 64 * 1024 * 1024,
+                            "max_frame_bytes": self.max_frame_bytes,
+                        },
+                        "schemas": {
+                            "FLOW.POLICY.SET": {
+                                "fields": ["type", "expected_generation", "replace"]
+                            }
+                        },
+                    }
+                ),
+            }
+        if opcode == _OPCODES["PING"]:
+            return b"PONG"
+        if opcode == _OP_PIPELINE:
+            commands = _wire_get(payload, "commands") or []
+            return [
+                [
+                    b"ok",
+                    self._handle_command(
+                        int(_wire_get(cmd, "opcode")),
+                        _wire_get(cmd, "body"),
+                    ),
+                ]
+                for cmd in commands
+            ]
+        if opcode == _OPCODES["FLOW.CLAIM_DUE"]:
+            if not self.claims:
+                return []
+            batch = self.claims.pop(0)
+            return [
+                {
+                    "id": flow_id,
+                    "partition_key": "p",
+                    "lease_token": flow_id.encode("utf-8"),
+                    "fencing_token": 1,
+                    "type": "t",
+                    "state": "running",
+                    "run_state": "queued",
+                }
+                for flow_id in batch
+            ]
+        if opcode == _OPCODES["FLOW.COMPLETE"]:
+            flow_id = _wire_text(_wire_get(payload, "id"))
+            raw_result = _wire_get(payload, "result")
+            self.completed[flow_id] = None if raw_result is None else _wire_text(raw_result)
+            return b"OK"
+        if opcode == _OPCODES["FLOW.COMPLETE_MANY"]:
+            items = _wire_get(payload, "items") or []
+            raw_result = _wire_get(payload, "result")
+            decoded = None if raw_result is None else _wire_text(raw_result)
+            for item in items:
+                flow_id = _wire_text(item[0] if isinstance(item, list) else _wire_get(item, "id"))
+                self.completed[flow_id] = decoded
+            return [b"OK" for _ in items]
+        if opcode == _OPCODES["FLOW.FAIL"]:
+            flow_id = _wire_text(_wire_get(payload, "id"))
+            self.failed[flow_id] = _wire_text(_wire_get(payload, "error") or b"")
+            return b"OK"
+        if opcode == _OPCODES["FLOW.FAIL_MANY"]:
+            items = _wire_get(payload, "items") or []
+            err_msg = _wire_text(_wire_get(payload, "error") or b"")
+            for item in items:
+                flow_id = _wire_text(item[0] if isinstance(item, list) else _wire_get(item, "id"))
+                self.failed[flow_id] = err_msg
+            return [b"OK" for _ in items]
+        raise AssertionError(f"unexpected opcode {opcode:#06x}")
+
+    def _serve_conn(self, conn: Any) -> None:
+        from ferricstore.protocol_codec import decode_value, encode_value
+        from ferricstore.protocol_constants import (
+            _FLAG_CUSTOM_PAYLOAD,
+            _HEADER,
+            _MAGIC,
+            _RESPONSE_VERSION,
+            _STATUS,
+        )
+
+        conn.settimeout(0.2)
+        try:
+            while not self._stop.is_set():
+                try:
+                    header_bytes = self._recv_exact(conn, _HEADER.size)
+                except TimeoutError:
+                    continue
+                if header_bytes is None:
+                    return
+                _magic, _ver, flags, lane_id, opcode, req_id, body_len = _HEADER.unpack(
+                    header_bytes
+                )
+                body = self._recv_exact(conn, body_len) if body_len else b""
+                if body is None:
+                    return
+                if _HEADER.size + body_len > self.max_frame_bytes:
+                    self.oversized_frames += 1
+                    return
+                if flags & _FLAG_CUSTOM_PAYLOAD:
+                    payload: Any = body
+                else:
+                    payload = decode_value(body)[0] if body else {}
+                value = self._handle_command(opcode, payload)
+                response_body = _STATUS.pack(0) + encode_value(value)
+                response_header = _HEADER.pack(
+                    _MAGIC,
+                    _RESPONSE_VERSION,
+                    0,
+                    lane_id,
+                    opcode,
+                    req_id,
+                    len(response_body),
+                )
+                conn.sendall(response_header + response_body)
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._accept_thread.join(timeout=1.0)
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("worker_kind", ["queue", "workflow"])
+def test_workers_isolate_oversized_handler_result_over_native_without_disconnect(
+    kind: str,
+    worker_kind: str,
+) -> None:
+    from ferricstore import (
+        AsyncFlowClient,
+        AsyncProtocolAdapter,
+        FlowClient,
+        FlowWorkflow,
+        ProtocolAdapter,
+    )
+    from ferricstore.async_worker import AsyncQueueFlowWorker, AsyncWorkflow
+    from ferricstore.worker import QueueFlowWorker
+    from ferricstore.workflow_worker import WorkflowWorker
+
+    # Batch 1: "big" exceeds 512-byte frame limit, "ok" fits -> big failed, ok completed.
+    # Batch 2: "m1" and "m2" each fit in 512 bytes individually, but combined pipeline exceeds
+    # 512 bytes -> one-by-one fallback completes both.
+    server = _NativeWorkerFrameLimitServer([["big", "ok"], ["m1", "m2"]], max_frame_bytes=512)
+    try:
+
+        def value_for(flow_id: str) -> str:
+            if flow_id == "big":
+                return "x" * 1024
+            if flow_id in {"m1", "m2"}:
+                return "y" * 240
+            return "done"
+
+        if kind == "sync":
+            adapter = ProtocolAdapter("127.0.0.1", server.port, heartbeat_interval=None)
+            client = FlowClient(adapter)
+            try:
+                if worker_kind == "queue":
+                    worker = QueueFlowWorker(
+                        client,
+                        type="t",
+                        state="queued",
+                        lease_renewal=False,
+                        idle_sleep_s=0.001,
+                    )
+                    try:
+                        first = worker.run_once(lambda j: value_for(j.id))
+                        second = worker.run_once(lambda j: value_for(j.id))
+                    finally:
+                        worker.close()
+                    assert (first.completed, first.failed) == (1, 1)
+                    assert (second.completed, second.failed) == (2, 0)
+                else:
+                    wf = FlowWorkflow(client, type="t")
+                    wf.state("queued", claim_payload=False, claim_record=False)(
+                        lambda ctx: complete(result=value_for(ctx.id))
+                    )
+                    w_worker = WorkflowWorker(
+                        wf,
+                        lease_renewal=False,
+                        idle_sleep_s=0.001,
+                        batch_size=10,
+                    )
+                    try:
+                        first_w = w_worker.run_once()
+                        second_w = w_worker.run_once()
+                    finally:
+                        w_worker.close()
+                    assert first_w.applied == 2
+                    assert second_w.applied == 2
+                # Shared connection is still open and healthy (0 disconnects!).
+                assert adapter.execute_command("PING") == b"PONG"
+            finally:
+                adapter.close()
+        else:
+
+            async def run_async() -> None:
+                adapter = AsyncProtocolAdapter("127.0.0.1", server.port, heartbeat_interval=None)
+                client = AsyncFlowClient(adapter)
+                try:
+                    if worker_kind == "queue":
+                        worker = AsyncQueueFlowWorker(
+                            client,
+                            type="t",
+                            state="queued",
+                            lease_renewal=False,
+                            idle_sleep_s=0.001,
+                        )
+                        try:
+                            first = await worker.run_once(lambda j: value_for(j.id))
+                            second = await worker.run_once(lambda j: value_for(j.id))
+                        finally:
+                            await worker.close()
+                        assert (first.completed, first.failed) == (1, 1)
+                        assert (second.completed, second.failed) == (2, 0)
+                    else:
+                        wf = AsyncWorkflow(
+                            client,
+                            type="t",
+                            states=["queued"],
+                            lease_renewal=False,
+                            idle_sleep_s=0.001,
+                            batch_size=10,
+                        )
+                        wf.state("queued")(lambda ctx: complete(result=value_for(ctx.id)))
+                        try:
+                            first_w = await wf.run_once()
+                            second_w = await wf.run_once()
+                        finally:
+                            await wf.close()
+                        assert first_w.applied == 2
+                        assert second_w.applied == 2
+                    assert await adapter.execute_command("PING") == b"PONG"
+                finally:
+                    await adapter.close()
+
+            asyncio.run(run_async())
+
+        assert server.connections == 1
+        assert server.oversized_frames == 0
+        assert server.completed == {"ok": "done", "m1": "y" * 240, "m2": "y" * 240}
+        assert list(server.failed) == ["big"]
+        assert "what the handler returned cannot be stored" in server.failed["big"]
+    finally:
+        server.close()
+
+
+def _install_http_worker_stub(
+    adapter: Any,
+    claims: list[list[str]],
+    *,
+    compact: bool,
+    max_request_bytes: int,
+) -> dict[str, Any]:
+    import base64
+    import json
+
+    from ferricstore.http_adapter import _compact_value, _decode_binary_value, _json_value
+
+    state: dict[str, Any] = {
+        "claims": [list(batch) for batch in claims],
+        "completed": {},
+        "failed": {},
+        "oversized_requests": 0,
+    }
+    sync_adapter = getattr(adapter, "_sync", adapter)
+    transport = sync_adapter._transport
+
+    def _decode_arg(item: Any) -> Any:
+        return item if compact else _decode_binary_value(item)
+
+    def _run_http_command(raw_cmd: Any) -> Any:
+        if isinstance(raw_cmd, dict):
+            name = _wire_text(raw_cmd["command"]).upper()
+            payload = raw_cmd.get("payload") or {}
+            if name == "FLOW.COMPLETE":
+                flow_id = _wire_text(payload["id"])
+                raw_res = payload.get("result")
+                if isinstance(raw_res, dict) and "$bytes" in raw_res:
+                    raw_res = base64.b64decode(raw_res["$bytes"])
+                state["completed"][flow_id] = None if raw_res is None else _wire_text(raw_res)
+                return b"OK"
+            if name == "FLOW.FAIL":
+                flow_id = _wire_text(payload["id"])
+                err_val = payload.get("error", "")
+                if isinstance(err_val, dict) and "$bytes" in err_val:
+                    err_val = base64.b64decode(err_val["$bytes"])
+                state["failed"][flow_id] = _wire_text(err_val)
+                return b"OK"
+            raise AssertionError(f"unexpected structured HTTP command {name}")
+
+        args = [_decode_arg(part) for part in raw_cmd]
+        name = _wire_text(args[0]).upper()
+        if name == "FLOW.CLAIM_DUE":
+            if not state["claims"]:
+                return []
+            batch = state["claims"].pop(0)
+            return [
+                {
+                    "id": flow_id,
+                    "partition_key": "p",
+                    "lease_token": flow_id.encode("utf-8"),
+                    "fencing_token": 1,
+                    "type": "t",
+                    "state": "running",
+                    "run_state": "queued",
+                }
+                for flow_id in batch
+            ]
+        if name == "FLOW.COMPLETE":
+            flow_id = _wire_text(args[1])
+            result_val = None
+            for idx, token in enumerate(args):
+                if _wire_text(token).upper() == "RESULT" and idx + 1 < len(args):
+                    raw_res = args[idx + 1]
+                    result_val = None if raw_res is None else _wire_text(raw_res)
+            state["completed"][flow_id] = result_val
+            return b"OK"
+        if name in {"FLOW.COMPLETE_MANY", "FLOW.FAIL_MANY"}:
+            mixed = _wire_text(args[1]).upper() == "MIXED"
+            stride = 4 if mixed else 3
+            items_idx = next(
+                idx for idx, token in enumerate(args) if _wire_text(token).upper() == "ITEMS"
+            )
+            item_tokens = args[items_idx + 1 :]
+            ids = [_wire_text(item_tokens[i]) for i in range(0, len(item_tokens), stride)]
+            if name == "FLOW.COMPLETE_MANY":
+                result_val = None
+                for idx in range(2, items_idx):
+                    if _wire_text(args[idx]).upper() == "RESULT" and idx + 1 < items_idx:
+                        raw_res = args[idx + 1]
+                        result_val = None if raw_res is None else _wire_text(raw_res)
+                for flow_id in ids:
+                    state["completed"][flow_id] = result_val
+            else:
+                err_msg = ""
+                for idx in range(2, items_idx):
+                    if _wire_text(args[idx]).upper() == "ERROR" and idx + 1 < items_idx:
+                        err_msg = _wire_text(args[idx + 1])
+                for flow_id in ids:
+                    state["failed"][flow_id] = err_msg
+            return [b"OK"] * len(ids)
+        if name == "FLOW.FAIL":
+            flow_id = _wire_text(args[1])
+            err_msg = ""
+            for idx, token in enumerate(args):
+                if _wire_text(token).upper() == "ERROR" and idx + 1 < len(args):
+                    err_msg = _wire_text(args[idx + 1])
+            state["failed"][flow_id] = err_msg
+            return b"OK"
+        raise AssertionError(f"unexpected HTTP command {args!r}")
+
+    def fake_request_raw(
+        _method: str,
+        _path: str,
+        *,
+        data: bytes | None,
+        headers: Any,
+        deadline: Any,
+    ) -> tuple[int, dict[str, str], bytes]:
+        assert data is not None
+        if len(data) > max_request_bytes:
+            state["oversized_requests"] += 1
+        if compact:
+            assert transport._messagepack_codec is not None
+            body = transport._messagepack_codec.unpack_object(data, status_code=200)
+            results = [
+                {"status": "ok", "value": _compact_value(_run_http_command(cmd))}
+                for cmd in body["commands"]
+            ]
+            encoded = transport._messagepack_codec.pack(
+                {"encoding": "ferricstore-msgpack-v1", "results": results}
+            )
+            return 200, {}, encoded
+        body = json.loads(data.decode("utf-8"))
+        results = [
+            {"status": "ok", "value": _json_value(_run_http_command(cmd))}
+            for cmd in body["commands"]
+        ]
+        encoded = json.dumps({"encoding": "ferricstore-json-v1", "results": results}).encode(
+            "utf-8"
+        )
+        return 200, {}, encoded
+
+    transport._request_raw = fake_request_raw
+    return state
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("worker_kind", ["queue", "workflow"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_workers_isolate_oversized_handler_result_over_http(
+    kind: str,
+    worker_kind: str,
+    compact: bool,
+) -> None:
+    from ferricstore import (
+        AsyncFlowClient,
+        AsyncHttpAdapter,
+        FlowClient,
+        FlowWorkflow,
+        HttpAdapter,
+    )
+    from ferricstore.async_worker import AsyncQueueFlowWorker, AsyncWorkflow
+    from ferricstore.worker import QueueFlowWorker
+    from ferricstore.workflow_worker import WorkflowWorker
+
+    limit = 640
+
+    def value_for(flow_id: str) -> str:
+        if flow_id == "big":
+            return "x" * 1024
+        if flow_id in {"m1", "m2"}:
+            return "y" * 240
+        return "done"
+
+    if kind == "sync":
+        adapter = HttpAdapter(
+            "https://proxy.example.com",
+            max_request_bytes=limit,
+            compact=compact,
+        )
+        state = _install_http_worker_stub(
+            adapter,
+            [["big", "ok"], ["m1", "m2"]],
+            compact=compact,
+            max_request_bytes=limit,
+        )
+        client = FlowClient(adapter)
+        try:
+            if worker_kind == "queue":
+                worker = QueueFlowWorker(
+                    client,
+                    type="t",
+                    state="queued",
+                    lease_renewal=False,
+                    idle_sleep_s=0.001,
+                )
+                try:
+                    first = worker.run_once(lambda j: value_for(j.id))
+                    second = worker.run_once(lambda j: value_for(j.id))
+                finally:
+                    worker.close()
+                assert (first.completed, first.failed) == (1, 1)
+                assert (second.completed, second.failed) == (2, 0)
+            else:
+                wf = FlowWorkflow(client, type="t")
+                wf.state("queued", claim_payload=False, claim_record=False)(
+                    lambda ctx: complete(result=value_for(ctx.id))
+                )
+                w_worker = WorkflowWorker(
+                    wf,
+                    lease_renewal=False,
+                    idle_sleep_s=0.001,
+                    batch_size=10,
+                )
+                try:
+                    first_w = w_worker.run_once()
+                    second_w = w_worker.run_once()
+                finally:
+                    w_worker.close()
+                assert first_w.applied == 2
+                assert second_w.applied == 2
+        finally:
+            adapter.close()
+    else:
+
+        async def run_async() -> dict[str, Any]:
+            adapter = AsyncHttpAdapter(
+                "https://proxy.example.com",
+                max_request_bytes=limit,
+                compact=compact,
+            )
+            stub_state = _install_http_worker_stub(
+                adapter,
+                [["big", "ok"], ["m1", "m2"]],
+                compact=compact,
+                max_request_bytes=limit,
+            )
+            client = AsyncFlowClient(adapter)
+            try:
+                if worker_kind == "queue":
+                    worker = AsyncQueueFlowWorker(
+                        client,
+                        type="t",
+                        state="queued",
+                        lease_renewal=False,
+                        idle_sleep_s=0.001,
+                    )
+                    try:
+                        first = await worker.run_once(lambda j: value_for(j.id))
+                        second = await worker.run_once(lambda j: value_for(j.id))
+                    finally:
+                        await worker.close()
+                    assert (first.completed, first.failed) == (1, 1)
+                    assert (second.completed, second.failed) == (2, 0)
+                else:
+                    wf = AsyncWorkflow(
+                        client,
+                        type="t",
+                        states=["queued"],
+                        lease_renewal=False,
+                        idle_sleep_s=0.001,
+                        batch_size=10,
+                    )
+                    wf.state("queued")(lambda ctx: complete(result=value_for(ctx.id)))
+                    try:
+                        first_w = await wf.run_once()
+                        second_w = await wf.run_once()
+                    finally:
+                        await wf.close()
+                    assert first_w.applied == 2
+                    assert second_w.applied == 2
+            finally:
+                await adapter.close()
+            return stub_state
+
+        state = asyncio.run(run_async())
+
+    assert state["oversized_requests"] == 0
+    assert state["completed"] == {"ok": "done", "m1": "y" * 240, "m2": "y" * 240}
+    assert list(state["failed"]) == ["big"]
+    assert "what the handler returned cannot be stored" in state["failed"]["big"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_fused_queue_worker_isolates_uniform_oversized_result_over_native(kind: str) -> None:
+    from ferricstore import (
+        AsyncFlowClient,
+        AsyncProtocolAdapter,
+        FlowClient,
+        ProtocolAdapter,
+    )
+    from ferricstore.async_worker import AsyncQueueFlowWorker
+    from ferricstore.worker import QueueFlowWorker
+
+    server = _NativeWorkerFrameLimitServer([["big"], ["ok"]], max_frame_bytes=512)
+    try:
+        if kind == "sync":
+            adapter = ProtocolAdapter("127.0.0.1", server.port, heartbeat_interval=None)
+            client = FlowClient(adapter)
+            try:
+                worker = QueueFlowWorker(
+                    client,
+                    type="t",
+                    state="queued",
+                    fuse_complete_claim=True,
+                    claim_drain_batches=5,
+                    lease_renewal=False,
+                    idle_sleep_s=0.001,
+                )
+
+                def handle(j: ClaimedFlow) -> str:
+                    if j.id == "ok":
+                        worker.stop()
+                        return "done"
+                    return "x" * 1024
+
+                try:
+                    worker.run_forever(handle)
+                finally:
+                    worker.close()
+                assert (worker.stats.completed, worker.stats.failed) == (1, 1)
+                assert adapter.execute_command("PING") == b"PONG"
+            finally:
+                adapter.close()
+        else:
+
+            async def run_async() -> None:
+                adapter = AsyncProtocolAdapter("127.0.0.1", server.port, heartbeat_interval=None)
+                client = AsyncFlowClient(adapter)
+                try:
+                    worker = AsyncQueueFlowWorker(
+                        client,
+                        type="t",
+                        state="queued",
+                        fuse_complete_claim=True,
+                        lease_renewal=False,
+                        idle_sleep_s=0.001,
+                    )
+
+                    def handle_async(j: ClaimedFlow) -> str:
+                        if j.id == "ok":
+                            worker.stop()
+                            return "done"
+                        return "x" * 1024
+
+                    try:
+                        await asyncio.wait_for(worker.run(handle_async), timeout=5.0)
+                        stats = await worker.join()
+                    finally:
+                        await worker.close()
+                    assert (stats.completed, stats.failed) == (1, 1)
+                    assert await adapter.execute_command("PING") == b"PONG"
+                finally:
+                    await adapter.close()
+
+            asyncio.run(run_async())
+
+        assert server.connections == 1
+        assert server.oversized_frames == 0
+        assert server.completed == {"ok": "done"}
+        assert list(server.failed) == ["big"]
+        assert "what the handler returned cannot be stored" in server.failed["big"]
+    finally:
+        server.close()

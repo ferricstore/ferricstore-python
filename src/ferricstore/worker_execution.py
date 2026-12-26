@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Final, Protocol, cast
@@ -222,7 +223,12 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
         if error is None:
             error = exc
     if isinstance(self._drain.keeper, LeaseKeeper):
-        self._drain.keeper.close()
+        keeper_timeout = (
+            0.25
+            if deadline.expires_at is None
+            else max(0.0, deadline.expires_at - time.monotonic())
+        )
+        self._drain.keeper.close(timeout=keeper_timeout)
     for attribute in ("_executor", "_completion_executor"):
         executor = cast(ThreadPoolExecutor | None, getattr(self, attribute))
         if executor is None:

@@ -521,3 +521,144 @@ def test_async_worker_cancel_clears_prefetched_jobs_and_restart_stops_old_keeper
         await flow.close()
 
     asyncio.run(scenario())
+
+
+def test_async_lease_keeper_does_not_spin_while_renewal_is_in_flight() -> None:
+    from ferricstore.worker_lease import AsyncLeaseKeeper
+
+    async def scenario() -> None:
+        server = Server(["a"])
+
+        class SlowRenewAsyncServer(AsyncServer):
+            async def extend_lease(
+                self,
+                id: str,
+                lease_token: bytes,
+                *,
+                lease_ms: int,
+                **kwargs: Any,
+            ) -> Any:
+                await asyncio.sleep(0.12)
+                return self._server.extend_lease(
+                    id,
+                    lease_token,
+                    lease_ms=lease_ms,
+                    **kwargs,
+                )
+
+        from ferricstore.async_worker import AsyncQueueFlowWorker
+
+        worker = AsyncQueueFlowWorker(
+            SlowRenewAsyncServer(server),  # type: ignore[arg-type]
+            type="t",
+            lease_ms=60,
+            idle_sleep_s=0.001,
+        )
+        keeper = worker._drain.keeper
+        assert isinstance(keeper, AsyncLeaseKeeper)
+
+        renew_due_calls = 0
+        original_renew_due = keeper._renew_due
+
+        def counting_renew_due(loop: asyncio.AbstractEventLoop) -> None:
+            nonlocal renew_due_calls
+            renew_due_calls += 1
+            original_renew_due(loop)
+
+        keeper._renew_due = counting_renew_due  # type: ignore[method-assign]
+
+        async def slow_handler(_job: Any) -> str:
+            await asyncio.sleep(0.22)
+            return "done"
+
+        try:
+            result = await worker.run_once(slow_handler)
+        finally:
+            await worker.close()
+
+        assert result.completed == 1
+        assert len(server.renewed) >= 1
+        # Without excluding renewing batches from next_at, _renew_due spins thousands of times.
+        assert renew_due_calls <= 6
+
+        # When one batch is renewing slowly, a second batch with a future deadline still renews.
+        server2 = Server()
+        drain = WorkerDrain()
+        keeper2 = AsyncLeaseKeeper(
+            SlowRenewAsyncServer(server2),
+            drain,
+            {"slow": 30, "other": 60}.__getitem__,
+        )
+        drain.keeper = keeper2
+        calls2 = 0
+        orig2 = keeper2._renew_due
+
+        def counting2(loop: asyncio.AbstractEventLoop) -> None:
+            nonlocal calls2
+            calls2 += 1
+            orig2(loop)
+
+        keeper2._renew_due = counting2  # type: ignore[method-assign]
+        first = drain.hold([job("slow")], "slow")
+        second = drain.hold([job("other")], "other")
+        try:
+            await asyncio.sleep(0.2)
+        finally:
+            first.settle()
+            second.settle()
+            await keeper2.close()
+
+        assert {"slow", "other"} <= set(renewed_ids(server2))
+        assert calls2 <= 10
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("worker_kind", ["queue", "workflow"])
+def test_sync_worker_close_bounds_stuck_lease_renewal_without_timeout_error(
+    worker_kind: str,
+) -> None:
+    entered = threading.Event()
+    release_renew = threading.Event()
+
+    class StuckRenewServer(Server):
+        def extend_lease(
+            self,
+            id: str,
+            lease_token: bytes,
+            *,
+            lease_ms: int,
+            **kwargs: Any,
+        ) -> Any:
+            entered.set()
+            release_renew.wait(5.0)
+            return super().extend_lease(
+                id,
+                lease_token,
+                lease_ms=lease_ms,
+                **kwargs,
+            )
+
+    server = StuckRenewServer(["a"])
+
+    def wait_for_stuck_renewal(_arg: Any) -> Any:
+        assert entered.wait(2.0)
+        return complete() if worker_kind == "workflow" else "done"
+
+    worker: Any
+    if worker_kind == "queue":
+        worker = queue_worker("sync", server, lease_ms=30)
+    else:
+        worker = workflow_worker("sync", server, {"queued": wait_for_stuck_renewal}, lease_ms=30)
+
+    try:
+        if worker_kind == "queue":
+            worker.run_once(wait_for_stuck_renewal)
+        else:
+            worker.run_once()
+        started = time.monotonic()
+        worker.close(timeout=5.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.6
+    finally:
+        release_renew.set()

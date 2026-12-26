@@ -19,6 +19,7 @@ from ferricstore.worker_drain import HeldJobs, WorkerDrain
 _NEVER: Final = float("inf")
 _RENEWALS_IN_A_LEASE: Final = 3
 _SHORTEST_PAUSE_S: Final = 0.001
+_CLOSE_JOIN_TIMEOUT_S: Final = 0.25
 
 LeaseMs = Callable[[str], int]
 
@@ -79,14 +80,14 @@ class LeaseKeeper:
         """Wake the thread so it can exit once nothing is held."""
         self._look_again.set()
 
-    def close(self, timeout: float = 5.0) -> None:
+    def close(self, timeout: float = _CLOSE_JOIN_TIMEOUT_S) -> None:
         """End the thread and wait briefly for any renewal in flight to finish."""
         with self._drain.lock:
             self._closed = True
             thread = self._thread
             self._look_again.set()
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
+            thread.join(timeout=min(max(timeout, 0.0), _CLOSE_JOIN_TIMEOUT_S))
 
     def _run(self) -> None:
         current = threading.current_thread()
@@ -153,7 +154,7 @@ class AsyncLeaseKeeper:
 
     def wake(self, held: HeldJobs) -> None:
         """Set the timer to this batch when it comes before all others."""
-        if self._closed or held.renew_at == _NEVER:
+        if self._closed or held.renewing or held.renew_at == _NEVER:
             return
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
@@ -218,7 +219,10 @@ class AsyncLeaseKeeper:
                     self._tasks.add(task)
                     task.add_done_callback(self._tasks.discard)
         if batches:
-            next_at = _next_renewal(batches)
+            next_at = min(
+                (held.renew_at for held in batches if not held.renewing),
+                default=_NEVER,
+            )
             if next_at < _NEVER:
                 self._set_timer(loop, next_at)
 

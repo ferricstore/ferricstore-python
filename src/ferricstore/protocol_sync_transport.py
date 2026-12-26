@@ -46,6 +46,7 @@ from ferricstore.protocol_framing import send_frames as _send_frames
 from ferricstore.protocol_negotiation import (
     apply_hello_negotiation,
     mark_authenticated,
+    validate_request_frame_size,
     validate_unauthenticated_request_size,
 )
 from ferricstore.protocol_pipeline_codec import (
@@ -326,6 +327,7 @@ class SyncProtocolTransportMixin(_SyncProtocolStateMixin):
         header = _HEADER.pack(
             _MAGIC, _REQUEST_VERSION, flags, lane_id, opcode, request_id, len(body)
         )
+        validate_request_frame_size(self, len(header) + len(body))
         self._set_pending_request_size(request_id, len(header) + len(body))
         encode_done_ns = time.perf_counter_ns() if trace_enabled else 0
         write_started_ns = encode_done_ns

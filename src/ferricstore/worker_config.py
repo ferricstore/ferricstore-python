@@ -165,7 +165,8 @@ class WorkerConfig:
             ``value_omitted`` names it. ferricstore2 up to 0.2.13 and FerricStore up to
             0.12.26 send every value whole.
         block_ms: How long the server may hold a claim until there is work, in
-            milliseconds.
+            milliseconds. ``0`` waits indefinitely at the server, so ``run_once()`` on an idle
+            queue blocks until work arrives and ``close()`` can hit its timeout while waiting.
         claim_scan_block_ms: Used instead of ``block_ms`` after a scan of the
             worker's own partitions (``scan_before_blocking``).
         idle_sleep_s: How long to wait after a claim that found nothing, in seconds.

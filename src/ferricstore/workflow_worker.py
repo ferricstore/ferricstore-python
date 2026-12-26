@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import Sequence
@@ -135,7 +136,9 @@ class WorkflowWorker:
                 them when left out.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
-                requests than ``idle_sleep_s`` alone.
+                requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
+                so ``run_once()`` on an idle queue blocks until work arrives and ``close()``
+                can hit its timeout while waiting.
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
             max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
                 idle worker asks less often. The same as ``idle_sleep_s`` when left out.
@@ -595,7 +598,12 @@ class WorkflowWorker:
             if error is None:
                 error = exc
         if isinstance(self._drain.keeper, LeaseKeeper):
-            self._drain.keeper.close()
+            keeper_timeout = (
+                0.25
+                if deadline.expires_at is None
+                else max(0.0, deadline.expires_at - time.monotonic())
+            )
+            self._drain.keeper.close(timeout=keeper_timeout)
         if self._apply_executor is not None:
             try:
                 deadline.check(timeout_message)

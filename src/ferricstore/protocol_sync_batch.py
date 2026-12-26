@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from ferricstore.batch_core import batch_results, require_batch_items
 from ferricstore.command_waits import timeout_with_wait
-from ferricstore.errors import FerricStoreError, RequestOutcomeUnknownError
+from ferricstore.errors import (
+    FerricStoreError,
+    InvalidCommandError,
+    RequestOutcomeUnknownError,
+)
 from ferricstore.lifecycle_core import (
     DeferredCallbackFuture,
     raise_primary_with_cleanup,
@@ -44,6 +48,7 @@ from ferricstore.protocol_lifecycle import (
     PendingRequestCapacityError,
     check_batch_item_limit,
 )
+from ferricstore.protocol_negotiation import validate_request_frame_size
 from ferricstore.protocol_pipeline_codec import (
     _command_wait_s,
     _compact_pipeline_payload,
@@ -1062,42 +1067,33 @@ def _execute_batch_sequential(
     prepared_commands: list[PreparedCommand] | None,
 ) -> list[Any]:
     values: list[Any] = []
-    if routed_lane is None:
-        for command in commands:
-            try:
-                values.append(host.execute_command(*command))
-            except RequestOutcomeUnknownError:
-                raise
-            except FerricStoreError as error:
-                values.append(error)
-        return batch_results(values)
     for index, (raw_command, proto_command) in enumerate(
         zip(commands, protocol_commands, strict=True)
     ):
-        wait_s = (
-            prepared_commands[index].wait_s
-            if prepared_commands is not None
-            else _command_wait_s(raw_command)
-        )
         try:
-            if wait_s:
-                response = request(
-                    proto_command.opcode,
-                    routed_lane,
-                    proto_command.payload,
-                    proto_command.flags,
-                    wait_s=wait_s,
-                )
+            if routed_lane is None:
+                values.append(host.execute_command(*raw_command))
             else:
+                wait_s = (
+                    prepared_commands[index].wait_s
+                    if prepared_commands is not None
+                    else _command_wait_s(raw_command)
+                )
+                kwargs: dict[str, Any] = {"wait_s": wait_s} if wait_s else {}
                 response = request(
                     proto_command.opcode,
                     routed_lane,
                     proto_command.payload,
                     proto_command.flags,
+                    **kwargs,
                 )
-            values.append(host._response_value(response))
+                values.append(host._response_value(response))
         except RequestOutcomeUnknownError:
             raise
+        except InvalidCommandError as error:
+            if error.raw is None and not values:
+                raise
+            values.append(error)
         except FerricStoreError as error:
             values.append(error)
     return batch_results(values)
@@ -1294,6 +1290,7 @@ def _submit_commands_on_host(
                     request_id,
                     len(body),
                 )
+                validate_request_frame_size(host, len(header) + len(body))
                 host._set_pending_request_size(request_id, len(header) + len(body))
                 frames.extend(frame_parts(header, body))
 

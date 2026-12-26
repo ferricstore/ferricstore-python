@@ -30,6 +30,18 @@ The project is currently public alpha. APIs may change before `1.0`.
   crashed-flow routing, async `FencedItem` validation parity, scoped duplicate
   map key tolerance on non-OK error frames, `__slots__`/frozen exception origin
   marking, and omitted-payload hydration when `payload_size` is missing.
+- Fixed an async lease-keeper CPU spin where `AsyncLeaseKeeper._renew_due`
+  repeatedly scheduled 0ms timers while an in-flight renewal was still pending.
+- Capped sync `LeaseKeeper.close()` daemon-thread joins to `0.25s` so stuck
+  background lease renewals cannot block `worker.close()` for the full deadline
+  or trigger `CloseTimeoutError`.
+- Documented `block_ms=0` indefinite server blocking behavior on sync and async
+  worker configuration and runtime docstrings.
+- Enforced server-advertised native request frame limits (`max_frame_bytes` /
+  `max_request_bytes`) locally before writing to the socket so oversized
+  requests fail cleanly with `InvalidCommandError` without disconnecting shared
+  connections, and isolated oversized native and HTTP (`request_too_large`)
+  handler results per Flow across sync and async queue and workflow workers.
 
 ## 0.21.0 - 2026-12-26
 

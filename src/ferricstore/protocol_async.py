@@ -51,7 +51,9 @@ from ferricstore.protocol_framing import ResponseIdentity
 from ferricstore.protocol_lifecycle import PendingRequestCapacityError
 from ferricstore.protocol_negotiation import (
     apply_hello_negotiation,
+    effective_server_max_frame_bytes,
     mark_authenticated,
+    validate_request_frame_size,
     validate_unauthenticated_request_size,
 )
 from ferricstore.protocol_pipeline_codec import _expected_payload_collection_items
@@ -750,6 +752,7 @@ class AsyncProtocolAdapter(
                 "max_pending_request_bytes",
                 pending_budget.max_bytes,
             ),
+            max_frame_bytes=effective_server_max_frame_bytes(self),
         )
         validate_unauthenticated_request_size(self, len(body))
         flags = extra_flags
@@ -758,6 +761,7 @@ class AsyncProtocolAdapter(
         header = _HEADER.pack(
             _MAGIC, _REQUEST_VERSION, flags, lane_id, opcode, request_id, len(body)
         )
+        validate_request_frame_size(self, len(header) + len(body))
         self._set_pending_request_size(request_id, len(header) + len(body))
         writer.write(header)
         if body:
@@ -882,6 +886,8 @@ class AsyncProtocolAdapter(
                     trace = await self._send(opcode, lane_id, request_id, payload, flags)
                 except PendingRequestCapacityError as capacity_error:
                     raise FerricStoreError(str(capacity_error)) from capacity_error
+                except InvalidCommandError:
+                    raise
                 except BaseException as write_error:
                     if isinstance(write_error, asyncio.CancelledError):
                         if writer is not None:
@@ -968,6 +974,7 @@ class AsyncProtocolAdapter(
                 request_id,
                 len(payload),
             )
+            validate_request_frame_size(self, len(header) + len(payload))
             writer.write(header)
             if payload:
                 writer.write(payload)

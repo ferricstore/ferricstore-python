@@ -40,6 +40,7 @@ from ferricstore.protocol_flow_codec import (
 )
 from ferricstore.protocol_framing import frame_parts
 from ferricstore.protocol_framing import send_frames as _send_frames
+from ferricstore.protocol_negotiation import validate_request_frame_size
 from ferricstore.protocol_pipeline_codec import _command_wait_s
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
@@ -184,6 +185,7 @@ def sync_send_no_reply(
             request_id,
             len(payload),
         )
+        validate_request_frame_size(adapter, len(header) + len(payload))
         write_timeout = _timeout_with_deadline(
             adapter.timeout,
             _sync_adapter_deadline(adapter),

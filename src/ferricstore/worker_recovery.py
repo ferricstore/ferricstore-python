@@ -14,6 +14,7 @@ from ferricstore.errors import (
     FerricStoreError,
     FlowNotFoundError,
     FlowWrongStateError,
+    HttpError,
     InvalidCommandError,
     OverloadedError,
     RequestOutcomeUnknownError,
@@ -120,10 +121,29 @@ def concerns_one_batch(error: BaseException) -> bool:
     )
 
 
+def is_local_size_failure(error: BaseException) -> bool:
+    """Whether the SDK refused a request locally because it exceeded a frame or body byte limit."""
+    if isinstance(error, HttpError):
+        return (
+            error.status_code is None
+            and error.error_code == "request_too_large"
+            and error.raw is None
+            and error.results is None
+        )
+    return (
+        isinstance(error, InvalidCommandError)
+        and error.raw is None
+        and error.results is None
+        and "max_frame_bytes" in str(error)
+    )
+
+
 def is_local_failure(error: BaseException) -> bool:
     """Whether it was raised here, before the server was asked."""
     if isinstance(error, InvalidCommandError):
         return error.raw is None and error.results is None
+    if is_local_size_failure(error):
+        return True
     return not isinstance(error, (FerricStoreError, OSError, asyncio.TimeoutError))
 
 
@@ -235,6 +255,7 @@ __all__ = [
     "is_after_step",
     "is_from_handler",
     "is_local_failure",
+    "is_local_size_failure",
     "logger",
     "lost_the_server",
     "unstorable_message",

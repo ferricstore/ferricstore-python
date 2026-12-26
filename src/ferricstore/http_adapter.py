@@ -517,6 +517,16 @@ class HttpAdapter:
             return self._transport.messagepack_size(body)
         return len(_encode_json_bytes(body))
 
+    def _validate_single_command_size(self, args: Sequence[Any]) -> None:
+        encoded = self._encode_command(args, 0)
+        if self._request_body_size([encoded]) > self._transport.max_request_bytes:
+            raise HttpError(
+                "FerricStore HTTP endpoint request exceeds max_request_bytes",
+                error_code="request_too_large",
+                retryable=False,
+                safe_to_retry=False,
+            )
+
     def execute_batch_ordered(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
         """The same as ``execute_batch``: over HTTP the order is always kept.
 

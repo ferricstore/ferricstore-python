@@ -17,12 +17,18 @@ from ferricstore.batch_core import BatchValueMatcher
 from ferricstore.client_helpers import _job_mutation_command_args
 from ferricstore.errors import FerricStoreError
 from ferricstore.mutation_core import JobMutation, MutationBatchPlan, MutationKind
-from ferricstore.protocol_codec import encode_value as _encode_protocol_value
+from ferricstore.protocol_common import _encode_request_body
+from ferricstore.protocol_constants import _HEADER
+from ferricstore.protocol_negotiation import (
+    effective_server_max_frame_bytes,
+    validate_request_frame_size,
+)
 from ferricstore.worker_models import QueueFlowWorkerResult
 from ferricstore.worker_recovery import (
     Settlement,
     from_handler,
     is_local_failure,
+    is_local_size_failure,
     unstorable_message,
 )
 from ferricstore.workflow_applied import AppliedWorkflowStep
@@ -97,6 +103,18 @@ def _ask(request: Request, count: int, settlement: Settlement, operation: str) -
     return settlement.count(response, count, operation=operation)
 
 
+def _native_executor(executor: Any) -> Any:
+    if callable(getattr(executor, "_build_protocol_command", None)):
+        return executor
+    children = getattr(executor, "adapters", None)
+    if isinstance(children, (list, tuple)) and children:
+        return _native_executor(children[0])
+    mapping = getattr(executor, "_adapters", None)
+    if isinstance(mapping, dict) and mapping:
+        return _native_executor(next(iter(mapping.values())))
+    return None
+
+
 def _refusal(client: Any, mutation: Callable[[], JobMutation]) -> Exception | None:
     """Why the command that ends a Flow this way cannot be made, or ``None``."""
     codec = getattr(client, "codec", None)
@@ -105,18 +123,26 @@ def _refusal(client: Any, mutation: Callable[[], JobMutation]) -> Exception | No
     try:
         args = _job_mutation_command_args(codec, mutation(), now_ms=0)
         executor = getattr(client, "executor", None)
-        build = getattr(executor, "_build_protocol_command", None)
-        if callable(build):
-            command = build(*args)
+        native = _native_executor(executor)
+        if native is not None:
+            command = native._build_protocol_command(*args)
             payload = getattr(command, "payload", None)
-            if isinstance(payload, dict):
-                _encode_protocol_value(payload)
+            if isinstance(payload, (dict, bytes)):
+                body, _compressed = _encode_request_body(
+                    payload,
+                    compression=getattr(native, "compression", "none") or "none",
+                    max_frame_bytes=effective_server_max_frame_bytes(executor),
+                )
+                validate_request_frame_size(executor, _HEADER.size + len(body))
         else:
-            encode_http = getattr(executor, "_encode_command", None) or getattr(
-                getattr(executor, "_sync", None), "_encode_command", None
-            )
-            if callable(encode_http):
-                encode_http(args, 0)
+            http_executor = getattr(executor, "_sync", executor)
+            validate_http = getattr(http_executor, "_validate_single_command_size", None)
+            if callable(validate_http):
+                validate_http(args)
+            else:
+                encode_http = getattr(http_executor, "_encode_command", None)
+                if callable(encode_http):
+                    encode_http(args, 0)
     except Exception as error:
         return error
     return None
@@ -220,22 +246,73 @@ def _complete_jobs(
             raise
         refusals = [_refusal(client, partial(_completion, *each)) for each in results]
         if not any(refusals):
+            if len(results) > 1 and is_local_size_failure(error):
+                completed = yield from _complete_one_by_one(
+                    client, results, settlement=settlement, failures=inline_failures
+                )
+                return completed, inline_failures
             raise
     storable = [each for each, refusal in zip(results, refusals, strict=True) if refusal is None]
-    completed = 0
-    if storable:
-        completed = yield from _complete_storable(
-            client, storable, same=False, independent=independent, settlement=settlement
-        )
-    return completed, [
+    failed = [
         (job, refusal)
         for (job, _result), refusal in zip(results, refusals, strict=True)
         if refusal is not None
     ]
+    completed = 0
+    if storable:
+        try:
+            completed = yield from _complete_storable(
+                client,
+                storable,
+                same=False,
+                independent=independent,
+                settlement=settlement,
+                failures=inline_failures,
+            )
+        except Exception as error:
+            if len(storable) > 1 and is_local_size_failure(error):
+                completed = yield from _complete_one_by_one(
+                    client, storable, settlement=settlement, failures=inline_failures
+                )
+            else:
+                raise
+        failed.extend(inline_failures)
+    return completed, failed
 
 
 def _completion(job: Any, result: Any) -> JobMutation:
     return JobMutation(MutationKind.COMPLETE, job, {"result": result})
+
+
+def _complete_one_by_one(
+    client: Any,
+    results: Sequence[Handled],
+    *,
+    settlement: Settlement,
+    failures: list[tuple[Any, Exception]] | None = None,
+) -> Steps[int]:
+    completed = 0
+    for job, result in results:
+        try:
+            completed += yield from _ask(
+                partial(
+                    client.complete,
+                    job.id,
+                    lease_token=job.lease_token,
+                    fencing_token=job.fencing_token,
+                    partition_key=job.partition_key,
+                    result=result,
+                    return_record=False,
+                ),
+                1,
+                settlement,
+                "FLOW.COMPLETE",
+            )
+        except Exception as error:
+            if failures is None or not is_local_failure(error):
+                raise
+            failures.append((job, error))
+    return completed
 
 
 def _complete_storable(
@@ -267,28 +344,14 @@ def _complete_storable(
                 "FLOW.COMPLETE batch",
             )
         )
-    completed = 0
-    for job, result in results:
-        try:
-            completed += yield from _ask(
-                partial(
-                    client.complete,
-                    job.id,
-                    lease_token=job.lease_token,
-                    fencing_token=job.fencing_token,
-                    partition_key=job.partition_key,
-                    result=result,
-                    return_record=False,
-                ),
-                1,
-                settlement,
-                "FLOW.COMPLETE",
-            )
-        except Exception as error:
-            if failures is None or not is_local_failure(error):
-                raise
-            failures.append((job, error))
-    return completed
+    return (
+        yield from _complete_one_by_one(
+            client,
+            results,
+            settlement=settlement,
+            failures=failures,
+        )
+    )
 
 
 def _end_failed(
@@ -366,17 +429,29 @@ def settle_workflow_batch(
         remaining = open_jobs[send.sent_count :]
         refusals = [_refusal(client, partial(mutation, *each)) for each in remaining]
         if not any(refusals):
-            raise
-        storable = [
-            each for each, refusal in zip(remaining, refusals, strict=True) if refusal is None
-        ]
-        unstored = [
-            (job, refusal)
-            for (job, _outcome), refusal in zip(remaining, refusals, strict=True)
-            if refusal is not None
-        ]
-        if storable:
-            yield from send.all(storable)
+            if len(remaining) > 1 and is_local_size_failure(error):
+                yield from send.one_by_one(remaining, failures=inline_failures)
+                unstored = inline_failures
+            else:
+                raise
+        else:
+            storable = [
+                each for each, refusal in zip(remaining, refusals, strict=True) if refusal is None
+            ]
+            unstored = [
+                (job, refusal)
+                for (job, _outcome), refusal in zip(remaining, refusals, strict=True)
+                if refusal is not None
+            ]
+            if storable:
+                try:
+                    yield from send.all(storable, failures=inline_failures)
+                except Exception as storable_error:
+                    if len(storable) > 1 and is_local_size_failure(storable_error):
+                        yield from send.one_by_one(storable, failures=inline_failures)
+                    else:
+                        raise
+                unstored.extend(inline_failures)
     else:
         unstored = inline_failures
     if not unstored:
@@ -426,14 +501,7 @@ class _Outcomes:
             return
         apply_job_mutations = getattr(self._client, "apply_job_mutations", None)
         if not callable(apply_job_mutations):
-            for index, (job, outcome) in enumerate(handled):
-                try:
-                    yield from self._same([job], outcome)
-                except Exception as error:
-                    if failures is None or not is_local_failure(error):
-                        raise
-                    failures.append((job, error))
-                self.sent_count = index + 1
+            yield from self.one_by_one(handled, failures=failures)
             return
         plan = MutationBatchPlan.build(self._mutation(job, outcome) for job, outcome in handled)
         self._settlement.taken += yield from _ask(
@@ -443,6 +511,21 @@ class _Outcomes:
             "Flow workflow mutation batch",
         )
         self.sent_count = len(handled)
+
+    def one_by_one(
+        self,
+        handled: Sequence[Handled],
+        *,
+        failures: list[tuple[Any, Exception]] | None = None,
+    ) -> Steps[None]:
+        for index, (job, outcome) in enumerate(handled):
+            try:
+                yield from self._same([job], outcome)
+            except Exception as error:
+                if failures is None or not is_local_failure(error):
+                    raise
+                failures.append((job, error))
+            self.sent_count = index + 1
 
     def _same(self, jobs: Sequence[Any], outcome: Any) -> Steps[None]:
         self._settlement.taken += yield from _ask(

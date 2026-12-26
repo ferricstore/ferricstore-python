@@ -165,7 +165,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
                 which a handler failed is finished on its own.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
-                requests than ``idle_sleep_s`` alone.
+                requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
+                so ``run_once()`` on an idle queue blocks until work arrives and ``close()``
+                can hit its timeout while waiting.
             producer_loop_thread: ``True`` sends new Flows from a thread of their own. Only
                 when it knows the address.
             exception_policy: What to do when the handler raises: ``"retry"`` (the default)

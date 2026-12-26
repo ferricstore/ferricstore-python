@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ferricstore.errors import FerricStoreError
+from ferricstore.errors import FerricStoreError, InvalidCommandError
 from ferricstore.protocol_common import _map_get
 
 #: The oldest FerricStore server this package works with.
@@ -66,6 +66,7 @@ class NegotiatedProtocolCapabilities:
     compact_pubsub_publish: bool
     compact_stream_xadd: bool
     claim_preference: bool
+    max_frame_bytes: int | None = None
 
 
 def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
@@ -82,6 +83,12 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
     max_response_bytes = _positive_int(
         _map_get(limits, "max_response_bytes"),
         field="limits.max_response_bytes",
+    )
+    server_max_frame_bytes = _minimum_optional_limit(
+        _optional_positive_int(_map_get(limits, "max_frame_bytes"), field="limits.max_frame_bytes"),
+        _optional_positive_int(
+            _map_get(limits, "max_request_bytes"), field="limits.max_request_bytes"
+        ),
     )
     response_codecs = _required_map(capabilities, "response_codecs")
     compact_opcodes = _required_map(response_codecs, "compact_response_opcodes")
@@ -132,6 +139,7 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         compact_pubsub_publish=compact_pubsub_publish,
         compact_stream_xadd=compact_stream_xadd,
         claim_preference=_map_get(capabilities, "claim_preference") is True,
+        max_frame_bytes=server_max_frame_bytes,
     )
 
 
@@ -155,6 +163,7 @@ def apply_hello_negotiation(adapter: Any, value: Any) -> NegotiatedProtocolCapab
     adapter._auth_required = negotiated.auth_required
     adapter._authenticated = not negotiated.auth_required
     adapter._negotiated_capabilities = negotiated
+    adapter._server_max_frame_bytes = negotiated.max_frame_bytes
     adapter._compact_pipeline = negotiated.compact_pipeline
     adapter._compact_pubsub_publish = negotiated.compact_pubsub_publish
     adapter._compact_stream_xadd = negotiated.compact_stream_xadd
@@ -174,6 +183,7 @@ def reset_hello_negotiation(adapter: Any) -> None:
     adapter._auth_required = False
     adapter._authenticated = False
     adapter._negotiated_capabilities = None
+    adapter._server_max_frame_bytes = None
     adapter._compact_pipeline = False
     adapter._compact_pubsub_publish = False
     adapter._compact_stream_xadd = False
@@ -196,6 +206,41 @@ def validate_unauthenticated_request_size(adapter: Any, body_bytes: int) -> None
     ):
         raise FerricStoreError(
             "authenticate before submitting requests larger than the unauthenticated 64 KiB limit"
+        )
+
+
+def effective_server_max_frame_bytes(adapter: Any) -> int | None:
+    """Return the tightest server-advertised request frame limit known to an adapter or pool."""
+    limit = getattr(adapter, "_server_max_frame_bytes", None)
+    if type(limit) is int and limit > 0:
+        return limit
+    children: Any = getattr(adapter, "adapters", None)
+    if isinstance(children, (list, tuple)):
+        limits = [
+            value
+            for child in children
+            if (value := effective_server_max_frame_bytes(child)) is not None
+        ]
+        if limits:
+            return min(limits)
+    mapping = getattr(adapter, "_adapters", None)
+    if isinstance(mapping, dict):
+        limits = [
+            value
+            for child in list(mapping.values())
+            if (value := effective_server_max_frame_bytes(child)) is not None
+        ]
+        if limits:
+            return min(limits)
+    return None
+
+
+def validate_request_frame_size(adapter: Any, frame_bytes: int) -> None:
+    """Refuse a request frame locally if it exceeds the server-advertised frame limit."""
+    limit = effective_server_max_frame_bytes(adapter)
+    if limit is not None and frame_bytes > limit:
+        raise InvalidCommandError(
+            f"protocol request frame size {frame_bytes} exceeds server max_frame_bytes={limit}"
         )
 
 
@@ -306,6 +351,20 @@ def _minimum_limit(configured: int | None, negotiated: int) -> int:
     return negotiated if configured is None else min(configured, negotiated)
 
 
+def _minimum_optional_limit(first: int | None, second: int | None) -> int | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return min(first, second)
+
+
+def _optional_positive_int(value: Any, *, field: str) -> int | None:
+    if value is None:
+        return None
+    return _positive_int(value, field=field)
+
+
 def _positive_int(value: Any, *, field: str) -> int:
     parsed = _plain_int(value)
     if parsed is None or parsed <= 0:
@@ -339,8 +398,10 @@ __all__ = [
     "FlowQueryCapabilities",
     "NegotiatedProtocolCapabilities",
     "apply_hello_negotiation",
+    "effective_server_max_frame_bytes",
     "mark_authenticated",
     "parse_hello_capabilities",
     "reset_hello_negotiation",
+    "validate_request_frame_size",
     "validate_unauthenticated_request_size",
 ]

@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ferricstore.batch_core import batch_results, require_batch_items, run_async_fanout
-from ferricstore.errors import FerricStoreError, RequestOutcomeUnknownError
+from ferricstore.errors import (
+    FerricStoreError,
+    InvalidCommandError,
+    RequestOutcomeUnknownError,
+)
 from ferricstore.protocol_commands import (
     _compact_pipeline_payload_from_raw,
 )
@@ -474,42 +478,33 @@ async def _execute_async_batch_sequential(
     prepared_commands: list[PreparedCommand] | None,
 ) -> list[Any]:
     values: list[Any] = []
-    if routed_lane is None:
-        for command in commands:
-            try:
-                values.append(await host.execute_command(*command))
-            except RequestOutcomeUnknownError:
-                raise
-            except FerricStoreError as error:
-                values.append(error)
-        return batch_results(values)
     for index, (raw_command, proto_command) in enumerate(
         zip(commands, protocol_commands, strict=True)
     ):
-        wait_s = (
-            prepared_commands[index].wait_s
-            if prepared_commands is not None
-            else _command_wait_s(raw_command)
-        )
         try:
-            if wait_s:
-                response = await request(
-                    proto_command.opcode,
-                    routed_lane,
-                    proto_command.payload,
-                    proto_command.flags,
-                    wait_s=wait_s,
-                )
+            if routed_lane is None:
+                values.append(await host.execute_command(*raw_command))
             else:
+                wait_s = (
+                    prepared_commands[index].wait_s
+                    if prepared_commands is not None
+                    else _command_wait_s(raw_command)
+                )
+                kwargs: dict[str, Any] = {"wait_s": wait_s} if wait_s else {}
                 response = await request(
                     proto_command.opcode,
                     routed_lane,
                     proto_command.payload,
                     proto_command.flags,
+                    **kwargs,
                 )
-            values.append(host._response_value(response))
+                values.append(host._response_value(response))
         except RequestOutcomeUnknownError:
             raise
+        except InvalidCommandError as error:
+            if error.raw is None and not values:
+                raise
+            values.append(error)
         except FerricStoreError as error:
             values.append(error)
     return batch_results(values)
