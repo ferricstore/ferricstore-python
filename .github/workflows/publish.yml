@@ -63,10 +63,8 @@ jobs:
           if-no-files-found: error
 
   integration:
-    name: FerricStore integration
+    name: ferricstore2 integration
     runs-on: ubuntu-latest
-    env:
-      FERRICSTORE_IMAGE: quay.io/ferricstore/ferricstore:0.12.19@sha256:91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d
 
     steps:
       - name: Checkout
@@ -83,17 +81,20 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
+      - name: Resolve ferricstore2 binary
+        run: echo "FERRICSTORE_BINARY=$(scripts/ensure_ferricstore2.sh)" >> "$GITHUB_ENV"
+
       - name: Run native integration tests
         run: scripts/run_native_integration.sh
-      - name: Run authenticated TLS HTTP/1.1 integration tests
+
+      - name: Run authenticated TLS HTTP/1.1 (JSON) integration tests
         env:
-          FERRICSTORE_IMAGE: quay.io/ferricstore/ferricstore:0.12.19@sha256:91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d
-          FERRICSTORE_HTTP2: "0"
+          FERRICSTORE_HTTP_COMPACT: "0"
         run: scripts/run_http_integration.sh
-      - name: Run authenticated TLS HTTP/2 integration tests
+
+      - name: Run authenticated TLS HTTP/1.1 (MessagePack) integration tests
         env:
-          FERRICSTORE_IMAGE: quay.io/ferricstore/ferricstore:0.12.19@sha256:91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d
-          FERRICSTORE_HTTP2: "1"
+          FERRICSTORE_HTTP_COMPACT: "1"
         run: scripts/run_http_integration.sh
 
   publish:

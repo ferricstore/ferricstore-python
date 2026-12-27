@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import ssl
 import threading
 import time
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -24,9 +26,30 @@ pytestmark = pytest.mark.skipif(
 URL = os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 
 
+def _client_options() -> dict[str, Any]:
+    if not URL.startswith(("http://", "https://")):
+        return {}
+    options: dict[str, Any] = {"max_connections": 4}
+    username = os.environ.get("FERRICSTORE_USERNAME")
+    password = os.environ.get("FERRICSTORE_PASSWORD")
+    ca_file = os.environ.get("FERRICSTORE_CA_FILE")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
+    if username is not None:
+        options["username"] = username
+    if password is not None:
+        options["password"] = password
+    if ca_file is not None:
+        context = ssl.create_default_context(cafile=ca_file)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        options["ssl_context"] = context
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
+    return options
+
+
 @pytest.fixture
 def client() -> Iterator[FlowClient]:
-    client = FlowClient.from_url(URL)
+    client = FlowClient.from_url(URL, **_client_options())
     try:
         try:
             client.release(f"no-such-flow-{uuid.uuid4().hex}", lease_token=b"none", fencing_token=1)
@@ -131,7 +154,7 @@ def test_a_drained_async_worker_hands_back_what_it_did_not_finish(client: FlowCl
         )
 
     async def scenario() -> None:
-        async_client = AsyncFlowClient.from_url(URL)
+        async_client = AsyncFlowClient.from_url(URL, **_client_options())
         started = asyncio.Event()
 
         async def handler(job: ClaimedFlow) -> None:

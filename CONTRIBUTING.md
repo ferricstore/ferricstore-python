@@ -30,14 +30,16 @@ python -m build
 twine check dist/*
 ```
 
-Run the Docker-backed integration test when touching protocol behavior:
+Run the live `ferricstore2` integration tests when touching protocol or transport behavior:
 
 ```bash
-docker compose up -d ferricstore
-python scripts/wait_for_ferricstore.py
-FERRICSTORE_INTEGRATION=1 pytest tests/integration
-docker compose down -v
+scripts/run_native_integration.sh
+FERRICSTORE_HTTP_COMPACT=0 scripts/run_http_integration.sh
+FERRICSTORE_HTTP_COMPACT=1 scripts/run_http_integration.sh
 ```
+
+Set `FERRICSTORE_BINARY=/path/to/ferricstore2` to test against a local binary instead of the
+pinned `v0.2.15` release downloaded by `scripts/ensure_ferricstore2.sh`.
 
 If `python -m build` is unavailable:
 

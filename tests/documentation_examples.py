@@ -6,8 +6,8 @@ one guide belong together: a later one may use what an earlier one made. A ``tex
 after it shows what it prints.
 
 Guides say in comments that readers do not see what cannot be run: ``<!-- not run: reason -->``
-above a block, ``<!-- needs: FerricStore 0.12.25 -->`` above one that an older server may refuse,
-and ``<!-- examples run on: ferricstore -->`` in a page for one of the servers.
+above a block, ``<!-- needs: ferricstore2 0.2.15 -->`` above one that an older server may refuse,
+and ``<!-- examples run on: legacy -->`` in a page for deprecated legacy commands.
 
 A comment may use ``client`` without making it: a ``FlowClient``, or an ``AsyncFlowClient`` when
 the example awaits. Comments about a workflow's context may use ``ctx`` as well.

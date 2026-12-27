@@ -2,75 +2,110 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-COMPOSE_FILE="$ROOT_DIR/docker-compose.yml"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-ferricstore-python-native-integration}"
-PYTHON_TEST_IMAGE="${FERRICSTORE_PYTHON_TEST_IMAGE:-python:3.13-alpine@sha256:540c7d91f98ff6880174c40e99067bf5941eb54d818a7a5e094d188b196a934d}"
+BINARY="$("$ROOT_DIR/scripts/ensure_ferricstore2.sh")"
 
-# The SDK test process runs beside FerricStore in the Compose network. This
-# avoids Docker Desktop corrupting or stalling native protocol traffic through
-# a published host port while preserving the same topology behavior as Linux CI.
-export FERRICSTORE_PORT="${FERRICSTORE_PORT:-0}"
-export FERRICSTORE_NATIVE_ADVERTISE_HOST="${FERRICSTORE_NATIVE_ADVERTISE_HOST:-ferricstore}"
-export FERRICSTORE_NATIVE_ADVERTISE_PORT="${FERRICSTORE_NATIVE_ADVERTISE_PORT:-6388}"
+if [[ -n "${PYTHON:-}" ]]; then
+  PYTHON_BIN="$PYTHON"
+elif [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
+  PYTHON_BIN="$VIRTUAL_ENV/bin/python"
+elif [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+else
+  PYTHON_BIN="$(command -v python || command -v python3)"
+fi
 
-compose() {
-  docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
-}
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ferricstore-python-native-integration.XXXXXX")"
+DATA_DIR="$WORK_DIR/data"
+READY_LOG="$WORK_DIR/ferricstore2.out"
+STDERR_LOG="$WORK_DIR/ferricstore2.err"
+SERVER_PID=""
 
 cleanup() {
   local exit_status=$?
 
   if [[ "$exit_status" -ne 0 ]]; then
-    compose logs --no-color --tail=240 ferricstore >&2 || true
+    if [[ -f "$READY_LOG" ]]; then
+      echo "=== ferricstore2 stdout ===" >&2
+      tail -n 200 "$READY_LOG" >&2 || true
+    fi
+    if [[ -f "$STDERR_LOG" ]]; then
+      echo "=== ferricstore2 stderr ===" >&2
+      tail -n 200 "$STDERR_LOG" >&2 || true
+    fi
   fi
-  if [[ "${KEEP_COMPOSE:-0}" != "1" ]]; then
-    compose down -v --remove-orphans >/dev/null 2>&1 || true
+
+  if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    for _ in {1..50}; do
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+      kill -9 "$SERVER_PID" 2>/dev/null || true
+    fi
+    wait "$SERVER_PID" 2>/dev/null || true
   fi
+
+  case "$WORK_DIR" in
+    *ferricstore-python-native-integration.*) rm -rf "$WORK_DIR" ;;
+  esac
 }
 
 trap cleanup EXIT
 
-compose down -v --remove-orphans >/dev/null 2>&1 || true
-compose up -d ferricstore
+mkdir -p "$DATA_DIR"
+env -u FERRICSTORE_BINARY -u FERRICSTORE_HTTP_COMPACT "$BINARY" \
+  --data-dir "$DATA_DIR" \
+  --host 127.0.0.1 \
+  --port "${FERRICSTORE_PORT:-0}" \
+  --shards "${FERRICSTORE_SHARDS:-4}" \
+  --client-clock true \
+  >"$READY_LOG" 2>"$STDERR_LOG" &
+SERVER_PID=$!
 
-container_id="$(compose ps -q ferricstore)"
-if [[ -z "$container_id" ]]; then
-  echo "FerricStore Compose container was not created" >&2
+PORT=""
+for _ in {1..200}; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "ferricstore2 exited before reporting READY" >&2
+    exit 1
+  fi
+  if grep -q '^READY ' "$READY_LOG" 2>/dev/null; then
+    PORT="$(sed -n 's/^READY .*port=\([0-9][0-9]*\).*/\1/p' "$READY_LOG" | head -n 1)"
+    if [[ -n "$PORT" ]]; then
+      break
+    fi
+  fi
+  sleep 0.1
+done
+
+if [[ -z "$PORT" ]]; then
+  echo "Timed out waiting for ferricstore2 READY line" >&2
   exit 1
 fi
 
-network_name="$(
-  docker inspect \
-    --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{"\n"}}{{end}}' \
-    "$container_id" | sed -n '1p'
-)"
-if [[ -z "$network_name" ]]; then
-  echo "FerricStore Compose network could not be resolved" >&2
-  exit 1
-fi
+URL="ferric://127.0.0.1:${PORT}"
+
+env \
+  PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" \
+  FERRICSTORE_URL="$URL" \
+  FERRICSTORE_HOST="127.0.0.1" \
+  FERRICSTORE_PORT="$PORT" \
+  FERRICSTORE_WAIT_SECONDS="${FERRICSTORE_WAIT_SECONDS:-60}" \
+  FERRICSTORE_WAIT_STABLE_SECONDS="${FERRICSTORE_WAIT_STABLE_SECONDS:-0}" \
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/wait_for_ferricstore.py"
 
 if [[ "$#" -eq 0 ]]; then
   set -- tests/integration
 fi
 
-docker run --rm \
-  --network "$network_name" \
-  --volume "$ROOT_DIR:/sdk:ro" \
-  --workdir /sdk \
-  --env PYTHONPATH=/sdk/src \
-  --env PYTHONDONTWRITEBYTECODE=1 \
-  --env PIP_DISABLE_PIP_VERSION_CHECK=1 \
-  --env PIP_ROOT_USER_ACTION=ignore \
-  --env FERRICSTORE_INTEGRATION=1 \
-  --env FERRICSTORE_DISPOSABLE=1 \
-  --env FERRICSTORE_URL=ferric://ferricstore:6388 \
-  --env FERRICSTORE_HOST=ferricstore \
-  --env FERRICSTORE_PORT=6388 \
-  --env FERRICSTORE_WAIT_SECONDS="${FERRICSTORE_WAIT_SECONDS:-180}" \
-  --env FERRICSTORE_WAIT_STABLE_SECONDS="${FERRICSTORE_WAIT_STABLE_SECONDS:-5}" \
-  "$PYTHON_TEST_IMAGE" \
-  sh -c '
-    python scripts/wait_for_ferricstore.py
-    python -m pip install -q "pytest==9.0.3" ".[langchain]"
-    python -m pytest -p no:cacheprovider "$@"
-  ' native-integration "$@"
+env \
+  PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" \
+  PYTHONDONTWRITEBYTECODE=1 \
+  FERRICSTORE_BINARY="$BINARY" \
+  FERRICSTORE_INTEGRATION=1 \
+  FERRICSTORE_URL="$URL" \
+  FERRICSTORE_HOST="127.0.0.1" \
+  FERRICSTORE_PORT="$PORT" \
+  "$PYTHON_BIN" -m pytest -p no:cacheprovider "$@"

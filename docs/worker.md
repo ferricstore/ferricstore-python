@@ -299,8 +299,7 @@ A Flow that is handed back uses up no attempt. A sync handler that is still runn
 when the time is up cannot be stopped, because Python cannot stop a thread, but
 nothing it still sends for its Flow is taken.
 
-Handing back needs ferricstore2 0.2.11 or newer. With another server `drain()`
-finishes what is done and then raises, and the rest waits for its lease to run out.
+Handing back requires `ferricstore2` 0.2.11 or newer.
 
 | Call | Flows that run | Flows claimed but not started |
 | --- | --- | --- |

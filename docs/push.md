@@ -16,7 +16,7 @@ yourself, and you handle errors yourself.
 | Who asks | The worker, for each batch | Nobody. You grant credits. |
 | Finish, retry, fail | Done for you | You call `complete`, `retry` or `fail` |
 | Payload | Comes with the Flow | You read it |
-| Works with | FerricStore, ferricstore2, native and HTTP | ferricstore2, native (`ferric://`) |
+| Works with | native and HTTP | native (`ferric://`, `ferrics://`) |
 
 ## A push worker
 

@@ -100,27 +100,21 @@ other services an idempotency key.
 | [Governance](docs/governance.md) | Approvals, budgets, limits, and calls that must not happen twice. |
 | [Queries](docs/queries.md) and [history](docs/history.md) | What failed today, and why. Go back and run it again. |
 | [Push](docs/push.md) | The server sends the work, for things a user waits for. |
-| [LangGraph and LangChain](docs/langgraph.md) | Threads and memory of agents, kept by the server. |
+| [LangGraph and LangChain](docs/langgraph.md) | Workflow bridge (`LangGraphFlow`); legacy KV saver/store deprecated. |
 | [Check a workflow](docs/check.md) | `python -m ferricstore.check .` finds states that lead nowhere before you run anything. |
-| [Key-value stores](docs/key-value.md) | Caches, locks, counters, streams. |
+| [Key-value stores](docs/key-value.md) | Deprecated legacy KV API (not served by `ferricstore2`). |
 
 [All guides](docs/index.md). Every class and method also has a comment with an example:
 `help(ferricstore.QueueClient)`.
 
-## Two servers
+## Server
 
-| | ferricstore2 | FerricStore |
-| --- | --- | --- |
-| Queues, workflows, schedules, governance, queries | yes | yes |
-| [Push](docs/push.md), [inside your program](docs/embedded.md) | yes | no |
-| [Key-value commands](docs/key-value.md), Pub/Sub, [LangGraph storage](docs/langgraph.md) | no | yes |
-| To start it | one binary | a Docker image |
+Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
+(`v0.2.15`), a single workflow-only binary for queues, workflows, schedules, governance,
+queries, and push delivery.
 
-The client code is the same. Start with ferricstore2 unless you need what only the other has.
-Python SDK `0.22.0` requires FerricStore `0.11.4` or newer.
-
-Clients connect with `ferric://`, `ferrics://` (TLS) or `https://`: see
-[Connect to a server](docs/transports.md).
+Clients connect with `ferric://`, `ferrics://` (TLS), or `https://` (HTTP/1.1 JSON or
+MessagePack): see [Connect to a server](docs/transports.md).
 
 ## Status
 

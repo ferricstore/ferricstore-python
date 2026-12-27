@@ -5,12 +5,8 @@ import re
 import sys
 from pathlib import Path
 
-INTEGRATION_SERVER_VERSION = "0.12.19"
-COMPATIBILITY_SERVER_VERSION = "0.11.4"
-INTEGRATION_IMAGE_PATTERN = re.compile(
-    rf"quay\.io/ferricstore/ferricstore:{INTEGRATION_SERVER_VERSION}"
-    r"@sha256:[0-9a-f]{64}"
-)
+FERRICSTORE2_VERSION = "0.2.15"
+SHA256_PATTERN = re.compile(r'"[0-9a-f]{64}"')
 
 
 def _load_wait_module():
@@ -77,63 +73,38 @@ def test_main_waits_for_continuous_configured_readiness(monkeypatch):
     assert sleeps == [0.5] * 5
 
 
-def test_compose_fixtures_target_current_ferricstore_server_version():
+def test_ferricstore2_bootstrap_script_pins_release_and_checksums():
     root = Path(__file__).resolve().parents[1]
-    for name in (
+    script = (root / "scripts" / "ensure_ferricstore2.sh").read_text()
+
+    assert f'VERSION="{FERRICSTORE2_VERSION}"' in script
+    for platform in ("linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"):
+        assert f"{platform})" in script
+    assert len(SHA256_PATTERN.findall(script)) == 4
+
+
+def test_ci_and_scripts_target_ferricstore2_exclusively():
+    root = Path(__file__).resolve().parents[1]
+    for legacy_compose in (
         "docker-compose.yml",
         "docker-compose.cluster.yml",
         "docker-compose.security.yml",
-        ".env.example",
     ):
-        text = (root / name).read_text()
-        assert f"quay.io/ferricstore/ferricstore:{INTEGRATION_SERVER_VERSION}" in text
-        assert "ghcr.io/ferricstore/ferricstore:0.7.2" not in text
-        assert "ferricstore/ferricstore:latest" not in text
+        assert not (root / legacy_compose).exists()
 
-
-def test_ci_fixtures_target_current_ferricstore_server_version():
-    root = Path(__file__).resolve().parents[1]
     for name in (
-        ".github/workflows/ci.yml",
-        ".github/workflows/publish.yml",
-    ):
-        text = (root / name).read_text()
-        assert f"quay.io/ferricstore/ferricstore:{INTEGRATION_SERVER_VERSION}" in text
-        assert "ghcr.io/ferricstore/ferricstore:0.9.1" not in text
-
-
-def test_extended_validation_targets_minimum_compatible_server_version():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / ".github/workflows/extended-validation.yml").read_text()
-    assert f' server-version: ["{COMPATIBILITY_SERVER_VERSION}"]' in text
-    assert f"ghcr.io/ferricstore/ferricstore:{COMPATIBILITY_SERVER_VERSION}@sha256:" in text
-
-
-def test_integration_fixtures_share_one_immutable_server_image():
-    root = Path(__file__).resolve().parents[1]
-    names = (
-        "docker-compose.yml",
-        "docker-compose.cluster.yml",
-        "docker-compose.security.yml",
         ".env.example",
         ".github/workflows/ci.yml",
         ".github/workflows/publish.yml",
         ".github/workflows/extended-validation.yml",
-    )
-    images = set()
-
-    for name in names:
+        "scripts/run_native_integration.sh",
+        "scripts/run_http_integration.sh",
+    ):
         text = (root / name).read_text()
-        matches = INTEGRATION_IMAGE_PATTERN.findall(text)
-        assert matches, f"{name} does not pin an immutable integration image"
-        images.update(matches)
-
-        all_quay_images = re.findall(
-            r"quay\.io/ferricstore/ferricstore:[^@\s]+@sha256:[0-9a-f]{64}", text
-        )
-        assert set(all_quay_images) == set(matches), f"{name} contains a stale latest-server pin"
-
-    assert len(images) == 1
+        assert "quay.io/ferricstore/ferricstore" not in text
+        assert "ghcr.io/ferricstore/ferricstore" not in text
+        if name != ".env.example":
+            assert "scripts/ensure_ferricstore2.sh" in text
 
 
 def test_security_integration_grants_native_bootstrap_and_query_permissions():

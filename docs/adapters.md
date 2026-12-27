@@ -33,8 +33,9 @@ Async task cancellation still stops the caller's wait, but cannot recall a POST
 that already reached the endpoint. Sequential blocking waits in one explicit
 pipeline are added together.
 
-Optional HTTP/2 keeps the same command behavior while allowing concurrent
-requests to share fewer physical TLS connections:
+`ferricstore2` serves HTTP/1.1 directly. When connecting through an HTTP/2-capable
+gateway or proxy, optional HTTP/2 keeps the same command behavior while allowing
+concurrent requests to share fewer physical TLS connections:
 
 ```bash
 pip install 'ferricstore[http2]'

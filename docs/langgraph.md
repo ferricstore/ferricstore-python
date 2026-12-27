@@ -1,13 +1,16 @@
-<!-- examples run on: ferricstore -->
+<!-- examples run on: legacy -->
 # LangGraph and LangChain
 
-A LangGraph agent forgets everything when its process ends. With this part of the SDK the
-server keeps its threads: a conversation goes on after a restart, on any machine. The server
-can also keep what an agent learned about a user, and run the agent as a step of a workflow
-that waits, retries and asks a person.
+> **Deprecated legacy storage backend — not served by Rust `ferricstore2`.**
+> `FerricStoreSaver`, `AsyncFerricStoreSaver`, `FerricStoreStore`, and `AsyncFerricStoreStore`
+> rely on deprecated key-value commands that Rust `ferricstore2` (and an
+> [embedded node](embedded.md)) does not serve. The workflow bridge classes (`LangGraphFlow`,
+> `AsyncLangGraphFlow`) work with `ferricstore2` when paired with your own LangGraph
+> checkpointer.
 
-**This needs a FerricStore (Elixir) server**, version 0.11.4 or newer. ferricstore2 and an
-[embedded node](embedded.md) do not have the commands it uses.
+A LangGraph agent forgets everything when its process ends. With the legacy storage helpers on
+this page, a key-value backend keeps its threads and memory, and `LangGraphFlow` runs an agent
+as a step of a workflow that waits, retries, and asks a person.
 
 | You want | Use |
 | --- | --- |

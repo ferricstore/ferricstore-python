@@ -92,8 +92,8 @@ the system's own limit a few seconds more than `drain`: in Kubernetes
 `terminationGracePeriodSeconds: 30` for `timeout=25`.
 
 A worker that is killed without a warning loses only time: its Flows wait until their leases
-run out. Handing back needs ferricstore2 0.2.11 or newer; with another server the Flows that
-did not finish wait for their leases too. See [Stop a worker](worker.md#stop-a-worker).
+run out. Handing back requires `ferricstore2` 0.2.11 or newer. See
+[Stop a worker](worker.md#stop-a-worker).
 
 ## Make every step safe to repeat
 

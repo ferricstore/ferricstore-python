@@ -157,9 +157,10 @@ The guides show most of these at work: [workflows](workflow.md), [data](data.md)
 [governance](governance.md), [queries](queries.md), [history](history.md) and
 [push](push.md).
 
-### Only on the FerricStore (Elixir) server
+### Deprecated legacy APIs (not served by `ferricstore2`)
 
-ferricstore2 has only Flows, and refuses these:
+Rust `ferricstore2` is workflow-only and serves Flows only. The following legacy methods
+remain in the SDK for backwards compatibility, but `ferricstore2` refuses them:
 
 | Area | Methods |
 | --- | --- |
@@ -169,8 +170,7 @@ ferricstore2 has only Flows, and refuses these:
 | The store | `ferricstore_config`, `ferricstore_metrics`, `ferricstore_metrics_text`, `ferricstore_hotness`, `ferricstore_blobgc` |
 | Management reads/writes | `ensure_namespace`, `get_namespace`, `list_namespaces`, `delete_namespace`, `namespace_usage`, `set_quota`, `get_quota`, `quota_usage`, `invocation_definition_put`, `invocation_definition_get`, `invocation_definition_list`, `invocation_create`, `invocation_get`, `invocation_partition_list`, `telemetry_flow_query` (deprecated), `flow_history` (deprecated) |
 
-Not every FerricStore server has namespaces and quotas: ask `client.capabilities()` first.
-Use `query` and `history` in place of the deprecated ones. They work on both servers.
+Use `query` and `history` in place of the deprecated telemetry helpers.
 
 ## Answers without waiting
 

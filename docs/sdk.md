@@ -8,8 +8,8 @@ they share: one connection, one set of defaults, one way to answer.
 | Do pieces of work that are done in one go: send, resize, index | `QueueClient` | `AsyncQueueClient` |
 | Do work with several steps, waits or decisions: an order, a sign-up, an agent | `WorkflowClient` | `AsyncWorkflowClient` |
 | Write a worker loop of your own, or a tool that looks at Flows | `FlowClient` | `AsyncFlowClient` |
-| Keep the threads of a LangGraph agent, with a FerricStore server | [`FerricStoreSaver`](langgraph.md) | `AsyncFerricStoreSaver` |
-| Keep values, counters, locks and caches | `FlowClient` with a FerricStore server: [Key-value stores](key-value.md) | `AsyncFlowClient` |
+| Run a LangGraph graph as a workflow step | [`LangGraphFlow`](langgraph.md) | `AsyncLangGraphFlow` |
+| Legacy key-value helpers (deprecated; not served by `ferricstore2`) | [Key-value stores](key-value.md) | [Key-value stores](key-value.md) |
 
 Begin with a queue. When one handler does two things that must not both be repeated, make it a
 workflow with a state for each.
@@ -104,7 +104,7 @@ Some parts need more packages. Install them with the SDK:
 | Install | For |
 | --- | --- |
 | `ferricstore[langgraph]`, `ferricstore[langchain]` | [LangGraph and LangChain](langgraph.md) |
-| `ferricstore[http2]` | Many requests at once over one HTTPS connection |
+| `ferricstore[http2]` | Many requests at once over one HTTPS connection (through an HTTP/2 gateway) |
 | `ferricstore[compact]` | Smaller HTTP requests, for payloads of `bytes` |
 
 ## Versions
@@ -112,15 +112,16 @@ Some parts need more packages. Install them with the SDK:
 ```python
 import ferricstore
 
-print(ferricstore.__version__, "needs FerricStore", ferricstore.MINIMUM_SERVER_VERSION)
+print("ferricstore", ferricstore.__version__)
 ```
 
 ```text
-... needs FerricStore 0.11.4
+ferricstore ...
 ```
 
-Some calls need a newer server. Their comments say which. A server that does not know a call
-refuses it with an error; nothing else happens.
+This SDK targets Rust `ferricstore2` (`v0.2.15`). Calls that need a newer server release say
+so in their comments. A server that does not know a call refuses it with an error; nothing
+else happens.
 
 ## See also
 

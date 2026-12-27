@@ -130,8 +130,7 @@ test_an_order_is_shipped(WorkflowClient.from_url("ferric://127.0.0.1:6388", code
 
 - **Give each test its own names.** A new type, as above, or a new id: then tests do not see
   each other's Flows, and you need no cleaning up.
-- `block_ms` lets the claim wait for a moment. A FerricStore server may take some milliseconds
-  until a new Flow can be claimed.
+- `block_ms` lets the claim wait briefly when work is created concurrently.
 
 ## Errors, retries and crashes
 

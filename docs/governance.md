@@ -299,10 +299,7 @@ running 1 of 5
 - `limit_lease` keeps the credits for `ttl_ms`. Call it again before that to keep them. The
   credits of a process that dies come back when its time is over.
 - `limit_spend` is refused with a `FerricStoreError` when the process has no credit left.
-- `shard_id` is a number from 0, below the server's number of shards (16 on ferricstore2).
-- Use them with ferricstore2, or FerricStore 0.12.27 or newer (cluster feature level 13).
-  On FerricStore 0.12.26 and older, or below feature level 13, once a process was refused,
-  the process that holds credits can hit `ERR flow limit record is corrupt` when spending.
+- `shard_id` is a number from 0, below the server's number of shards (16 by default on `ferricstore2`).
 
 The server can also cap how many Flows of one state run at once, by itself. You then need no
 credits, and the workers need no change: they claim fewer Flows when the cap is near.
@@ -325,12 +322,10 @@ running 2
 ```
 
 A claim that asks for more than are free is refused as a whole with a `GovernanceError`. The
-SDK's workers then ask for fewer by themselves. This needs ferricstore2, or FerricStore
-0.12.27 or newer.
+SDK's workers then ask for fewer by themselves.
 
 **How many per minute** is another question. For Flows, a budget with `window_ms=60_000`
-and an amount of 1 does it. On FerricStore there is also
-[`ratelimit_add`](key-value.md#count-and-limit) for web requests and the like.
+and an amount of 1 does it.
 
 ## Circuits
 

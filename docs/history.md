@@ -84,7 +84,7 @@ font is missing
 - Do not build your handler on the history. What a later step needs belongs into
   [named values](data.md).
 - To read only chosen fields, page by page, `client.query` can ask `FROM events`. The older
-  `flow_history` works on FerricStore only.
+  `flow_history` helper is deprecated and not served by `ferricstore2`.
 
 ## Go back
 
@@ -105,7 +105,6 @@ queued 30 lamps
 
 - `expect_state` makes sure that nobody has changed the Flow in the meantime.
 - The history stays, and gets one more event with the `reason`.
-  Rewind reason persistence requires FerricStore OSS 0.11.19 or newer, or ferricstore2.
 - It is refused while a worker holds the Flow, and for a Flow with children or a parent.
 - What your handlers did in the outside world is not undone. A payment that was made is
   still made: see [effects](governance.md#effects).
@@ -129,7 +128,6 @@ Your assistant gave a poor answer. Would another prompt have done better? `fork`
 copies of the Flow as it was at an event, and leaves the Flow itself alone. So you compare
 two ways from the same starting point, on real cases:
 
-<!-- needs: FerricStore 0.12.25 -->
 ```python
 client.create("chat-1", type="agent", state="answer", payload="Where is my order?")
 [(asked, _)] = client.history("chat-1")
@@ -163,7 +161,6 @@ short {'completed': 2}
 - The copies do what your handler does, also in the outside world. Do not send real
   e-mails from them.
 - They go away after 7 days, or `ttl_ms`. `fork_cancel` ends those that are not done.
-- Forks need FerricStore 0.12.25 or newer, or ferricstore2.
 
 ## See also
 

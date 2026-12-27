@@ -115,7 +115,9 @@ Each call is one request, and each batch too. What is different:
 
 - `max_connections` is 1 when you leave it out. Give a program with many threads more, and
   a worker with `block_ms` at least two: one waits for work while the other finishes it.
-- `http2=True` sends many requests over one connection. Install `ferricstore[http2]`.
+- `http2=True` sends many requests over one connection when connecting through an
+  HTTP/2-capable gateway or proxy (`ferricstore2` itself serves HTTP/1.1). Install
+  `ferricstore[http2]`.
 - `compact=True` sends MessagePack in place of JSON, which is smaller for payloads of
   `bytes`. Install `ferricstore[compact]`.
 - `headers={"x-tenant": "acme"}` goes with every request, for a gateway that asks for it.
@@ -145,9 +147,9 @@ that the connection is what limits you, for example with very large payloads.
 
 ## Several servers
 
-A cluster has several members, and each part of the data is led by one of them. Both servers
-can run as one. Give the client some of the addresses. It finds the others and sends each
-command to the right one:
+A cluster has several members, and each part of the data is led by one of them.
+`ferricstore2` can run as a multi-node cluster. Give the client some of the addresses. It
+finds the others and sends each command to the right one:
 
 <!-- not run: needs a cluster -->
 ```python

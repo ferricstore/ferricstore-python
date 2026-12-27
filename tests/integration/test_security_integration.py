@@ -62,8 +62,12 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
     readonly = f"sdk-readonly-{suffix}"
     secret = f"secret-{suffix}"
     key = f"sdk-security:{suffix}"
-    large_key = f"{key}:large"
     large_value = b"x" * (65 * 1024)
+    query_id = f"{key}:query:flow"
+    query_partition = f"{key}:query:partition"
+    query_type = f"python-sdk-security-query-{suffix}"
+    sync_large_id = f"{key}:large:sync"
+    async_large_id = f"{key}:large:async"
     admin = FlowClient.from_url(_tls_url(), codec=RawCodec(), ssl_context=_context(), timeout=2.0)
     try:
         admin.acl_set_user(username, ["on", f">{secret}", "~*", "+@all"])
@@ -75,28 +79,26 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
                 f"~{key}*",
                 "-@all",
                 "+ping",
-                "+get",
                 "+shards",
                 "+subscribe_events",
+                "+flow.get",
                 "+flow.query",
                 "+flow.query.explain",
             ],
         )
-        admin.set(key, b"secured")
-        query_id = f"{key}:query:flow"
-        query_partition = f"{key}:query:partition"
-        query_type = f"python-sdk-security-query-{suffix}"
         admin.create(
             query_id,
             type=query_type,
             state="ready",
             partition_key=query_partition,
+            payload=b"secured",
             now_ms=int(time.time() * 1000),
             idempotent=True,
         )
 
         authenticated = FlowClient.from_url(
             _tls_url(),
+            codec=RawCodec(),
             username=username,
             password=secret,
             ssl_context=_context(),
@@ -104,38 +106,55 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
         )
         try:
             assert authenticated.ping() in {b"PONG", "PONG"}
-            assert authenticated.command("GET", key) == b"secured"
-            assert authenticated.command("SET", large_key, large_value) in {b"OK", "OK"}
-            assert authenticated.command("GET", large_key) == large_value
+            fetched = authenticated.get(query_id, partition_key=query_partition, payload=True)
+            assert fetched is not None
+            assert fetched.payload == b"secured"
+            authenticated.create(
+                sync_large_id,
+                type=query_type,
+                state="ready",
+                partition_key=query_partition,
+                payload=large_value,
+                idempotent=True,
+            )
+            large_record = authenticated.get(
+                sync_large_id,
+                partition_key=query_partition,
+            )
+            assert large_record is not None
+            assert large_record.payload_ref is not None
+            assert authenticated.value_mget([large_record.payload_ref]) == [large_value]
         finally:
             authenticated.close()
 
         denied = FlowClient.from_url(
             _tls_url(),
+            codec=RawCodec(),
             username=readonly,
             password=secret,
             ssl_context=_context(),
             timeout=2.0,
         )
         try:
-            assert denied.command("GET", key) == b"secured"
+            readonly_record = denied.get(query_id, partition_key=query_partition)
+            assert readonly_record is not None
+            assert readonly_record.state == "ready"
             with pytest.raises(FerricStoreError):
-                denied.command("SET", key, b"denied")
+                denied.create(
+                    f"{key}:denied:flow",
+                    type=query_type,
+                    state="ready",
+                    partition_key=query_partition,
+                )
 
             query = (
                 "FROM runs WHERE partition_key = @partition AND type = @type "
                 "AND state = @state ORDER BY updated_at_ms ASC LIMIT 10 RETURN RECORDS"
             )
             params = {"partition": query_partition, "type": query_type, "state": "ready"}
-            deadline = time.monotonic() + 10.0
             result = denied.query(query, params)
-            while (result.records is None or len(result.records) != 1) and (
-                time.monotonic() < deadline
-            ):
-                time.sleep(0.05)
-                result = denied.query(query, params)
             assert result.records is not None
-            assert len(result.records) == 1
+            assert len(result.records) >= 1
             assert denied.explain(query, params).status == "planned"
 
             denied_params = {
@@ -170,6 +189,7 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
         async def exercise_async() -> None:
             client = AsyncFlowClient.from_url(
                 _tls_url(),
+                codec=RawCodec(),
                 username=username,
                 password=secret,
                 ssl_context=_context(),
@@ -177,16 +197,35 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
             )
             try:
                 assert await client.ping() in {b"PONG", "PONG"}
-                assert await client.command("GET", key) == b"secured"
-                assert await client.command("SET", large_key, large_value) in {b"OK", "OK"}
-                assert await client.command("GET", large_key) == large_value
+                fetched_async = await client.get(
+                    query_id,
+                    partition_key=query_partition,
+                    payload=True,
+                )
+                assert fetched_async is not None
+                assert fetched_async.payload == b"secured"
+                await client.create(
+                    async_large_id,
+                    type=query_type,
+                    state="ready",
+                    partition_key=query_partition,
+                    payload=large_value,
+                    idempotent=True,
+                )
+                large_async = await client.get(
+                    async_large_id,
+                    partition_key=query_partition,
+                )
+                assert large_async is not None
+                assert large_async.payload_ref is not None
+                assert await client.value_mget([large_async.payload_ref]) == [large_value]
                 query_result = await client.query(
                     query,
                     params,
                     deadline_ms=int(time.time() * 1000) + 10_000,
                 )
                 assert query_result.records is not None
-                assert len(query_result.records) == 1
+                assert len(query_result.records) >= 3
                 assert (await client.explain(query, params)).status == "planned"
                 assert (await client.explain_analyze(query, params)).status == "executed"
                 assert (await client.query_indexes()).indexes
@@ -196,7 +235,6 @@ def test_tls_acl_authentication_and_authorization_for_sync_and_async_clients() -
         asyncio.run(exercise_async())
     finally:
         try:
-            admin.delete(key, large_key)
             admin.acl_del_user(username)
             admin.acl_del_user(readonly)
         finally:

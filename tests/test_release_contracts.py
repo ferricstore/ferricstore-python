@@ -58,24 +58,24 @@ def test_publish_requires_tag_validation_and_live_integration() -> None:
     assert "skip-existing: true" in workflow
 
 
-def test_rewind_reason_requires_oss_0119_without_changing_compatibility_smoke() -> None:
-    history = (REPOSITORY / "docs" / "history.md").read_text()
-    assert "Rewind reason persistence requires FerricStore OSS 0.11.19 or newer" in history
-
+def test_extended_validation_runs_ferricstore2_suites_without_legacy_compat_job() -> None:
     workflow = (REPOSITORY / ".github" / "workflows" / "extended-validation.yml").read_text()
-    compatibility_job = workflow.split("  compatibility:", 1)[1].split("\n  tls-auth:", 1)[0]
-    assert "tests/compatibility" in compatibility_job
-    assert "test_policy_rewind_contract_regressions.py" not in compatibility_job
+
+    assert "\n  compatibility:" not in workflow
+    for job in ("tls-auth:", "restart-recovery:", "cluster-failover:", "soak:"):
+        assert f"\n  {job}" in workflow
+    assert "scripts/ensure_ferricstore2.sh" in workflow
+    assert "docker compose" not in workflow
 
 
-def test_native_integration_runner_uses_an_isolated_docker_network() -> None:
+def test_native_integration_runner_starts_pinned_ferricstore2() -> None:
     runner = (REPOSITORY / "scripts" / "run_native_integration.sh").read_text()
 
-    assert "FERRICSTORE_NATIVE_ADVERTISE_HOST:-ferricstore" in runner
-    assert "FERRICSTORE_NATIVE_ADVERTISE_PORT:-6388" in runner
-    assert '--network "$network_name"' in runner
+    assert "scripts/ensure_ferricstore2.sh" in runner
+    assert "FERRICSTORE_BINARY=" in runner
     assert "FERRICSTORE_INTEGRATION=1" in runner
-    assert "FERRICSTORE_URL=ferric://ferricstore:6388" in runner
+    assert "scripts/wait_for_ferricstore.py" in runner
+    assert "docker" not in runner
 
     for workflow_name in ("ci.yml", "publish.yml"):
         workflow = (REPOSITORY / ".github" / "workflows" / workflow_name).read_text()
@@ -85,17 +85,13 @@ def test_native_integration_runner_uses_an_isolated_docker_network() -> None:
 
 def test_tls_http_integration_is_required_by_ci_and_publish() -> None:
     runner = (REPOSITORY / "scripts" / "run_http_integration.sh").read_text()
-    assert all(
-        "@sha256:" in line
-        for line in runner.splitlines()
-        if "quay.io/ferricstore/ferricstore:" in line
-    )
     for required in (
-        "FERRICSTORE_HTTP_TLS_ENABLED=true",
+        "scripts/ensure_ferricstore2.sh",
+        "--http-tls-enabled true",
         "FERRICSTORE_USERNAME",
         "FERRICSTORE_PASSWORD",
         "FERRICSTORE_CA_FILE",
-        "@sha256:",
+        "FERRICSTORE_HTTP_COMPACT",
         "chmod 700",
         "chmod 600",
         "basicConstraints=critical,CA:TRUE",
@@ -103,25 +99,22 @@ def test_tls_http_integration_is_required_by_ci_and_publish() -> None:
         "basicConstraints=critical,CA:FALSE",
         "keyUsage=critical,digitalSignature,keyEncipherment",
         'rm -f "$tls_dir/ca.key"',
-        "source=$tls_dir/server.key,target=/tls/server.key,readonly",
         "sdk-http-denied",
-        "ACL authorization probe unexpectedly allowed SET",
+        "ACL authorization probe unexpectedly allowed FLOW.CREATE",
         "unauthenticated HTTP request returned",
         "tests/integration/test_ferricstore_integration.py",
         "tests/integration/test_claim_due_contract_regressions.py",
         "tests/integration/test_policy_rewind_contract_regressions.py",
     ):
         assert required in runner
+    assert "docker" not in runner
 
     for workflow_name in ("ci.yml", "publish.yml"):
         workflow = (REPOSITORY / ".github" / "workflows" / workflow_name).read_text()
         assert "scripts/run_http_integration.sh" in workflow
-        assert "@sha256:" in workflow
-        assert all(
-            "@sha256:" in line
-            for line in workflow.splitlines()
-            if "quay.io/ferricstore/ferricstore:" in line
-        )
+        assert 'FERRICSTORE_HTTP_COMPACT: "0"' in workflow
+        assert 'FERRICSTORE_HTTP_COMPACT: "1"' in workflow
+        assert "FERRICSTORE_HTTP2" not in workflow
         integration_job = workflow.split("\n  integration:", 1)[1]
         if "\n  publish:" in integration_job:
             integration_job = integration_job.split("\n  publish:", 1)[0]
