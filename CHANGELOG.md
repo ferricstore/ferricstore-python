@@ -6,6 +6,8 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.22.0 - 2026-12-27
+
 - Added `python -m ferricstore.check PATH...`. It reads your workflows without running
   them or connecting to a server, shows the states of each and what follows them, and
   finds states without a handler, forgotten `return`s, and Flows that can never end. It
