@@ -85,7 +85,7 @@ async workflow.
 | `batch_size` | 10 | Flows in one claim. | yes | yes | yes | yes |
 | `lease_ms` | 30,000 | How long a claimed Flow is held. | yes | yes, or at the state | yes | yes |
 | `lease_renewal` | `True` | Hold it until the handler is done, however long that takes. | yes | yes | yes | yes |
-| `block_ms` | off | How long the server may hold a claim until there is work. | yes | yes | yes | yes |
+| `block_ms` | off | How long the server may hold a claim until there is work, in milliseconds. `0` waits without a server-side timeout (`BLOCK 0`), so `run_once()` waits until work arrives instead of returning on an idle queue (and `close()` can hit its timeout while waiting). | yes | yes | yes | yes |
 | `idle_sleep_s` | 0.1 | The wait after a claim that found nothing. | yes | yes | yes | yes |
 | `max_idle_sleep_s` | off | Let that wait double up to this. | yes | yes | yes | no |
 | `priority` | all, highest first | Only Flows of this priority. | yes | yes | yes | yes |
@@ -166,7 +166,7 @@ native one off.
 | Setting | Native | HTTP | It limits |
 | --- | --- | --- | --- |
 | `max_batch_items` | 10,000 | 1,000 | Commands in one batch. |
-| `max_request_bytes` | – | 1 MiB | One request. The server has its own limit. |
+| `max_request_bytes` | server `max_frame_bytes` (default 16 MiB) | 1 MiB | One request. Native connections enforce the server-advertised `max_frame_bytes` locally before sending (raising `InvalidCommandError` without dropping the connection); workers fail only the affected oversized Flow. |
 | `max_response_bytes` | 64 MiB | 16 MiB | One answer. |
 | `max_decompressed_response_bytes` | 128 MiB | – | One answer after decompression. |
 | `max_response_chunks` | 1,024 | – | Pieces of one answer. |

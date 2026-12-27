@@ -173,7 +173,6 @@ history.
 | `unsafe learned endpoint` | A cluster member named a host you did not allow. | Add it to `trusted_hosts`. |
 | `ConnectionRefusedError` | Nothing listens at this address. | Is the server running? Is it the port of the right protocol? |
 | `RequestOutcomeUnknownError` | The connection was lost before the answer. | The change may have been made. Read the Flow, or repeat with `idempotent=True`. |
-| `duplicate protocol map key while decoding` | FerricStore 0.12.26 and older send governance refusals in a form that this client cannot read. | Read the budget or the limit to see what it was. See [When the answer is no](governance.md#when-the-answer-is-no). |
 | `worker already started` | A worker object of the async clients is used a second time. | Make a new one. |
 
 The [server's own list](https://github.com/ferricstore/ferricstore2/blob/main/docs/errors.md)

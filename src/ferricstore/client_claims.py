@@ -1505,7 +1505,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 left out.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
-                something.
+                something. ``0`` waits without end.
             reclaim_expired: Whether to take Flows whose lease ran out as well.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
@@ -1673,7 +1673,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 left out.
             claim_now_ms: The time to use as "now" for claiming. Set it in tests only.
             block_ms: When nothing is due, wait up to this many milliseconds for
-                something.
+                something. ``0`` waits without end.
             reclaim_expired: Whether to take Flows whose lease ran out as well.
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.

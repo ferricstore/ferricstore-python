@@ -102,7 +102,7 @@ worker = emails.worker(
 | `concurrency` | 1 | How many handlers run at once, each in a thread. For work that waits for other services take 10 to 100. For work that uses the processor run more processes instead. |
 | `batch_size` | 10 | How many Flows one claim takes. One to three times `concurrency` keeps the threads busy. |
 | `lease_ms` | 30,000 | How long the work of a crashed worker waits for another one. It need not cover the work itself: see [Long work](#long-work). |
-| `block_ms` | off | With nothing to do, let the server hold the request this long and answer the moment there is work. 5,000 is a good value: less delay and fewer requests than asking again and again. |
+| `block_ms` | off | With nothing to do, let the server hold the request this long and answer the moment there is work. 5,000 is a good value: less delay and fewer requests than asking again and again. `0` waits without a server-side timeout (`BLOCK 0`), so `run_once()` waits until work arrives instead of returning on an idle queue. |
 | `state`, `states` | the queue's state | Which states to take work from. |
 | `partition_key` | none | See [Partitions](#partitions). |
 | `priority` | all | See [Priorities](#priorities). |

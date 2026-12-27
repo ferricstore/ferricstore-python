@@ -41,7 +41,10 @@ cluster-wide total.
 
 Tune the admission guards with `max_inflight_requests`,
 `max_pending_request_bytes`, and `max_batch_items`. A request that would cross a
-wire bound is rejected before its frame is written; a batch over the default
+wire bound is rejected before its frame is written; native connections also
+enforce the server-advertised `max_frame_bytes` (default 16 MiB) locally before
+sending, raising `InvalidCommandError` without dropping the connection, and
+workers fail only the affected oversized Flow. A batch over the default
 10,000-item planning limit is rejected before per-command objects are allocated.
 Sync `submit_*` futures use the adapter `timeout` as their response deadline, so
 abandoned futures cannot remain registered forever. Set an individual guard to
