@@ -1609,6 +1609,27 @@ def test_an_outcome_may_take_a_way_around(
         assert result.goes_to()["charge"] == ways
 
 
+@pytest.mark.parametrize("name", ["suppress", "contextlib.suppress"])
+def test_a_loop_ends_with_the_error_that_is_left_out(check: Checker, name: str) -> None:
+    result = check(
+        f"""
+        import contextlib
+        from contextlib import suppress
+        from queue import Empty
+
+        mails = flows.workflow(type="mail", initial_state="send")
+
+        @mails.state("send")
+        def send(ctx):
+            with {name}(Empty):
+                while True:
+                    print(box.get_nowait())
+        """
+    )
+    assert result.codes == []
+    assert result.goes_to()["send"] == ["completed"]
+
+
 def test_a_with_may_go_on_after_an_error(check: Checker) -> None:
     result = check(
         """
@@ -2057,6 +2078,73 @@ def test_methods_of_a_class_are_followed(check: Checker) -> None:
         "think": ["act", "failed"],
         "act": ["think"],
     }
+
+
+_SHIP = """
+orders = flows.workflow(type="order", initial_state="charge")
+
+@orders.state("charge")
+def charge(ctx):
+    {body}
+
+@orders.state("ship")
+def ship(ctx):
+    return complete()
+"""
+
+
+def test_a_handler_that_goes_through_very_many_functions_is_not_guessed_at(check: Checker) -> None:
+    steps = [f"def step{number}(ctx):\n    return step{number + 1}(ctx)" for number in range(60)]
+    last = 'def step60(ctx):\n    return transition("ship")'
+    code = "\n".join([*steps, last]) + _SHIP.format(body="return step0(ctx)")
+    result = check(code)
+    assert result.codes == []
+    assert [place["what"] for place in result.data["unread"]] == ["what this returns"]
+
+
+def test_a_function_that_only_comes_back_to_itself_is_not_guessed_at(check: Checker) -> None:
+    # Another function is what runs, or there is a mistake that has nothing to do with states.
+    helper = "def step{}(ctx):\n    return step{}(ctx) if ctx.payload else step{}(ctx)\n"
+    helpers = "".join(helper.format(n, (n + 1) % 20, (n + 7) % 20) for n in range(20))
+    result = check(helpers + _SHIP.format(body="return step0(ctx)"))
+    assert result.codes == []
+    assert len(result.data["unread"]) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return first(ctx)",
+        "return second(ctx)",
+        "second(ctx); return first(ctx)",
+        'return longer(ctx, "a")',
+        'return deeper(ctx, "a")',
+    ],
+)
+def test_functions_that_call_each_other_leave_nothing_unread(check: Checker, body: str) -> None:
+    functions = """
+def first(ctx):
+    return transition("ship") if ctx.payload is None else second(ctx)
+
+def second(ctx):
+    return first(ctx)
+
+def longer(ctx, text):
+    if ctx.payload is None:
+        return transition("ship")
+    return longer(ctx, text + "x")
+
+def deeper(ctx, text):
+    if ctx.payload is None:
+        return transition("ship")
+    return through(ctx, text + "y")
+
+def through(ctx, text):
+    return deeper(ctx, text + "x")
+"""
+    result = check(functions + _SHIP.format(body=body))
+    assert result.goes_to()["charge"] == ["ship"]
+    assert result.data["unread"] == []
 
 
 # Comments that change what is told

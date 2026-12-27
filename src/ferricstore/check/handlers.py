@@ -8,6 +8,7 @@ that it calls are followed too. Both sides of an ``if`` count, whatever the cond
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple, TypeVar
@@ -148,7 +149,7 @@ def read_handlers(project: Project, workflow: Workflow, guards: Guards) -> Readi
         if handler.function is None:
             reading.unread.append(Place(handler.state, handler.node, handler.file))
         else:
-            _Reader(project, reading, guards).handler(handler, handler.function)
+            _Reader(project, reading, guards, handler).read(handler.function)
             _wrapped(project, handler, reading)
     return reading
 
@@ -200,6 +201,22 @@ _Returns = list[tuple[_Point, _Values]]
 _Given = tuple[tuple[str, Names], ...]
 
 
+class _Call(NamedTuple):
+    """A function that is followed, the states in which it is called, and its texts."""
+
+    function: FunctionNode
+    states: frozenset[str]
+    given: _Given
+
+
+class _Key(NamedTuple):
+    """All that decides what a function does."""
+
+    call: _Call
+    context: str | None
+    way: Way
+
+
 @dataclass
 class _Loop:
     """The points at which the lines in a loop leave it, or start its next round."""
@@ -224,14 +241,25 @@ class _Frame:
 
 
 class _Reader:
-    def __init__(self, project: Project, reading: Reading, guards: Guards) -> None:
+    """Follows one handler, and notes what it does."""
+
+    def __init__(
+        self, project: Project, reading: Reading, guards: Guards, handler: Handler
+    ) -> None:
         self._project = project
+        self._handler = handler
         self._reading = reading
         self._guards = guards
-        self._active: list[tuple[ast.AST, frozenset[str], _Given]] = []
-        self._known: dict[tuple[ast.AST, str | None, frozenset[str], _Given, Way], _Returns] = {}
+        self._active: list[_Call] = []
+        # The active functions that something in them comes back to.
+        self._comes_back: set[_Call] = set()
+        # The functions without an end that wait for one of those.
+        self._open: list[_Key] = []
+        self._known: dict[_Key, _Returns] = {}
 
-    def handler(self, handler: Handler, function: FunctionNode) -> None:
+    def read(self, function: FunctionNode) -> None:
+        """Follow the handler, whose function this is."""
+        handler = self._handler
         names = parameters(function)
         is_method = isinstance(handler.scope.node, ast.ClassDef)
         context = names[int(is_method)] if len(names) > int(is_method) else None
@@ -283,24 +311,69 @@ class _Reader:
         way: Way = STRAIGHT,
     ) -> _Returns:
         """Follow a function, and tell where it returns and with what."""
-        key = (function, context, start.states, given, way)
+        call = _Call(function, start.states, given)
+        key = _Key(call, context, way)
         if key in self._known:
             return self._known[key]
-        active = (function, start.states, given)
-        if active in self._active or len(self._active) > _MAX_DEPTH:
+        begin = self._begin(call)
+        if begin is not None:
+            self._comes_back.add(begin)
             return []  # It calls itself: that adds nothing new.
-        self._active.append(active)
+        if len(self._active) > _MAX_DEPTH:
+            return self._too_deep(start)
+        self._active.append(call)
         frame = _Frame(self._project.inner_scope(function, scope), context, given, way)
-        begin = _Point(start.states)
+        point = _Point(start.states)
         if isinstance(function, ast.Lambda):
-            frame.returns.extend(self._ways(function.body, begin, frame))
+            frame.returns.extend(self._ways(function.body, point, frame))
         else:
-            end = self._block(function.body, begin, frame)
+            end = self._block(function.body, point, frame)
             if end is not None:
                 frame.returns.append((end, _PLAIN))
         self._active.pop()
-        self._known[key] = list(dict.fromkeys(frame.returns))
+        returns = list(dict.fromkeys(frame.returns))
+        self._known[key] = self._settled(key, returns, frame.scope.file)
         return self._known[key]
+
+    def _begin(self, call: _Call) -> _Call | None:
+        """The active call that this one comes back to.
+
+        It is one that is the same, or the first one when a function gives itself another text
+        each time: ``send(ctx, text + "x")``.
+        """
+        if call in self._active:
+            return call
+        if len(self._active) <= _MAX_DEPTH:
+            return None
+        times = Counter(active.function for active in self._active)
+        return next((active for active in self._active if times[active.function] > 2), None)
+
+    def _too_deep(self, start: _Point) -> _Returns:
+        """What is known of a function that is not followed.
+
+        The place to tell is the handler, so that it is no new way each time.
+        """
+        unread = Outcome("unread", self._handler.node, self._handler.file)
+        return [(_Point(start.states), frozenset({unread}))]
+
+    def _settled(self, key: _Key, returns: _Returns, file: SourceFile) -> _Returns:
+        """What a function returns, when it may be one that has no end."""
+        is_around = key.call in self._comes_back
+        self._comes_back.discard(key.call)
+        if self._comes_back:
+            # It comes back to a function around it, and only that one can tell. Until then it is
+            # known to have no end, so that it is followed once.
+            if not returns:
+                self._open.append(key)
+            return returns
+        for each in self._open:
+            self._known.pop(each, None)
+        self._open.clear()
+        if not returns and is_around:
+            # No code runs in a circle for ever: another function, in no file here, is what runs.
+            unread = Outcome("unread", key.call.function, file)
+            return [(_Point(key.call.states), frozenset({unread}))]
+        return returns
 
     # Statements
 
@@ -311,7 +384,9 @@ class _Reader:
             if point is None:
                 return None
             _may_fail(point, frame)
-            if isinstance(statement, (ast.With, ast.AsyncWith)) and statements[index + 1 :]:
+            if isinstance(statement, (ast.With, ast.AsyncWith)) and (
+                statements[index + 1 :] or self._leaves_errors_out(statement, frame)
+            ):
                 point = self._with(statement, point, frame)
             else:
                 point = self._statement(statement, point, frame)
@@ -360,8 +435,16 @@ class _Reader:
             return point
         return self._assign(node, point, frame)
 
+    def _leaves_errors_out(self, node: ast.With | ast.AsyncWith, frame: _Frame) -> bool:
+        """Whether it is ``with suppress(Empty):``, which goes on after an error."""
+        makers = [self._project.resolve(_called(i.context_expr), frame.scope) for i in node.items]
+        return any(isinstance(m, Outside) and m.name == "contextlib.suppress" for m in makers)
+
     def _with(self, node: ast.With | ast.AsyncWith, point: _Point, frame: _Frame) -> _Point | None:
-        """A ``with`` that has code after it: when it never ends, that code is for an error."""
+        """A ``with`` that goes on after an error, or has code after it.
+
+        When it never ends, that code is for an error.
+        """
         anywhere = [point]
         frame.tries.append(anywhere)
         end = self._statement(node, point, frame)

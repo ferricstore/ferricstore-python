@@ -764,11 +764,16 @@ _TAKE = 'db.execute("UPDATE accounts SET balance = balance - 100")'
         f"row = {_LOOK}.fetchone()\nif row:\n    return complete()\n{_TAKE}\n{_SAVE_PLAIN}",
         f"{_LOOK}\nif db.fetchone() is None:\n    {_SAVE_PLAIN}",
         f"new = {_SAVE}.rowcount\n{_TAKE} if new else None",
-        f"if ctx.payload:\n    pass\nelse:\n    if not {_SAVE}.rowcount:\n        return 1\n"
-        f"    {_TAKE}",
+        (
+            f"if ctx.payload:\n    pass\nelse:\n    if not {_SAVE}.rowcount:\n        return 1\n"
+            f"    {_TAKE}"
+        ),
         # The statement looks itself.
-        'db.execute("WITH new AS (INSERT INTO done VALUES (%s) ON CONFLICT DO NOTHING RETURNING 1) '
-        'UPDATE accounts SET balance = balance - 100 WHERE EXISTS (SELECT 1 FROM new)")',
+        (
+            'db.execute("WITH new AS (INSERT INTO done VALUES (%s) ON CONFLICT DO NOTHING '
+            "RETURNING 1) UPDATE accounts SET balance = balance - 100 "
+            'WHERE EXISTS (SELECT 1 FROM new)")'
+        ),
     ],
 )
 def test_code_that_does_what_the_advice_says(check: Checker, body: str) -> None:
