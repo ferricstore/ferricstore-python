@@ -95,9 +95,6 @@ ship
 - You can change the code while Flows run, as long as the old states keep a handler:
   [Change a workflow that is running](workflow.md#change-a-workflow-that-is-running).
 
-[Coming from Temporal](https://github.com/ferricstore/ferricstore#coming-from-temporal) goes
-through all concepts one by one.
-
 ## Compared with DBOS
 
 DBOS stores the steps of an ordinary function in your Postgres database. Here the server is a

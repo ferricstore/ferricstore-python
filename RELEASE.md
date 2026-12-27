@@ -34,13 +34,12 @@ twine check dist/*
 python scripts/check_release_version.py "v$(python -c 'import ferricstore; print(ferricstore.__version__)')"
 ```
 
-Run the real FerricStore integration test:
+Run the live `ferricstore2` integration tests:
 
 ```bash
-docker compose up -d ferricstore
-python scripts/wait_for_ferricstore.py
-FERRICSTORE_INTEGRATION=1 pytest tests/integration
-docker compose down -v
+scripts/run_native_integration.sh
+FERRICSTORE_HTTP_COMPACT=0 scripts/run_http_integration.sh
+FERRICSTORE_HTTP_COMPACT=1 scripts/run_http_integration.sh
 ```
 
 Then:
@@ -48,7 +47,7 @@ Then:
 1. Update `src/ferricstore/__init__.py` `__version__` (the build reads this single source).
 2. Update README status if needed.
 3. Update benchmark docs if results are cited.
-4. Tag the release with the exact version, for example `v0.12.0`.
+4. Tag the release with the exact version, for example `v0.22.0`.
 5. Push the tag; the publish workflow validates it, reruns unit and live-server
    integration tests, builds the distribution, and publishes only after both jobs pass.
 

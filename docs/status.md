@@ -9,15 +9,14 @@ Current version:
 0.22.0
 ```
 
-Python SDK `0.22.0` requires FerricStore `0.11.4` or newer and validates the
-native TCP and request/response HTTP transports against FerricStore 0.12.19.
-Native wire protocol v1 is unchanged.
+Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
+(`v0.2.15`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
+HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.15`. Native
+wire protocol v1 is unchanged.
 
-Rewind reason persistence requires FerricStore OSS 0.11.19 or newer; the SDK's
-general compatibility floor remains 0.11.4.
-
-It also works with ferricstore2, which has Flows only. Calls that need a certain release of it
-say so in their comments.
+Rust `ferricstore2` is workflow-only and serves Flows, schedules, governance, queries, ACLs,
+and push delivery. Deprecated legacy key-value/data-structure helper modules remain in the
+Python package for backwards compatibility but are not served by `ferricstore2`.
 
 ## What alpha means
 

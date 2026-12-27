@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import ssl
 import time
 import uuid
 from typing import Any
@@ -21,6 +22,27 @@ pytestmark = pytest.mark.skipif(
 URL = os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 
 
+def _client_options() -> dict[str, Any]:
+    if not URL.startswith(("http://", "https://")):
+        return {}
+    options: dict[str, Any] = {"max_connections": 4}
+    username = os.environ.get("FERRICSTORE_USERNAME")
+    password = os.environ.get("FERRICSTORE_PASSWORD")
+    ca_file = os.environ.get("FERRICSTORE_CA_FILE")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
+    if username is not None:
+        options["username"] = username
+    if password is not None:
+        options["password"] = password
+    if ca_file is not None:
+        context = ssl.create_default_context(cafile=ca_file)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        options["ssl_context"] = context
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
+    return options
+
+
 def die_in_ship(client: FlowClient, type: str) -> None:
     assert len(client.claim_flows(type, state="ship", worker="dies", lease_ms=50, limit=1)) == 1
     time.sleep(0.2)
@@ -31,7 +53,7 @@ def test_a_crashed_flow_goes_on_in_the_state_it_was_in(compact: bool) -> None:
     type = f"py-crashed-{uuid.uuid4().hex}"
     settings: dict[str, Any] = {"claim_record": False, "claim_payload": False} if compact else {}
     ran: list[str] = []
-    with contextlib.closing(FlowClient.from_url(URL)) as client:
+    with contextlib.closing(FlowClient.from_url(URL, **_client_options())) as client:
         workflow = FlowWorkflow(client, type=type, initial_state="ship")
 
         @workflow.state("charge", **settings)
@@ -63,7 +85,7 @@ def test_a_waiting_worker_leaves_flows_of_other_states_alone() -> None:
     type = f"py-waiting-{uuid.uuid4().hex}"
     settings: dict[str, Any] = {"claim_record": False, "claim_payload": False}
     ran: list[str] = []
-    with contextlib.closing(FlowClient.from_url(URL)) as client:
+    with contextlib.closing(FlowClient.from_url(URL, **_client_options())) as client:
         workflow = FlowWorkflow(client, type=type, initial_state="charge")
         for state in ("charge", "ship"):
             workflow.state(state, **settings)(lambda ctx: ran.append(ctx.id))
@@ -82,7 +104,7 @@ def test_an_async_worker_follows_the_same_rules() -> None:
     ran: list[str] = []
 
     async def turn(states: list[str], **options: Any) -> tuple[int, int, int]:
-        client = AsyncFlowClient.from_url(URL)
+        client = AsyncFlowClient.from_url(URL, **_client_options())
         try:
             workflow = AsyncWorkflow(client, type=type, states=states, **options)
             for state in states:
@@ -97,7 +119,7 @@ def test_an_async_worker_follows_the_same_rules() -> None:
         finally:
             await client.close()
 
-    with contextlib.closing(FlowClient.from_url(URL)) as client:
+    with contextlib.closing(FlowClient.from_url(URL, **_client_options())) as client:
         client.create("order-" + type, type=type, state="ship")
 
         die_in_ship(client, type)

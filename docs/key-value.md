@@ -1,13 +1,12 @@
-<!-- examples run on: ferricstore -->
-# Key-value stores
+<!-- examples run on: legacy -->
+# Key-value stores (deprecated legacy API)
 
-Besides Flows, a FerricStore server keeps ordinary data for your program: values by name,
-counters, hashes, lists, sets, rankings, streams. If you know Redis, you know these: the
-commands have the same names. Use them for sessions, caches, counters, locks and the like,
-next to the workflows, with one server to look after.
-
-**This needs the FerricStore (Elixir) server.** ferricstore2 and an
-[embedded node](embedded.md) have only Flows, and refuse everything on this page.
+> **Deprecated legacy API — not served by Rust `ferricstore2`.**
+> Rust `ferricstore2` (and [embedded nodes](embedded.md)) is a workflow-only server that serves
+> Flows only and refuses key-value, hash, list, set, sorted-set, stream, Pub/Sub, lock, cache,
+> and transaction commands. These helper methods remain in the Python SDK for backwards
+> compatibility; for durable workflow data on `ferricstore2`, use [Flows](quickstart.md) and
+> [payloads and named values](data.md).
 
 | You want to keep | Use | First command |
 | --- | --- | --- |

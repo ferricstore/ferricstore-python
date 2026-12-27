@@ -30,20 +30,46 @@ def _sync_phase(url: str, duration: float, workers: int, prefix: str) -> int:
         timeout=3.0,
         max_connections=min(workers, 8),
     )
-    keys = [f"{prefix}:sync:{worker}" for worker in range(workers)]
     deadline = time.monotonic() + duration
 
     def run(worker: int) -> int:
-        key = keys[worker]
+        flow_type = f"{prefix}:sync:{worker}"
+        partition = f"{prefix}:sync-part:{worker}"
         operations = 0
         sequence = 0
         while time.monotonic() < deadline:
-            value = f"{worker}:{sequence}".encode()
-            client.command("SET", key, value)
-            actual = client.command("GET", key)
-            if actual != value:
-                raise AssertionError(f"sync read-after-write mismatch: {actual!r} != {value!r}")
-            operations += 2
+            flow_id = f"{flow_type}:{sequence}"
+            payload = f"{worker}:{sequence}".encode()
+            client.create(
+                flow_id,
+                type=flow_type,
+                state="queued",
+                partition_key=partition,
+                payload=payload,
+                idempotent=True,
+            )
+            jobs = client.claim_flows(
+                flow_type,
+                state="queued",
+                worker=f"sync-worker-{worker}",
+                partition_key=partition,
+                limit=1,
+            )
+            if len(jobs) != 1 or jobs[0].id != flow_id:
+                raise AssertionError(f"sync claim mismatch for {flow_id!r}: {jobs!r}")
+            job = jobs[0]
+            client.complete(
+                job.id,
+                lease_token=job.lease_token,
+                fencing_token=job.fencing_token,
+                partition_key=job.partition_key,
+                result=payload,
+                return_record=False,
+            )
+            record = client.get(flow_id, partition_key=partition, payload=True)
+            if record is None or record.state != "completed" or record.result != payload:
+                raise AssertionError(f"sync read-after-write mismatch: {record!r} != {payload!r}")
+            operations += 4
             sequence += 1
         return operations
 
@@ -51,10 +77,7 @@ def _sync_phase(url: str, duration: float, workers: int, prefix: str) -> int:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             return sum(executor.map(run, range(workers)))
     finally:
-        try:
-            client.delete(*keys)
-        finally:
-            client.close()
+        client.close()
 
 
 async def _async_phase(url: str, duration: float, workers: int, prefix: str) -> int:
@@ -64,30 +87,53 @@ async def _async_phase(url: str, duration: float, workers: int, prefix: str) -> 
         timeout=3.0,
         max_connections=min(workers, 8),
     )
-    keys = [f"{prefix}:async:{worker}" for worker in range(workers)]
     deadline = time.monotonic() + duration
 
     async def run(worker: int) -> int:
-        key = keys[worker]
+        flow_type = f"{prefix}:async:{worker}"
+        partition = f"{prefix}:async-part:{worker}"
         operations = 0
         sequence = 0
         while time.monotonic() < deadline:
-            value = f"{worker}:{sequence}".encode()
-            await client.command("SET", key, value)
-            actual = await client.command("GET", key)
-            if actual != value:
-                raise AssertionError(f"async read-after-write mismatch: {actual!r} != {value!r}")
-            operations += 2
+            flow_id = f"{flow_type}:{sequence}"
+            payload = f"{worker}:{sequence}".encode()
+            await client.create(
+                flow_id,
+                type=flow_type,
+                state="queued",
+                partition_key=partition,
+                payload=payload,
+                idempotent=True,
+            )
+            jobs = await client.claim_flows(
+                flow_type,
+                state="queued",
+                worker=f"async-worker-{worker}",
+                partition_key=partition,
+                limit=1,
+            )
+            if len(jobs) != 1 or jobs[0].id != flow_id:
+                raise AssertionError(f"async claim mismatch for {flow_id!r}: {jobs!r}")
+            job = jobs[0]
+            await client.complete(
+                job.id,
+                lease_token=job.lease_token,
+                fencing_token=job.fencing_token,
+                partition_key=job.partition_key,
+                result=payload,
+                return_record=False,
+            )
+            record = await client.get(flow_id, partition_key=partition, payload=True)
+            if record is None or record.state != "completed" or record.result != payload:
+                raise AssertionError(f"async read-after-write mismatch: {record!r} != {payload!r}")
+            operations += 4
             sequence += 1
         return operations
 
     try:
         return sum(await asyncio.gather(*(run(worker) for worker in range(workers))))
     finally:
-        try:
-            await client.delete(*keys)
-        finally:
-            await client.close()
+        await client.close()
 
 
 def main() -> None:

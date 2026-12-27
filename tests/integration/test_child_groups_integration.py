@@ -20,18 +20,10 @@ from ferricstore import (
     complete,
 )
 
-pytestmark = [
-    pytest.mark.skipif(
-        os.environ.get("FERRICSTORE_INTEGRATION") != "1",
-        reason="set FERRICSTORE_INTEGRATION=1 to run FerricStore integration tests",
-    ),
-    # Servers before 0.11.19 never make a parent claimable again after its
-    # child group resolves, so fan-in cannot finish on them.
-    pytest.mark.skipif(
-        os.environ.get("FERRICSTORE_SKIP_CHILD_JOIN_RESUME") == "true",
-        reason="the server predates claimable child joins (0.11.19)",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    os.environ.get("FERRICSTORE_INTEGRATION") != "1",
+    reason="set FERRICSTORE_INTEGRATION=1 to run FerricStore integration tests",
+)
 
 TERMINAL = {"completed", "failed", "cancelled"}
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "fanout_workflow.py"
@@ -48,6 +40,7 @@ def _client_options() -> dict[str, Any]:
     username = os.environ.get("FERRICSTORE_USERNAME")
     password = os.environ.get("FERRICSTORE_PASSWORD")
     ca_file = os.environ.get("FERRICSTORE_CA_FILE")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
     if username is not None:
         options["username"] = username
     if password is not None:
@@ -56,6 +49,8 @@ def _client_options() -> dict[str, Any]:
         context = ssl.create_default_context(cafile=ca_file)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         options["ssl_context"] = context
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
     return options
 
 
@@ -239,8 +234,6 @@ def test_wait_for_children_writes_child_values(case, child_values, attributes):
         assert parent.worker(states=["dispatch"], partition_key=partition).run_once().applied == 1
         assert flow.get(parent_id, partition_key=partition).state == "waiting"
         for index, child_id in enumerate(child_ids):
-            # One value per read: servers before 0.12.21 return only the first
-            # of several VALUE options in a text FLOW.GET.
             tenant = flow.get(child_id, partition_key=partition, values=["tenant"])
             assert tenant.values == {"tenant": "acme"}
             if child_values:

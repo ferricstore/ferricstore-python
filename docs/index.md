@@ -58,8 +58,8 @@ you deploy.
 
 | Page | What it is for |
 | --- | --- |
-| [LangGraph and LangChain](langgraph.md) | Threads and memory of agents, kept by the server. FerricStore server only. |
-| [Key-value stores](key-value.md) | Values, counters, locks, caches, streams. FerricStore server only. |
+| [LangGraph and LangChain](langgraph.md) | Workflow bridge (`LangGraphFlow`); legacy KV saver/store deprecated. |
+| [Key-value stores](key-value.md) | Deprecated legacy KV API (not served by `ferricstore2`). |
 | [The client, call by call](client.md) | A worker loop of your own, and a list of all methods. |
 | [Payload codecs](codecs.md) | JSON, bytes, or a format of your own. |
 | [Patterns](patterns.md) | Which part of the SDK solves which problem. |

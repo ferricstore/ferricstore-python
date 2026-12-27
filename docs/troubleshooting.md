@@ -64,9 +64,6 @@ The Flow is there, and the worker claims 0. A worker takes a Flow only when all 
 | Another worker | The Flow is `running`. | Wait: it comes back when the lease runs out. |
 | `fifo` | The Flow before it in the partition is not done. | Look at that one. |
 
-On a FerricStore server a Flow created just now may take some milliseconds to be found. A
-worker that runs all the time does not notice; a test with `run_once` tries again.
-
 ## A Flow was done twice
 
 This can happen after a crash, and no queue can prevent it: [A step can run
@@ -138,7 +135,6 @@ history.
 
 - The query names no partition, or another one. A query looks in one partition.
 - The attribute was stored as the text `"5"`, and you ask for the number `5`.
-- On a FerricStore server, lists and queries are a moment behind. `get` is not.
 
 [Find Flows](queries.md#when-a-query-is-refused) explains the errors of queries.
 
@@ -165,7 +161,7 @@ history.
 | `ERR flow is terminal; use FLOW.REWIND` | It has ended. | Leave it, or [`rewind`](history.md#go-back) it. |
 | `CROSSSLOT Flow dependency keys …` | A parent and its children are in different partitions. | Give all of them the parent's partition. |
 | `CROSSSLOT Flow shared value refs …` | A shared value is in another partition than the Flow. | `value_put(..., partition_key=…)` with the Flow's. |
-| `ERR command … is not supported by this server` | It is a key-value command, and the server is ferricstore2. | Use a [FerricStore](key-value.md) server for it. |
+| `ERR command … is not supported by this server` | It is a deprecated key-value command; `ferricstore2` is workflow-only. | Use Flow commands ([queues](worker.md), [workflows](workflow.md), [named values](data.md)) instead. |
 | `ERR native unknown flow option …`, `unsupported opcode` | The server is older than this option or call. | Look in the call's comment which version it needs. |
 | `NOAUTH` | You did not sign in. The server asks everybody to as soon as one user has a password. | [Sign in](transports.md#sign-in). |
 | `WRONGPASS` | The name or the password is wrong. | [Sign in](transports.md#sign-in). |

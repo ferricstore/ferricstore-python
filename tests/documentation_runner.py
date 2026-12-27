@@ -247,12 +247,3 @@ def _time_limit() -> Iterator[None]:
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, before)
-
-
-def empty(url: str) -> None:
-    """Remove everything a FerricStore server holds."""
-    client = FlowClient.from_url(url, timeout=60)
-    try:
-        client.flushdb()
-    finally:
-        client.close()

@@ -26,13 +26,24 @@ URL = os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 
 
 def _client_options() -> dict[str, Any]:
-    if not URL.startswith("https://"):
+    if not URL.startswith(("http://", "https://")):
         return {}
-    return {
-        "username": os.environ.get("FERRICSTORE_USERNAME"),
-        "password": os.environ.get("FERRICSTORE_PASSWORD"),
-        "ssl_context": ssl.create_default_context(cafile=os.environ.get("FERRICSTORE_CA_FILE")),
-    }
+    options: dict[str, Any] = {}
+    username = os.environ.get("FERRICSTORE_USERNAME")
+    password = os.environ.get("FERRICSTORE_PASSWORD")
+    ca_file = os.environ.get("FERRICSTORE_CA_FILE")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
+    if username is not None:
+        options["username"] = username
+    if password is not None:
+        options["password"] = password
+    if ca_file is not None:
+        context = ssl.create_default_context(cafile=ca_file)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        options["ssl_context"] = context
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
+    return options
 
 
 @pytest.fixture

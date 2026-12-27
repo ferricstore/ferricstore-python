@@ -116,10 +116,11 @@ effects are never replayed automatically.
 
 ## Connection-affine commands
 
-Transactions need a FerricStore (Elixir) server, and must reserve one physical connection. When a pool or topology
-router is configured, use the transaction context and provide the routing key:
+Transactions (`WATCH`/`MULTI`/`EXEC`) are deprecated legacy key-value commands not served by
+Rust `ferricstore2`. When used with a custom session executor, they must reserve one physical
+connection, and when a pool or topology router is configured, provide the routing key:
 
-<!-- needs: a FerricStore server -->
+<!-- not run: legacy transaction API not served by ferricstore2 -->
 ```python
 with client.transaction(key="account:{42}", watch=["account:{42}"]) as tx:
     tx.command("SET", "account:{42}", b"updated")

@@ -95,9 +95,8 @@ that around. The three that follow a family also take `attributes`, and `termina
 those that have ended. The records have no payload: `client.get(id, payload=True)` reads one Flow
 with its payload, result and error.
 
-**On FerricStore a list is a moment behind**, usually less than a second. An order that was
-created just now may be missing. `client.get` is never behind, and on ferricstore2 nothing
-is.
+Lists and queries on `ferricstore2` read the live index directly and reflect writes
+immediately, just like `client.get`.
 
 ## Count
 

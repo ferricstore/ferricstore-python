@@ -3,18 +3,15 @@ from __future__ import annotations
 import asyncio
 import os
 import ssl
-import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import ferricstore.protocol as protocol_module
 from ferricstore import (
     AsyncFlowClient,
     ChildSpec,
@@ -35,7 +32,6 @@ from ferricstore import (
     WorkflowClient,
 )
 from ferricstore.command_core import normalize_command_name
-from ferricstore.commands import DataCommandsMixin
 from ferricstore.http_command_policy import HTTP_UNSUPPORTED_COMMANDS
 
 pytestmark = pytest.mark.skipif(
@@ -43,91 +39,33 @@ pytestmark = pytest.mark.skipif(
     reason="set FERRICSTORE_INTEGRATION=1 to run FerricStore integration tests",
 )
 
-_NATIVE_PROTOCOL_COMMANDS: set[str] = set(
+_FERRICSTORE2_WORKFLOW_COMMANDS: set[str] = set(
     """
-    ACL APPEND AUTH BF.ADD BF.CARD BF.EXISTS BF.INFO BF.MADD BF.MEXISTS BF.RESERVE
-    BGSAVE BITCOUNT BITOP BITPOS BLMOVE BLMPOP BLPOP BRPOP CAS CF.ADD CF.ADDNX
-    CF.COUNT CF.DEL CF.EXISTS CF.INFO CF.MEXISTS CF.RESERVE CLIENT CLUSTER.DEMOTE
-    CLUSTER.FAILOVER CLUSTER.FEATURES CLUSTER.FEATURES.RAISE CLUSTER.HEALTH CLUSTER.JOIN
-    CLUSTER.KEYSLOT CLUSTER.LEAVE
-    CLUSTER.PROMOTE CLUSTER.ROLE CLUSTER.SLOTS CLUSTER.STATS CLUSTER.STATUS
-    CMS.INCRBY CMS.INFO CMS.INITBYDIM CMS.INITBYPROB CMS.MERGE CMS.QUERY COMMAND
-    CONFIG COPY DBSIZE DEBUG DECR DECRBY DEL DISCARD ECHO EXEC EXISTS EXPIRE
-    EXPIREAT EXPIRETIME EXTEND FERRICSTORE.BLOBGC FERRICSTORE.CAPABILITIES
-    FERRICSTORE.CONFIG FERRICSTORE.DOCTOR FERRICSTORE.HOTNESS FERRICSTORE.KEY_INFO
-    FERRICSTORE.METRICS FERRICSTORE.NAMESPACE FERRICSTORE.QUOTA FERRICSTORE.TELEMETRY
-    FETCH_OR_COMPUTE FETCH_OR_COMPUTE_ERROR FETCH_OR_COMPUTE_RESULT
+    CLUSTER.ROLE FERRICSTORE.CAPABILITIES
     FLOW.APPROVAL.APPROVE FLOW.APPROVAL.GET FLOW.APPROVAL.LIST FLOW.APPROVAL.REJECT
     FLOW.APPROVAL.REQUEST FLOW.ATTRIBUTES FLOW.ATTRIBUTE_VALUES FLOW.BUDGET.COMMIT
     FLOW.BUDGET.GET FLOW.BUDGET.LIST FLOW.BUDGET.RELEASE FLOW.BUDGET.RESERVE
     FLOW.CANCEL FLOW.CANCEL_MANY FLOW.CIRCUIT.CLOSE FLOW.CIRCUIT.GET FLOW.CIRCUIT.OPEN
     FLOW.CLAIM_DUE FLOW.COMPLETE FLOW.COMPLETE_MANY FLOW.CREATE FLOW.CREATE_MANY
     FLOW.EFFECT.COMPENSATE FLOW.EFFECT.CONFIRM FLOW.EFFECT.FAIL FLOW.EFFECT.GET
-    FLOW.EFFECT.RESERVE FLOW.EXTEND_LEASE FLOW.FAIL FLOW.FAIL_MANY FLOW.FORK FLOW.FORK.CANCEL
-    FLOW.FORK.GET
-    FLOW.GET FLOW.GOVERNANCE.LEDGER FLOW.GOVERNANCE.OVERVIEW FLOW.HISTORY
-    FLOW.INFO FLOW.LIMIT.GET FLOW.LIMIT.LEASE FLOW.LIMIT.LIST FLOW.LIMIT.RELEASE
-    FLOW.LIMIT.SPEND FLOW.POLICY.GET FLOW.POLICY.SET FLOW.QUERY FLOW.QUERY.INDEXES FLOW.RECLAIM
-    FLOW.RETENTION_CLEANUP FLOW.RETRY FLOW.RETRY_MANY FLOW.REWIND
-    FLOW.RUN_STEPS_MANY FLOW.SCHEDULE.CREATE FLOW.SCHEDULE.DELETE
-    FLOW.SCHEDULE.FIRE FLOW.SCHEDULE.FIRE_DUE FLOW.SCHEDULE.GET FLOW.SCHEDULE.LIST
-    FLOW.SCHEDULE.PAUSE FLOW.SCHEDULE.RESUME FLOW.SIGNAL FLOW.SPAWN_CHILDREN
-    FLOW.START_AND_CLAIM FLOW.STATS FLOW.STEP_CONTINUE
-    FLOW.TRANSITION FLOW.TRANSITION_MANY FLOW.VALUE.MGET FLOW.VALUE.PUT FLUSHALL FLUSHDB GEOADD
-    GEODIST GEOHASH GEOPOS GEOSEARCH GEOSEARCHSTORE GET GETBIT GETDEL GETEX
-    GETRANGE GETSET HDEL HELLO HEXISTS HEXPIRE HEXPIRETIME HGET HGETALL HGETDEL
-    HGETEX HINCRBY HINCRBYFLOAT HKEYS HLEN HMGET HPERSIST HPEXPIRE HPTTL
-    HRANDFIELD HSCAN HSET HSETEX HSETNX HSTRLEN HTTL HVALS INCR INCRBY
-    INCRBYFLOAT INFO INVOCATION.CREATE INVOCATION.DEFINITION.GET
-    INVOCATION.DEFINITION.LIST INVOCATION.DEFINITION.PUT INVOCATION.GET
-    INVOCATION.PARTITION.LIST KEY_INFO KEYS LASTSAVE LINDEX LINSERT LLEN LMOVE LOCK LOLWUT
-    LPOP LPOS LPUSH LPUSHX LRANGE LREM LSET LTRIM MEMORY MGET MODULE MSET MSETNX
-    MULTI OBJECT PERSIST PEXPIRE PEXPIREAT PEXPIRETIME PFADD PFCOUNT PFMERGE PING
-    PSETEX PSUBSCRIBE PTTL PUBLISH PUBSUB PUNSUBSCRIBE QUIT RANDOMKEY RATELIMIT.ADD
-    RENAME RENAMENX RESET RPOP RPOPLPUSH RPUSH RPUSHX SADD SANDBOX SAVE SCAN SCARD
-    SDIFF SDIFFSTORE SELECT SET SETBIT SETEX SETNX SETRANGE SINTER SINTERCARD
-    SINTERSTORE SISMEMBER SLOWLOG SMEMBERS SMISMEMBER SMOVE SPOP SRANDMEMBER SREM
-    SSCAN STRLEN SUBSCRIBE SUNION SUNIONSTORE TDIGEST.ADD TDIGEST.BYRANK
-    TDIGEST.BYREVRANK TDIGEST.CDF TDIGEST.CREATE TDIGEST.INFO TDIGEST.MAX
-    TDIGEST.MERGE TDIGEST.MIN TDIGEST.QUANTILE TDIGEST.RANK TDIGEST.RESET
-    TDIGEST.REVRANK TDIGEST.TRIMMED_MEAN TOPK.ADD TOPK.COUNT TOPK.INCRBY TOPK.INFO
-    TOPK.LIST TOPK.QUERY TOPK.RESERVE TTL TYPE UNLINK UNLOCK UNSUBSCRIBE UNWATCH
-    WAIT WAITAOF WATCH XACK XADD XDEL XGROUP XINFO XLEN XRANGE XREAD XREADGROUP
-    XREVRANGE XTRIM ZADD ZCARD ZCOUNT ZDIFF ZDIFFSTORE ZINCRBY ZINTER ZINTERCARD
-    ZINTERSTORE ZMSCORE ZPOPMAX ZPOPMIN ZRANDMEMBER ZRANGE ZRANGEBYSCORE
-    ZRANGESTORE ZRANK ZREM ZREVRANGE ZREVRANGEBYSCORE ZREVRANK ZSCAN ZSCORE
-    ZUNION ZUNIONSTORE ZLEXCOUNT ZMPOP ZRANGEBYLEX ZREMRANGEBYLEX ZREMRANGEBYRANK
-    ZREMRANGEBYSCORE ZREVRANGEBYLEX BZMPOP BZPOPMAX BZPOPMIN XAUTOCLAIM XCLAIM
-    XPENDING XSETID HMSET TOUCH TIME LATENCY LMPOP LCS SORT SORT_RO BITFIELD
-    BITFIELD_RO HEXPIREAT HPEXPIREAT HPEXPIRETIME BF.INSERT CF.INSERT CF.INSERTNX
-    SPUBLISH SSUBSCRIBE SUNSUBSCRIBE
-    """.split()  # noqa: SIM905 - command contract stays readable as copied parser output
+    FLOW.EFFECT.RESERVE FLOW.EXTEND_LEASE FLOW.FAIL FLOW.FAIL_MANY FLOW.FORK
+    FLOW.FORK.CANCEL FLOW.FORK.GET FLOW.GET FLOW.GOVERNANCE.LEDGER
+    FLOW.GOVERNANCE.OVERVIEW FLOW.HISTORY FLOW.INFO FLOW.LIMIT.GET FLOW.LIMIT.LEASE
+    FLOW.LIMIT.LIST FLOW.LIMIT.RELEASE FLOW.LIMIT.SPEND FLOW.POLICY.GET
+    FLOW.POLICY.SET FLOW.QUERY FLOW.QUERY.INDEXES FLOW.RECLAIM FLOW.RELEASE
+    FLOW.RELEASE_MANY FLOW.RETENTION_CLEANUP FLOW.RETRY FLOW.RETRY_MANY FLOW.REWIND
+    FLOW.RUN_STEPS_MANY FLOW.SCHEDULE.CREATE FLOW.SCHEDULE.DELETE FLOW.SCHEDULE.FIRE
+    FLOW.SCHEDULE.FIRE_DUE FLOW.SCHEDULE.GET FLOW.SCHEDULE.LIST FLOW.SCHEDULE.PAUSE
+    FLOW.SCHEDULE.RESUME FLOW.SIGNAL FLOW.SPAWN_CHILDREN FLOW.START_AND_CLAIM
+    FLOW.STATS FLOW.STEP_CONTINUE FLOW.TRANSITION FLOW.TRANSITION_MANY
+    FLOW.VALUE.MGET FLOW.VALUE.PUT PING
+    """.split()  # noqa: SIM905 - workflow command contract stays readable
 )
 
 _NATIVE_PROTOCOL_SHARED_INTEGRATION_EXCLUDED: dict[str, str] = {
     "ACL": "requires protected/security-mode fixture, not the default open integration server",
     "AUTH": "requires protected/security-mode fixture, not the default open integration server",
-    "BGSAVE": "admin persistence command; not part of normal SDK app command coverage",
-    "CLUSTER.DEMOTE": "mutates cluster topology",
-    "CLUSTER.FAILOVER": "mutates cluster topology",
-    "CLUSTER.JOIN": "mutates cluster topology",
-    "CLUSTER.LEAVE": "mutates cluster topology",
-    "CLUSTER.PROMOTE": "mutates cluster topology",
-    "DEBUG": "debug/admin command, not normal SDK app surface",
-    "FLUSHALL": "destructive for shared integration state",
-    "FLUSHDB": "destructive for shared integration state",
-    "FERRICSTORE.NAMESPACE": "management command requires namespace control-plane support",
-    "FERRICSTORE.QUOTA": "management command requires quota control-plane support",
     "HELLO": "connection handshake command",
-    "KEY_INFO": ("RESP compatibility alias; native transport uses canonical FERRICSTORE.KEY_INFO"),
-    "LASTSAVE": "admin persistence command; not part of normal SDK app command coverage",
-    "LOLWUT": "diagnostic compatibility command, not SDK app surface",
-    "MODULE": "admin module command; FerricStore does not load modules through SDK tests",
-    "QUIT": "connection lifecycle command",
-    "RESET": "connection lifecycle command",
-    "SANDBOX": "debug/admin command, not normal SDK app surface",
-    "SAVE": "admin persistence command; not part of normal SDK app command coverage",
-    "SELECT": "single-database compatibility command, not normal SDK app surface",
 }
 
 _NATIVE_PROTOCOL_INTEGRATION_OBSERVED: set[str] = set()
@@ -335,7 +273,7 @@ def _integration_client_options() -> dict[str, Any]:
     username = os.environ.get("FERRICSTORE_USERNAME")
     password = os.environ.get("FERRICSTORE_PASSWORD")
     ca_file = os.environ.get("FERRICSTORE_CA_FILE")
-    http2 = os.environ.get("FERRICSTORE_HTTP2")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
     if username is not None:
         options["username"] = username
     if password is not None:
@@ -344,8 +282,8 @@ def _integration_client_options() -> dict[str, Any]:
         context = ssl.create_default_context(cafile=ca_file)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         options["ssl_context"] = context
-    if http2 is not None:
-        options["http2"] = http2.lower() in {"1", "true", "yes"}
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
     return options
 
 
@@ -355,129 +293,6 @@ def _integration_urls() -> list[str]:
         return [_integration_url()]
     urls = [url.strip() for url in raw.split(",") if url.strip()]
     return urls or [_integration_url()]
-
-
-def _require_cluster_failure_fixture() -> tuple[str, Path]:
-    if os.environ.get("FERRICSTORE_CLUSTER_FAILURE") != "1":
-        pytest.skip("set FERRICSTORE_CLUSTER_FAILURE=1 to run node-stop integration tests")
-    if len(_integration_urls()) < 3:
-        pytest.skip("node-stop integration requires FERRICSTORE_URLS with at least three seeds")
-
-    compose_file = Path(
-        os.environ.get("FERRICSTORE_CLUSTER_COMPOSE_FILE", "docker-compose.cluster.yml")
-    )
-    if not compose_file.exists():
-        pytest.skip(f"cluster compose file not found: {compose_file}")
-
-    try:
-        subprocess.run(
-            ["docker", "compose", "version"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        pytest.skip(f"docker compose is not available: {exc}")
-
-    return os.environ.get("FERRICSTORE_CLUSTER_COMPOSE_PROJECT", "ferricstore-python-cluster"), (
-        compose_file
-    )
-
-
-def _docker_compose(project: str, compose_file: Path, *args: str, timeout: int = 60) -> None:
-    subprocess.run(
-        ["docker", "compose", "-p", project, "-f", str(compose_file), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-
-
-def _service_from_node(node_name: Any) -> str:
-    text = _text(node_name)
-    if "@" not in text:
-        raise AssertionError(f"cannot derive compose service from node name: {text!r}")
-    host = text.split("@", 1)[1]
-    service = host.split(".", 1)[0]
-    if service not in {"fs0", "fs1", "fs2"}:
-        raise AssertionError(f"unexpected cluster service host in node name: {text!r}")
-    return service
-
-
-def _wait_native_url(url: str, *, timeout: float = 90.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            client = FlowClient.from_url(url, timeout=1.0)
-            try:
-                if client.command("PING") in (b"PONG", "PONG", True):
-                    return
-            finally:
-                client.close()
-        except Exception as exc:  # pragma: no cover - exercised by Docker integration only
-            last_error = exc
-        time.sleep(0.5)
-    raise AssertionError(f"timed out waiting for FerricStore at {url}: {last_error!r}")
-
-
-def _wait_route_change(
-    client: FlowClient,
-    key: str,
-    old_leader: str,
-    *,
-    timeout: float = 90.0,
-) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            client.refresh_topology()
-            route = client.route(key)
-            if _text(route["leader_node"]) != old_leader:
-                return route
-        except Exception as exc:  # pragma: no cover - exercised by Docker integration only
-            last_error = exc
-        time.sleep(0.5)
-    raise AssertionError(f"route did not move away from {old_leader}: {last_error!r}")
-
-
-def _cluster_member_count(value: Any) -> int:
-    return len([item for item in _text(value).split(",") if item.strip()])
-
-
-def _wait_cluster_synced(*, minimum_members: int = 3, timeout: float = 120.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_status: Any = None
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        client = _topology_client()
-        try:
-            status = client.cluster_status()
-            last_status = status
-            shard_members = [
-                _field(value, "members")
-                for key, value in status.items()
-                if str(key).startswith("shard_")
-            ]
-            if (
-                _field(status, "sync_status") == "synced"
-                and shard_members
-                and all(
-                    _cluster_member_count(members) >= minimum_members for members in shard_members
-                )
-            ):
-                return
-        except Exception as exc:  # pragma: no cover - exercised by Docker integration only
-            last_error = exc
-        finally:
-            client.close()
-        time.sleep(0.5)
-    raise AssertionError(
-        f"cluster did not settle after node restore: {last_status!r} {last_error!r}"
-    )
 
 
 def _require_protocol_transport() -> None:
@@ -516,13 +331,8 @@ def _assert_observed_native_protocol_coverage() -> Any:
     )
     if not native_transport and not http_coverage:
         return
-    client = _client()
-    try:
-        catalog_names = _command_catalog_names(client.command("COMMAND"))
-    finally:
-        client.close()
 
-    unknown = catalog_names - _NATIVE_PROTOCOL_COMMANDS
+    catalog_names = set(_FERRICSTORE2_WORKFLOW_COMMANDS)
     if http_coverage:
         missing = (
             _catalog_commands_for_transport(catalog_names, http=True)
@@ -535,7 +345,6 @@ def _assert_observed_native_protocol_coverage() -> Any:
             - _NATIVE_PROTOCOL_INTEGRATION_OBSERVED
             - set(_NATIVE_PROTOCOL_SHARED_INTEGRATION_EXCLUDED)
         )
-    assert unknown == set(), f"server command catalog is missing from SDK contract: {unknown}"
     assert missing == set(), f"commands were not exercised by live integration tests: {missing}"
 
 
@@ -545,86 +354,6 @@ def _suffix() -> str:
 
 def _text(value: Any) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
-
-
-def _exercise_redis_gap_commands(client: Any, prefix: str) -> None:
-    """The commands FerricStore added after the Redis gap survey."""
-
-    # SORT ... STORE and BITFIELD's writes run from cluster feature level 12;
-    # below it each is refused, and every one is still sent.
-    def level_12(*args: Any) -> Any:
-        try:
-            return client.command(*args)
-        except FerricStoreError as error:
-            assert "feature level 12" in str(error)
-            return None
-
-    hash_key = f"{prefix}gap-hash"
-    assert _ok(client.command("HMSET", hash_key, "a", "1", "b", "2"))
-    assert client.command("TOUCH", hash_key, f"{prefix}gap-missing") == 1
-    seconds, micros = client.command("TIME")
-    assert int(_text(seconds)) > 0 and 0 <= int(_text(micros)) < 1_000_000
-    assert client.command("HEXPIREAT", hash_key, 4_000_000_000, "FIELDS", 1, "a") == [1]
-    assert client.command("HPEXPIREAT", hash_key, 4_000_000_000_000, "FIELDS", 1, "b") == [1]
-    assert client.command("HPEXPIRETIME", hash_key, "FIELDS", 1, "b") == [4_000_000_000_000]
-
-    list_key = f"{prefix}gap-list"
-    assert client.command("RPUSH", list_key, "3", "1", "2") == 3
-    assert [_text(v) for v in client.command("SORT", list_key)] == ["1", "2", "3"]
-    assert [_text(v) for v in client.command("SORT_RO", list_key, "DESC", "ALPHA")] == [
-        "3",
-        "2",
-        "1",
-    ]
-    assert level_12("SORT", list_key, "STORE", f"{prefix}gap-sorted") in (None, 3)
-    popped = client.command("LMPOP", 2, f"{prefix}gap-empty", list_key, "LEFT")
-    assert _text(popped[0]) == list_key and [_text(v) for v in popped[1]] == ["3"]
-
-    assert _ok(client.command("SET", f"{prefix}gap-a", "ohmytext"))
-    assert _ok(client.command("SET", f"{prefix}gap-b", "mynewtext"))
-    assert _text(client.command("LCS", f"{prefix}gap-a", f"{prefix}gap-b")) == "mytext"
-
-    bits = f"{prefix}gap-bits"
-    assert client.command("BITFIELD", bits, "GET", "u8", 0) == [0]
-    assert level_12("BITFIELD", bits, "SET", "u8", 0, 7) in (None, [0])
-    assert client.command("BITFIELD_RO", bits, "GET", "u8", 0) in ([0], [7])
-
-    assert client.command("BF.INSERT", f"{prefix}gap-bf", "CAPACITY", 100, "ITEMS", "a") == [1]
-    assert client.command("CF.INSERT", f"{prefix}gap-cf", "ITEMS", "a") == [1]
-    assert client.command("CF.INSERTNX", f"{prefix}gap-cf", "ITEMS", "a", "b") == [0, 1]
-    assert isinstance(client.command("LATENCY", "LATEST"), list)
-
-
-def _exercise_shard_pubsub(client: FlowClient, producer: FlowClient, shard_channel: str) -> None:
-    """Shard channels are their own namespace: PUBLISH never reaches an
-    SSUBSCRIBE subscriber, so the first message is the SPUBLISH one."""
-    shard_pubsub = client.pubsub_session()
-    ack = shard_pubsub.ssubscribe(shard_channel)
-    assert [[_text(ack[0][0]), _text(ack[0][1]), ack[0][2]]] == [["ssubscribe", shard_channel, 1]]
-    producer.publish(shard_channel, {"event": "plain"})
-    assert producer.spublish(shard_channel, {"event": "shard"}) >= 1
-    shard_message = shard_pubsub.get_message(timeout=3)
-    assert shard_message is not None
-    assert shard_message.kind == "smessage"
-    assert shard_message.channel == shard_channel
-    assert shard_message.message == {"event": "shard"}
-    assert [_text(v) for v in client.pubsub("SHARDCHANNELS", shard_channel)] in (
-        [shard_channel],
-        [],
-    )
-    numsub = client.pubsub("SHARDNUMSUB", shard_channel)
-    assert _text(numsub[0]) == shard_channel and numsub[1] in (0, 1)
-    ack = shard_pubsub.sunsubscribe(shard_channel)
-    assert _text(ack[0][0]) == "sunsubscribe" and ack[0][2] == 0
-    shard_pubsub.close()
-
-
-def _ok(value: Any) -> bool:
-    return value in (True, b"OK", "OK", 1)
-
-
-def _decode(client: FlowClient, value: Any) -> Any:
-    return client.codec.decode(value) if isinstance(value, bytes) else value
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -652,41 +381,6 @@ def _fenced(job: ClaimedFlow) -> FencedItem:
         lease_token=job.lease_token,
         partition_key=job.partition_key,
     )
-
-
-def _command_catalog_names(value: Any) -> set[str]:
-    names: set[str] = set()
-    for item in value or []:
-        if isinstance(item, (list, tuple)) and item:
-            names.add(_text(item[0]).upper())
-    return names
-
-
-def _opcode_value(value: Any) -> int:
-    if isinstance(value, int):
-        return value
-    return int(_text(value), 0)
-
-
-def _options_opcode_table(value: Any) -> dict[str, int]:
-    raw_opcodes = _field(value, "opcodes")
-    if not isinstance(raw_opcodes, list):
-        raise AssertionError(f"OPTIONS response does not contain opcodes list: {value!r}")
-
-    table: dict[str, int] = {}
-    for item in raw_opcodes:
-        if isinstance(item, dict):
-            name = _field(item, "name")
-            opcode = _field(item, "opcode")
-        elif isinstance(item, (list, tuple)) and len(item) >= 2:
-            name = item[0]
-            opcode = item[1]
-        else:
-            raise AssertionError(f"unexpected OPTIONS opcode entry: {item!r}")
-        if name is None or opcode is None:
-            raise AssertionError(f"OPTIONS opcode entry missing name/opcode: {item!r}")
-        table[_text(name).upper()] = _opcode_value(opcode)
-    return table
 
 
 def _claim_one(
@@ -829,56 +523,38 @@ def _create_and_claim(
     )
 
 
-def _delete_prefixed_keys(client: FlowClient, prefix: str) -> None:
-    with suppress(Exception):
-        keys = client.command("KEYS", f"{prefix}*")
-        if keys:
-            client.command("DEL", *keys)
-
-
-def test_real_ferricstore_native_protocol_command_coverage_contract() -> None:
+def test_real_ferricstore_native_options_and_capabilities_contract() -> None:
     _require_protocol_transport()
 
     client = _client()
     try:
-        catalog_names = _command_catalog_names(client.command("COMMAND"))
-        assert catalog_names <= _NATIVE_PROTOCOL_COMMANDS
-        assert set(_NATIVE_PROTOCOL_SHARED_INTEGRATION_EXCLUDED) <= _NATIVE_PROTOCOL_COMMANDS
+        assert client.command("PING") in (b"PONG", "PONG", True)
+        capabilities = client.command("FERRICSTORE.CAPABILITIES")
+        assert isinstance(capabilities, dict)
+        assert _field(capabilities, "sdk") is True
+        assert _field(capabilities, "acl_management") is True
+        assert _field(capabilities, "flow_observability") is True
+        assert client.cluster_role() is not None
         assert isinstance(client.retention_cleanup(limit=10), dict)
+
+        if not _http_integration():
+            options = client.command("OPTIONS")
+            assert isinstance(options, dict)
+            assert _text(_field(options, "protocol")) == "ferricstore-native"
+            assert _field(options, "version") == 1
+            caps = _field(options, "capabilities")
+            assert isinstance(caps, dict)
+            assert _field(caps, "claim_preference") is True
+            assert isinstance(_field(caps, "flow_query"), dict)
+            assert isinstance(_field(caps, "response_codecs"), dict)
     finally:
         client.close()
-
-
-def test_real_ferricstore_native_options_opcode_table_matches_sdk() -> None:
-    _require_protocol_transport()
-    _require_native_transport("OPTIONS negotiation")
-
-    client = _client()
-    try:
-        server = _options_opcode_table(client.command("OPTIONS"))
-        sdk = {
-            name: opcode
-            for name, opcode in protocol_module._OPCODES.items()
-            if name in server or name not in _ADDED_LATER
-        }
-        assert server == sdk
-    finally:
-        client.close()
-
-
-# Native commands added in FerricStore 0.12.25; older servers neither advertise nor accept them.
-_ADDED_IN_SERVER_0_12_25 = frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL"})
-# Native commands of ferricstore2 0.2.11.
-_ADDED_LATER = _ADDED_IN_SERVER_0_12_25 | {"FLOW.RELEASE", "FLOW.RELEASE_MANY"}
 
 
 def test_real_ferricstore_flow_fork_lane() -> None:
     _require_protocol_transport()
-    _require_native_transport("OPTIONS negotiation")
     client = _client()
     try:
-        if "FLOW.FORK" not in _options_opcode_table(client.command("OPTIONS")):
-            pytest.skip("server predates FLOW.FORK (0.12.25)")
         suffix = _suffix()
         flow_type = f"py-fork-{suffix}"
         flow_id = f"py-fork:page:{suffix}"
@@ -908,13 +584,11 @@ def test_real_ferricstore_flow_fork_lane() -> None:
 def test_real_ferricstore_command_and_flow_cycle() -> None:
     client = _client()
     suffix = _suffix()
-    key = f"py-sdk:kv:{suffix}"
     flow_id = f"py-sdk:flow:{suffix}"
     flow_type = "py-sdk-integration"
 
     try:
-        assert client.command("SET", key, "value") in (True, b"OK", "OK")
-        assert client.command("GET", key) in (b"value", "value")
+        assert client.command("PING") in (b"PONG", "PONG", True)
 
         client.create(
             flow_id,
@@ -924,6 +598,15 @@ def test_real_ferricstore_command_and_flow_cycle() -> None:
             payload={"hello": "world"},
             idempotent=True,
         )
+
+        results = (
+            client.pipeline()
+            .command("PING")
+            .command("FLOW.GET", flow_id, "PARTITION", flow_id)
+            .execute()
+        )
+        assert results[0] in (b"PONG", "PONG", True)
+        assert isinstance(results[1], dict)
 
         job = _claim_one(client, flow_type, "queued", flow_id)
         assert job.id == flow_id
@@ -942,49 +625,6 @@ def test_real_ferricstore_command_and_flow_cycle() -> None:
         record = client.get(flow_id, partition_key=flow_id)
         assert record is not None
         assert record.state == "completed"
-    finally:
-        with suppress(Exception):
-            client.command("DEL", key)
-        client.close()
-
-
-def test_real_ferricstore_invocation_cycle() -> None:
-    client = _client()
-    suffix = _suffix()
-    name = f"py-sdk-invocation-{suffix}"
-
-    try:
-        catalog_names = _command_catalog_names(client.command("COMMAND"))
-        if "INVOCATION.CREATE" not in catalog_names:
-            pytest.skip("server does not expose the invocation command family")
-
-        assert _ok(
-            client.invocation_definition_put(
-                {"name": name, "enabled": True, "initial_state": "queued"}
-            )
-        )
-
-        definition = client.invocation_definition_get(name)
-        assert _text(_field(definition, "name")) == name
-        assert any(
-            _text(_field(candidate, "name")) == name
-            for candidate in client.invocation_definition_list()
-        )
-
-        created = client.invocation_create(
-            name,
-            {"payload": {"source": "python-sdk-integration"}},
-            idempotency_key=f"py-sdk-{suffix}",
-        )
-        invocation_id = _text(_field(created, "invocation_id"))
-        partition_key = _text(_field(created, "partition_key"))
-        assert invocation_id.startswith("inv1.")
-
-        invocation = client.invocation_get(invocation_id)
-        assert _text(_field(invocation, "id")) == invocation_id
-        assert partition_key in {
-            _text(candidate) for candidate in client.invocation_partition_list(name)
-        }
     finally:
         client.close()
 
@@ -1235,13 +875,12 @@ def test_real_ferricstore_async_flow_query_planner_v010() -> None:
     asyncio.run(run())
 
 
-def test_real_ferricstore_topology_aware_client_routes_kv_and_flow_commands() -> None:
+def test_real_ferricstore_topology_aware_client_routes_flow_commands() -> None:
     _require_protocol_transport()
     _require_native_transport("topology routing")
 
     client = _topology_client()
     suffix = _suffix()
-    key = f"py-sdk:topology:{suffix}"
     flow_type = f"py-sdk-topology-{suffix}"
     flow_id = f"py-sdk:topology-flow:{suffix}"
     partition = f"{{py-sdk-topology:{suffix}}}:partition"
@@ -1250,23 +889,10 @@ def test_real_ferricstore_topology_aware_client_routes_kv_and_flow_commands() ->
     try:
         topology = client.refresh_topology()
         assert topology.endpoints
-        if len(_integration_urls()) >= 3:
-            cluster_status = client.cluster_status()
-            connected = _field(cluster_status, "connected_nodes")
-            assert connected
-            shard_members = [
-                _field(value, "members")
-                for key, value in cluster_status.items()
-                if str(key).startswith("shard_")
-            ]
-            assert any(len(_text(members).split(",")) >= 3 for members in shard_members)
 
-        route = client.route(key)
+        route = client.route(partition)
         assert route["endpoint"]["host"]
         assert route["lane_id"] >= 0
-
-        assert client.kv_set(key, {"routed": True}) in (True, b"OK", "OK")
-        assert client.kv_get(key) == {"routed": True}
 
         assert client.create(
             flow_id,
@@ -1295,8 +921,6 @@ def test_real_ferricstore_topology_aware_client_routes_kv_and_flow_commands() ->
             "completed": {"version": "2"},
         }
     finally:
-        with suppress(Exception):
-            client.command("DEL", key)
         client.close()
 
 
@@ -1729,607 +1353,6 @@ def test_real_ferricstore_claim_due_partition_keys_decode_claim_data() -> None:
         )
         assert [job.partition_key for job in remaining] == [partition_c]
     finally:
-        client.close()
-
-
-def test_real_ferricstore_protocol_helpers_and_diagnostics() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    suffix = _suffix()
-    prefix = f"py-sdk:protocol:{suffix}:"
-    key = f"{prefix}cas"
-    lock_key = f"{prefix}lock"
-    rate_key = f"{prefix}rate"
-    cache_key = f"{prefix}cache"
-
-    try:
-        assert client.command("PING") in (b"PONG", "PONG", True)
-        assert client.command("ECHO", "hello") in (b"hello", "hello")
-
-        results = (
-            client.pipeline()
-            .command("SET", key, client.codec.encode("old"))
-            .command("GET", key)
-            .execute()
-        )
-        assert _decode(client, results[-1]) == "old"
-
-        assert client.cas(key, "old", "new") is True
-        assert _decode(client, client.command("GET", key)) == "new"
-
-        assert client.lock(lock_key, "owner-a", 30_000) is True
-        assert client.extend_lock(lock_key, "owner-a", 30_000) == 1
-        assert client.unlock(lock_key, "owner-a") == 1
-
-        rate = client.ratelimit_add(rate_key, window_ms=60_000, max=5, count=2)
-        assert rate.count >= 1
-        assert rate.remaining >= 0
-
-        info = client.key_info(key)
-        assert info.type in {"string", "binary", "unknown", ""}
-        assert info.raw
-
-        if not _http_integration():
-            with client.transaction(watch=[key]) as transaction:
-                assert _ok(transaction.unwatch())
-
-            with (
-                pytest.raises(RuntimeError, match="exercise transaction rollback"),
-                client.transaction(watch=[key]),
-            ):
-                raise RuntimeError("exercise transaction rollback")
-
-            first = client.fetch_or_compute(cache_key, ttl_ms=60_000, hint="integration")
-            assert first.should_compute
-            assert client.fetch_or_compute_result(
-                cache_key,
-                first.ownership_token,
-                {"computed": True},
-                ttl_ms=60_000,
-            )
-            cached = client.fetch_or_compute(cache_key, ttl_ms=60_000)
-            assert cached.hit
-            assert cached.value == {"computed": True}
-
-            error_key = f"{prefix}cache-error"
-            first_error = client.fetch_or_compute(error_key, ttl_ms=60_000)
-            assert first_error.should_compute
-            assert client.fetch_or_compute_error(error_key, first_error.ownership_token, "boom")
-
-        assert isinstance(client.cluster_health(), dict)
-        assert isinstance(client.cluster_stats(), dict)
-        assert isinstance(client.cluster_keyslot(key), int)
-        assert client.cluster_slots() is not None
-        assert isinstance(client.cluster_status(), dict)
-        assert client.cluster_role() is not None
-        features = client.cluster_features()
-        assert features["supported"] >= features["active"] >= 0
-        # Level 0 is always rejected, so this exercises the raise without changing the cluster.
-        with pytest.raises(FerricStoreError, match="feature level must be a positive integer"):
-            client.cluster_features_raise(0)
-        assert client.ferricstore_config("GET", "*") is not None
-        metrics = client.ferricstore_metrics()
-        assert metrics
-        assert any(name.startswith("ferricstore_") for name in metrics)
-        assert "ferricstore_" in client.ferricstore_metrics_text()
-        assert isinstance(client.ferricstore_hotness(), dict)
-        assert isinstance(client.command("FERRICSTORE.CAPABILITIES"), dict)
-        assert isinstance(client.command("FERRICSTORE.TELEMETRY", "CLUSTER_INFO"), dict)
-    finally:
-        _delete_prefixed_keys(client, prefix)
-        client.close()
-
-
-def test_real_ferricstore_compact_stream_pipeline_spans_topics() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    prefix = f"py-sdk:stream-pipeline:{_suffix()}:"
-    first = f"{prefix}{{a}}:first"
-    second = f"{prefix}{{b}}:second"
-
-    try:
-        results = (
-            client.pipeline()
-            .command("XADD", first, "*", "field", "one")
-            .command("XADD", second, "*", "field", "two")
-            .command("XADD", first, "*", "field", "three")
-            .execute()
-        )
-
-        assert len(results) == 3
-        assert all(isinstance(result, (bytes, str)) for result in results)
-        assert client.command("XLEN", first) == 2
-        assert client.command("XLEN", second) == 1
-    finally:
-        _delete_prefixed_keys(client, prefix)
-        client.close()
-
-
-def test_real_ferricstore_raw_store_command_families() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    suffix = _suffix()
-    prefix = f"py-sdk:store:{{{suffix}}}:"
-
-    try:
-        string_key = f"{prefix}string"
-        second_key = f"{prefix}string2"
-        third_key = f"{prefix}string3"
-        assert _ok(client.command("SET", string_key, "abc", "PX", 60_000))
-        assert client.command("EXISTS", string_key) == 1
-        assert client.command("MGET", string_key, f"{prefix}missing")[0] in (b"abc", "abc")
-        assert _ok(client.command("MSET", second_key, "2", third_key, "3"))
-        assert (
-            client.command(
-                "MSETNX",
-                f"{prefix}nx1",
-                "1",
-                f"{prefix}nx2",
-                "2",
-            )
-            == 1
-        )
-        assert client.command("INCR", f"{prefix}counter") == 1
-        assert client.command("INCRBY", f"{prefix}counter", 4) == 5
-        assert client.command("DECR", f"{prefix}counter") == 4
-        assert client.command("DECRBY", f"{prefix}counter", 2) == 2
-        assert float(_text(client.command("INCRBYFLOAT", f"{prefix}float", "1.5"))) >= 1.5
-        assert client.command("APPEND", f"{prefix}append", "abc") == 3
-        assert client.command("STRLEN", f"{prefix}append") == 3
-        assert client.command("GETSET", f"{prefix}append", "xyz") in (b"abc", "abc")
-        assert client.command("GETRANGE", f"{prefix}append", 0, 1) in (b"xy", "xy")
-        assert client.command("SETRANGE", f"{prefix}append", 1, "Q") == 3
-        assert client.command("GETEX", f"{prefix}append", "PX", 60_000) in (b"xQz", "xQz")
-        assert client.command("TTL", f"{prefix}append") >= 0
-        assert client.command("PTTL", f"{prefix}append") >= 0
-        assert client.command("PERSIST", f"{prefix}append") in (0, 1)
-        assert client.command("EXPIRE", f"{prefix}append", 60) == 1
-        assert client.command("PEXPIRE", f"{prefix}append", 60_000) == 1
-        assert client.command("EXPIREAT", f"{prefix}append", int(time.time()) + 60) == 1
-        assert client.command("PEXPIREAT", f"{prefix}append", int(time.time() * 1000) + 60_000) == 1
-        assert client.command("EXPIRETIME", f"{prefix}append") >= 0
-        assert client.command("PEXPIRETIME", f"{prefix}append") >= 0
-        assert client.command("TYPE", f"{prefix}append") in (b"string", "string")
-        assert client.command("SETNX", f"{prefix}setnx", "1") == 1
-        assert _ok(client.command("SETEX", f"{prefix}setex", 60, "1"))
-        assert _ok(client.command("PSETEX", f"{prefix}psetex", 60_000, "1"))
-        assert client.command("COPY", string_key, f"{prefix}copy", "REPLACE") == 1
-        assert _ok(client.command("RENAME", f"{prefix}copy", f"{prefix}renamed"))
-        assert client.command("RENAMENX", f"{prefix}renamed", f"{prefix}renamed-nx") == 1
-        assert client.command("RANDOMKEY") is not None
-        assert client.command("KEYS", f"{prefix}*")
-        assert client.command("DBSIZE") >= 1
-        assert client.command("OBJECT", "ENCODING", string_key) is not None
-        assert client.command("OBJECT", "HELP")
-        assert client.command("OBJECT", "FREQ", string_key) >= 0
-        assert client.command("OBJECT", "IDLETIME", string_key) >= 0
-        assert client.command("OBJECT", "REFCOUNT", string_key) == 1
-        assert client.command("WAIT", 0, 1) == 0
-        assert client.command("WAITAOF", 0, 0, 1) is not None
-        assert client.command("MEMORY", "USAGE", string_key) >= 0
-        assert client.command("GETDEL", f"{prefix}setnx") in (b"1", "1")
-        assert client.command("UNLINK", f"{prefix}nx1") >= 0
-
-        hash_key = f"{prefix}hash"
-        assert client.command("HSET", hash_key, "field", "value", "count", "1") >= 1
-        assert client.command("HGET", hash_key, "field") in (b"value", "value")
-        assert client.command("HMGET", hash_key, "field", "none")[0] in (b"value", "value")
-        assert client.command("HGETALL", hash_key)
-        assert client.command("HEXISTS", hash_key, "field") == 1
-        assert client.command("HKEYS", hash_key)
-        assert client.command("HVALS", hash_key)
-        assert client.command("HLEN", hash_key) >= 2
-        assert client.command("HINCRBY", hash_key, "count", 2) == 3
-        assert float(_text(client.command("HINCRBYFLOAT", hash_key, "float", "1.25"))) >= 1.25
-        assert client.command("HSETNX", hash_key, "new", "item") == 1
-        assert client.command("HSTRLEN", hash_key, "field") == 5
-        assert client.command("HRANDFIELD", hash_key, 1, "WITHVALUES")
-        assert client.command("HEXPIRE", hash_key, 60, "FIELDS", 1, "field")[0] in (1, -1)
-        assert client.command("HTTL", hash_key, "FIELDS", 1, "field")
-        assert client.command("HPERSIST", hash_key, "FIELDS", 1, "field")
-        assert client.command("HPEXPIRE", hash_key, 60_000, "FIELDS", 1, "field")[0] in (1, -1)
-        assert client.command("HPTTL", hash_key, "FIELDS", 1, "field")
-        assert client.command("HEXPIRETIME", hash_key, "FIELDS", 1, "field")
-        assert client.command("HGETEX", hash_key, "PX", 60_000, "FIELDS", 1, "field")[0] in (
-            b"value",
-            "value",
-        )
-        assert client.command("HSETEX", hash_key, 60, "temp", "1") >= 0
-        assert client.command("HGETDEL", hash_key, "FIELDS", 1, "temp")[0] in (b"1", "1")
-        assert client.command("HDEL", hash_key, "new") == 1
-
-        list_key = f"{prefix}list"
-        list_dst = f"{prefix}list-dst"
-        assert client.command("LPUSH", list_key, "b", "a") == 2
-        assert client.command("RPUSH", list_key, "c") == 3
-        assert client.command("LRANGE", list_key, 0, -1)
-        assert client.command("LLEN", list_key) == 3
-        assert client.command("LINDEX", list_key, 0) in (b"a", "a")
-        assert _ok(client.command("LSET", list_key, 1, "bb"))
-        assert client.command("LREM", list_key, 0, "bb") == 1
-        assert _ok(client.command("LTRIM", list_key, 0, 1))
-        assert client.command("LPOS", list_key, "a") == 0
-        assert client.command("LINSERT", list_key, "AFTER", "a", "aa") >= 0
-        assert client.command("LMOVE", list_key, list_dst, "LEFT", "RIGHT") is not None
-        assert client.command("RPOPLPUSH", list_dst, list_key) is not None
-        assert client.command("LPUSHX", list_key, "left") >= 1
-        assert client.command("RPUSHX", list_key, "right") >= 1
-        assert client.command("BLPOP", list_key, 1) is not None
-        assert client.command("RPUSH", list_key, "block") >= 1
-        assert client.command("BRPOP", list_key, 1) is not None
-        assert client.command("RPUSH", list_key, "move") >= 1
-        assert client.command("BLMOVE", list_key, list_dst, "LEFT", "RIGHT", 1) is not None
-        assert client.command("RPUSH", list_key, "mpop") >= 1
-        assert client.command("BLMPOP", 1, 1, list_key, "LEFT", "COUNT", 1) is not None
-
-        set_a = f"{prefix}set-a"
-        set_b = f"{prefix}set-b"
-        assert client.command("SADD", set_a, "a", "b") == 2
-        assert client.command("SADD", set_b, "b", "c") == 2
-        assert client.command("SISMEMBER", set_a, "a") == 1
-        assert client.command("SMISMEMBER", set_a, "a", "z")
-        assert client.command("SCARD", set_a) == 2
-        assert client.command("SMEMBERS", set_a)
-        assert client.command("SRANDMEMBER", set_a, 1)
-        assert client.command("SDIFF", set_a, set_b)
-        assert client.command("SINTER", set_a, set_b)
-        assert client.command("SUNION", set_a, set_b)
-        assert client.command("SDIFFSTORE", f"{prefix}sdiff", set_a, set_b) >= 0
-        assert client.command("SINTERSTORE", f"{prefix}sinter", set_a, set_b) >= 0
-        assert client.command("SUNIONSTORE", f"{prefix}sunion", set_a, set_b) >= 0
-        assert client.command("SINTERCARD", 2, set_a, set_b, "LIMIT", 10) >= 0
-        assert client.command("SMOVE", set_a, set_b, "a") in (0, 1)
-        assert client.command("SPOP", set_b, 1) is not None
-        assert client.command("SREM", set_a, "b") in (0, 1)
-
-        zset = f"{prefix}zset"
-        assert client.command("ZADD", zset, 1, "a", 2, "b", 3, "c") == 3
-        assert client.command("ZSCORE", zset, "a") is not None
-        assert client.command("ZRANK", zset, "a") == 0
-        assert client.command("ZREVRANK", zset, "c") == 0
-        assert client.command("ZRANGE", zset, 0, -1)
-        assert client.command("ZREVRANGE", zset, 0, -1)
-        assert client.command("ZCARD", zset) == 3
-        assert _text(client.command("ZINCRBY", zset, 1, "a"))
-        assert client.command("ZCOUNT", zset, "-inf", "+inf") >= 3
-        assert client.command("ZRANDMEMBER", zset, 1, "WITHSCORES")
-        assert client.command("ZMSCORE", zset, "a", "none")
-        assert client.command("ZRANGEBYSCORE", zset, "-inf", "+inf")
-        assert client.command("ZREVRANGEBYSCORE", zset, "+inf", "-inf")
-        assert client.command("ZREM", zset, "b") == 1
-        assert client.command("ZPOPMIN", zset, 1)
-        assert client.command("ZPOPMAX", zset, 1)
-
-        # Servers before the sorted-set algebra commands do not list them.
-        if "ZUNIONSTORE" in _command_catalog_names(client.command("COMMAND")):
-            zset_a = f"{prefix}zset-a"
-            zset_b = f"{prefix}zset-b"
-            assert client.command("ZADD", zset_a, 1, "a", 2, "b") == 2
-            assert client.command("ZADD", zset_b, 3, "b", 4, "c") == 2
-            assert client.command("ZUNION", 2, zset_a, zset_b, "WITHSCORES")
-            assert client.command("ZINTER", 2, zset_a, zset_b)
-            assert client.command("ZDIFF", 2, zset_a, zset_b)
-            assert client.command("ZINTERCARD", 2, zset_a, zset_b, "LIMIT", 10) == 1
-            assert (
-                client.command("ZUNIONSTORE", f"{prefix}zunion", 2, zset_a, zset_b, "WEIGHTS", 1, 2)
-                == 3
-            )
-            assert (
-                client.command(
-                    "ZINTERSTORE", f"{prefix}zinter", 2, zset_a, zset_b, "AGGREGATE", "MAX"
-                )
-                == 1
-            )
-            assert client.command("ZDIFFSTORE", f"{prefix}zdiff", 2, zset_a, zset_b) == 1
-            assert client.command("ZRANGESTORE", f"{prefix}zrange", zset_a, 0, -1) == 2
-
-        if "ZMPOP" in _command_catalog_names(client.command("COMMAND")):
-            zlex = f"{prefix}zlex"
-            assert client.command("ZADD", zlex, 0, "a", 0, "b", 0, "c", 0, "d") == 4
-            assert len(client.command("ZRANGEBYLEX", zlex, "[b", "+")) == 3
-            assert len(client.command("ZREVRANGEBYLEX", zlex, "+", "-", "LIMIT", 0, 1)) == 1
-            assert client.command("ZLEXCOUNT", zlex, "-", "+") == 4
-            assert client.command("ZREMRANGEBYLEX", zlex, "[d", "+") == 1
-            assert client.command("ZREMRANGEBYRANK", zlex, 0, 0) == 1
-            assert client.command("ZREMRANGEBYSCORE", zlex, "-inf", "(0") == 0
-            assert client.command("ZMPOP", 1, zlex, "MIN", "COUNT", 2)
-
-        if "BZMPOP" in _command_catalog_names(client.command("COMMAND")):
-            zblock = f"{prefix}zblock"
-            assert client.command("ZADD", zblock, 1, "a", 2, "b", 3, "c") == 3
-            assert len(client.command("BZPOPMIN", zblock, 1)) == 3
-            assert len(client.command("BZPOPMAX", zblock, 1)) == 3
-            assert client.command("BZMPOP", 1, 1, zblock, "MIN")
-            assert client.command("BZPOPMIN", f"{prefix}zblock-empty", 0.05) is None
-
-        stream = f"{prefix}stream"
-        stream_id = client.command("XADD", stream, "*", "field", "value")
-        assert stream_id is not None
-        assert client.command("XLEN", stream) >= 1
-        assert client.command("XRANGE", stream, "-", "+")
-        assert client.command("XREVRANGE", stream, "+", "-")
-        assert client.command("XINFO", "STREAM", stream)
-        group = f"group-{suffix}"
-        assert _ok(client.command("XGROUP", "CREATE", stream, group, "0"))
-        assert client.command("XACK", stream, group, stream_id) >= 0
-
-        if "XCLAIM" in _command_catalog_names(client.command("COMMAND")):
-            assert client.command("XREADGROUP", "GROUP", group, "alice", "STREAMS", stream, ">")
-            assert client.command("XPENDING", stream, group)[0] >= 1
-            assert client.command("XPENDING", stream, group, "-", "+", 10)
-            assert client.command("XINFO", "GROUPS", stream)
-            assert client.command("XINFO", "CONSUMERS", stream, group)
-
-            # The writes run from cluster feature level 11; below it each is
-            # refused, and every one is still sent.
-            def level_11(*args: Any) -> Any:
-                try:
-                    return client.command(*args)
-                except FerricStoreError as error:
-                    assert "feature level 11" in str(error)
-                    return None
-
-            claimed = level_11("XCLAIM", stream, group, "bob", 0, stream_id, "JUSTID")
-            assert claimed in (None, [stream_id])
-            autoclaimed = level_11("XAUTOCLAIM", stream, group, "carol", 0, "0-0", "JUSTID")
-            assert autoclaimed is None or len(autoclaimed) == 3
-            assert level_11("XGROUP", "CREATECONSUMER", stream, group, "dave") in (None, 1)
-            assert level_11("XGROUP", "DELCONSUMER", stream, group, "dave") in (None, 0)
-            for args in (("XGROUP", "SETID", stream, group, "$"), ("XSETID", stream, stream_id)):
-                reply = level_11(*args)
-                assert reply is None or _ok(reply)
-
-        assert client.command("XTRIM", stream, "MAXLEN", "~", 10) >= 0
-        assert client.command("XDEL", stream, stream_id) >= 0
-
-        if "LCS" in _command_catalog_names(client.command("COMMAND")):
-            _exercise_redis_gap_commands(client, prefix)
-
-        bitmap = f"{prefix}bitmap"
-        assert client.command("SETBIT", bitmap, 7, 1) == 0
-        assert client.command("GETBIT", bitmap, 7) == 1
-        assert client.command("BITCOUNT", bitmap) >= 1
-        assert client.command("BITPOS", bitmap, 1) >= 0
-        assert client.command("BITOP", "OR", f"{prefix}bitmap-out", bitmap) >= 1
-
-        hll = f"{prefix}hll"
-        hll_dst = f"{prefix}hll-dst"
-        assert client.command("PFADD", hll, "a", "b") in (0, 1)
-        assert client.command("PFCOUNT", hll) >= 1
-        assert _ok(client.command("PFMERGE", hll_dst, hll))
-
-        geo = f"{prefix}geo"
-        geo_dst = f"{prefix}geo-dst"
-        assert client.command("GEOADD", geo, 13.361389, 38.115556, "palermo") == 1
-        assert client.command("GEOADD", geo, 15.087269, 37.502669, "catania") == 1
-        assert client.command("GEOPOS", geo, "palermo")
-        assert client.command("GEODIST", geo, "palermo", "catania", "km") is not None
-        assert client.command("GEOHASH", geo, "palermo")
-        assert client.command("GEOSEARCH", geo, "FROMMEMBER", "palermo", "BYRADIUS", 200, "km")
-        assert (
-            client.command(
-                "GEOSEARCHSTORE",
-                geo_dst,
-                geo,
-                "FROMMEMBER",
-                "palermo",
-                "BYRADIUS",
-                200,
-                "km",
-            )
-            >= 0
-        )
-
-        bloom = f"{prefix}bf"
-        assert _ok(client.command("BF.RESERVE", bloom, "0.01", 100))
-        assert client.command("BF.ADD", bloom, "a") in (0, 1)
-        assert client.command("BF.MADD", bloom, "b", "c")
-        assert client.command("BF.EXISTS", bloom, "a") in (0, 1)
-        assert client.command("BF.MEXISTS", bloom, "a", "z")
-        assert client.command("BF.CARD", bloom) >= 1
-        assert client.command("BF.INFO", bloom)
-
-        cuckoo = f"{prefix}cf"
-        assert _ok(client.command("CF.RESERVE", cuckoo, 100))
-        assert client.command("CF.ADD", cuckoo, "a") in (0, 1)
-        assert client.command("CF.ADDNX", cuckoo, "b") in (0, 1)
-        assert client.command("CF.EXISTS", cuckoo, "a") in (0, 1)
-        assert client.command("CF.MEXISTS", cuckoo, "a", "z")
-        assert client.command("CF.COUNT", cuckoo, "a") >= 0
-        assert client.command("CF.DEL", cuckoo, "a") in (0, 1)
-        assert client.command("CF.INFO", cuckoo)
-
-        cms_a = f"{prefix}cms-a"
-        cms_b = f"{prefix}cms-b"
-        cms_dst = f"{prefix}cms-dst"
-        assert _ok(client.command("CMS.INITBYDIM", cms_a, 20, 4))
-        assert _ok(client.command("CMS.INITBYDIM", cms_b, 20, 4))
-        assert client.command("CMS.INCRBY", cms_a, "a", 2, "b", 3)
-        assert client.command("CMS.INCRBY", cms_b, "a", 1)
-        assert client.command("CMS.QUERY", cms_a, "a", "b")
-        assert _ok(client.command("CMS.MERGE", cms_dst, 2, cms_a, cms_b))
-        assert client.command("CMS.INFO", cms_dst)
-
-        topk = f"{prefix}topk"
-        assert _ok(client.command("TOPK.RESERVE", topk, 3))
-        assert client.command("TOPK.ADD", topk, "a", "b", "a")
-        assert client.command("TOPK.INCRBY", topk, "c", 2)
-        assert client.command("TOPK.QUERY", topk, "a", "z")
-        assert client.command("TOPK.LIST", topk, "WITHCOUNT")
-        assert client.command("TOPK.COUNT", topk, "a", "z")
-        assert client.command("TOPK.INFO", topk)
-
-        tdigest = f"{prefix}tdigest"
-        tdigest_src = f"{prefix}tdigest-src"
-        tdigest_dst = f"{prefix}tdigest-dst"
-        assert _ok(client.command("TDIGEST.CREATE", tdigest))
-        assert _ok(client.command("TDIGEST.ADD", tdigest, 1, 2, 3, 4))
-        assert client.command("TDIGEST.QUANTILE", tdigest, "0.5")
-        assert client.command("TDIGEST.CDF", tdigest, 2)
-        assert client.command("TDIGEST.RANK", tdigest, 2)
-        assert client.command("TDIGEST.REVRANK", tdigest, 2)
-        assert client.command("TDIGEST.BYRANK", tdigest, 1)
-        assert client.command("TDIGEST.BYREVRANK", tdigest, 1)
-        assert client.command("TDIGEST.TRIMMED_MEAN", tdigest, "0.1", "0.9") is not None
-        assert client.command("TDIGEST.MIN", tdigest) is not None
-        assert client.command("TDIGEST.MAX", tdigest) is not None
-        assert client.command("TDIGEST.INFO", tdigest)
-        assert _ok(client.command("TDIGEST.CREATE", tdigest_src))
-        assert _ok(client.command("TDIGEST.ADD", tdigest_src, 5, 6))
-        assert _ok(
-            client.command("TDIGEST.MERGE", tdigest_dst, 2, tdigest, tdigest_src, "OVERRIDE")
-        )
-        assert _ok(client.command("TDIGEST.RESET", tdigest))
-    finally:
-        _delete_prefixed_keys(client, prefix)
-        client.close()
-
-
-def test_real_ferricstore_native_protocol_store_and_admin_surface() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    suffix = _suffix()
-    prefix = f"py-sdk:native-store:{{{suffix}}}:"
-    keys: list[str] = []
-
-    def key(name: str) -> str:
-        value = f"{prefix}{name}"
-        keys.append(value)
-        return value
-
-    try:
-        string_key = key("string")
-        second_key = key("string2")
-        third_key = key("string3")
-        assert client.command("PING") in (b"PONG", "PONG", True)
-        if not _http_integration():
-            assert _ok(client.command("CLIENT.SETNAME", f"py-sdk-native-{suffix}"))
-            assert client.command("CLIENT.INFO") is not None
-        assert client.command("FERRICSTORE.DOCTOR", "LIST") is not None
-        assert _ok(client.command("SET", string_key, "abc", "PX", 60_000))
-        assert client.command("GET", string_key) in (b"abc", "abc")
-        assert _ok(client.command("MSET", second_key, "2", third_key, "3"))
-        mget = client.command("MGET", second_key, third_key, key("missing"))
-        assert mget[:2] in ([b"2", b"3"], ["2", "3"])
-        assert client.command("DEL", third_key) >= 0
-
-        pipeline_results = (
-            client.pipeline()
-            .command("SET", key("pipe"), "piped")
-            .command("GET", key("pipe"))
-            .execute()
-        )
-        assert pipeline_results[-1] in (b"piped", "piped")
-
-        hash_key = key("hash")
-        assert client.command("HSET", hash_key, "field", "value", "count", "1") >= 1
-        assert client.command("HGET", hash_key, "field") in (b"value", "value")
-        assert client.command("HMGET", hash_key, "field", "none")[0] in (b"value", "value")
-        assert client.command("HGETALL", hash_key)
-
-        list_key = key("list")
-        assert client.command("LPUSH", list_key, "b", "a") == 2
-        assert client.command("RPUSH", list_key, "c") == 3
-        assert client.command("LRANGE", list_key, 0, -1)
-        assert client.command("LPOP", list_key) in (b"a", "a")
-        assert client.command("RPOP", list_key) in (b"c", "c")
-
-        set_key = key("set")
-        assert client.command("SADD", set_key, "a", "b") == 2
-        assert client.command("SISMEMBER", set_key, "a") == 1
-        assert client.command("SMEMBERS", set_key)
-        assert client.command("SREM", set_key, "b") == 1
-
-        zset_key = key("zset")
-        assert client.command("ZADD", zset_key, 1, "a", 2, "b") == 2
-        assert client.command("ZSCORE", zset_key, "a") is not None
-        assert client.command("ZRANGE", zset_key, 0, -1)
-        assert client.command("ZREM", zset_key, "b") == 1
-
-        counter_key = key("counter")
-        assert client.command("INCR", counter_key) == 1
-        assert client.command("EXPIRE", counter_key, 60) == 1
-        assert client.command("TTL", counter_key) >= 0
-
-        stream_key = key("stream")
-        stream_id = client.command("XADD", stream_key, "*", "field", "value")
-        assert isinstance(stream_id, (bytes, str))
-        assert client.command("XLEN", stream_key) == 1
-
-        hll_key = key("hll")
-        assert client.command("PFADD", hll_key, "a", "b") >= 0
-        assert client.command("PFCOUNT", hll_key) >= 1
-
-        bloom_key = key("bloom")
-        assert _ok(client.command("BF.RESERVE", bloom_key, "0.01", "100"))
-        assert client.command("BF.ADD", bloom_key, "member") == 1
-        assert client.command("BF.EXISTS", bloom_key, "member") == 1
-
-        cas_key = key("cas")
-        assert _ok(client.command("SET", cas_key, client.codec.encode("old")))
-        assert client.cas(cas_key, "old", "new") is True
-        assert _decode(client, client.command("GET", cas_key)) == "new"
-
-        lock_key = key("lock")
-        assert client.lock(lock_key, "owner-a", 30_000) is True
-        assert client.extend_lock(lock_key, "owner-a", 30_000) == 1
-        assert client.unlock(lock_key, "owner-a") == 1
-
-        rate = client.ratelimit_add(key("rate"), window_ms=60_000, max=5, count=2)
-        assert rate.count >= 1
-        assert rate.remaining >= 0
-
-        if not _http_integration():
-            cache_key = key("cache")
-            first = client.fetch_or_compute(cache_key, ttl_ms=60_000, hint="native-integration")
-            assert first.should_compute
-            assert client.fetch_or_compute_result(
-                cache_key,
-                first.ownership_token,
-                {"computed": True},
-                ttl_ms=60_000,
-            )
-            cached = client.fetch_or_compute(cache_key, ttl_ms=60_000)
-            assert cached.hit
-            assert cached.value == {"computed": True}
-
-            error_cache_key = key("cache-error")
-            first_error = client.fetch_or_compute(error_cache_key, ttl_ms=60_000)
-            assert first_error.should_compute
-            assert client.fetch_or_compute_error(
-                error_cache_key,
-                first_error.ownership_token,
-                "boom",
-            )
-
-        info = client.key_info(string_key)
-        assert info.raw
-        assert isinstance(client.cluster_health(), dict)
-        assert isinstance(client.cluster_stats(), dict)
-        assert isinstance(client.cluster_keyslot(string_key), int)
-        assert client.cluster_slots() is not None
-        assert isinstance(client.cluster_status(), dict)
-        assert client.cluster_role() is not None
-        features = client.cluster_features()
-        assert features["supported"] >= features["active"] >= 0
-        # Level 0 is always rejected, so this exercises the raise without changing the cluster.
-        with pytest.raises(FerricStoreError, match="feature level must be a positive integer"):
-            client.cluster_features_raise(0)
-        assert client.ferricstore_config("GET", "*") is not None
-        metrics = client.ferricstore_metrics()
-        assert metrics
-        assert any(name.startswith("ferricstore_") for name in metrics)
-        assert "ferricstore_" in client.ferricstore_metrics_text()
-        assert isinstance(client.ferricstore_hotness(), dict)
-        assert client.ferricstore_blobgc() is not None
-    finally:
-        with suppress(Exception):
-            if keys:
-                client.command("DEL", *keys)
         client.close()
 
 
@@ -2772,6 +1795,32 @@ def test_real_ferricstore_flow_state_machine_and_repair_surface() -> None:
         assert len(batch_jobs) == 2
         assert client.complete_jobs(batch_jobs, result={"batch": True})
 
+        release_id, release_partition, release_job = _create_and_claim(
+            client, flow_type, suffix, "release", now_ms=now
+        )
+        assert client.release(
+            release_id,
+            lease_token=release_job.lease_token,
+            fencing_token=release_job.fencing_token,
+            partition_key=release_partition,
+            reason="handoff",
+            now_ms=now + 1,
+        )
+        released_again = _claim_one(client, flow_type, "queued", release_partition, now_ms=now + 2)
+        assert client.release_many(
+            release_partition,
+            [released_again],
+            reason="batch-handoff",
+            now_ms=now + 3,
+        )
+        released_final = _claim_one(client, flow_type, "queued", release_partition, now_ms=now + 4)
+        assert client.complete(
+            released_final.id,
+            lease_token=released_final.lease_token,
+            fencing_token=released_final.fencing_token,
+            partition_key=released_final.partition_key,
+        )
+
         transition_id, transition_partition, transition_job = _create_and_claim(
             client, flow_type, suffix, "transition"
         )
@@ -3083,518 +2132,4 @@ def test_real_ferricstore_flow_state_machine_and_repair_surface() -> None:
         assert isinstance(client.list(flow_type, partition_key=parent_partition, count=100), list)
         assert isinstance(client.info(flow_type), dict)
     finally:
-        client.close()
-
-
-def test_real_ferricstore_native_protocol_named_session_and_data_structure_surface() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    producer = _client()
-    suffix = _suffix()
-    keys: list[str] = []
-
-    def key(name: str) -> str:
-        value = f"py-sdk:native-named:{suffix}:{name}"
-        keys.append(value)
-        return value
-
-    try:
-        kv_key = key("kv")
-        assert _ok(client.kv_set(kv_key, {"answer": 42}))
-        assert client.kv_get(kv_key) == {"answer": 42}
-
-        hash_key = key("hash")
-        assert client.hset(hash_key, {"field": {"nested": True}}) == 1
-        assert client.hget(hash_key, "field") == {"nested": True}
-
-        list_key = key("list")
-        assert client.rpush(list_key, {"job": 1}) == 1
-        assert _decode(client, client.lpop(list_key)) == {"job": 1}
-
-        set_key = key("set")
-        assert client.sadd(set_key, "a", "b") == 2
-        assert client.sismember(set_key, "a") == 1
-
-        zset_key = key("zset")
-        assert client.zadd(zset_key, {"a": 1.5}) == 1
-        assert client.zscore(zset_key, "a") is not None
-
-        stream_key = key("stream")
-        assert client.xadd(stream_key, {"field": {"ok": True}})
-        assert client.xlen(stream_key) == 1
-
-        tx_key = key("tx")
-        if not _http_integration():
-            with client.transaction() as tx:
-                assert tx.kv_set(tx_key, {"tx": True}) in {"QUEUED", b"QUEUED"}
-            assert client.kv_get(tx_key) == {"tx": True}
-
-        blocking_key = key("blocking")
-        holder: dict[str, Any] = {}
-
-        def blocking_pop() -> None:
-            holder["result"] = client.blpop(blocking_key, timeout=3)
-
-        thread = threading.Thread(target=blocking_pop)
-        thread.start()
-        time.sleep(0.05)
-        assert producer.rpush(blocking_key, {"work": 1}) == 1
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert _decode(client, holder["result"][1]) == {"work": 1}
-
-        if not _http_integration():
-            channel = key("channel")
-            pubsub = client.pubsub_session()
-            pubsub.subscribe(channel)
-            assert producer.publish(channel, {"event": 1}) >= 1
-            message = pubsub.get_message(timeout=3)
-            assert message is not None
-            assert message.channel == channel
-            assert message.message == {"event": 1}
-            published = (
-                producer.pipeline()
-                .command("PUBLISH", channel, producer.codec.encode({"event": 2}))
-                .command("PUBLISH", channel, producer.codec.encode({"event": 3}))
-                .execute()
-            )
-            assert len(published) == 2
-            assert [pubsub.get_message(timeout=3).message for _ in range(2)] == [
-                {"event": 2},
-                {"event": 3},
-            ]
-            pubsub.unsubscribe(channel)
-            pubsub.close()
-
-            pattern_pubsub = client.pubsub_session()
-            pattern = f"{channel}:*"
-            pattern_channel = f"{channel}:pattern"
-            pattern_pubsub.psubscribe(pattern)
-            assert producer.publish(pattern_channel, {"event": 2}) >= 1
-            pattern_message = pattern_pubsub.get_message(timeout=3)
-            assert pattern_message is not None
-            assert pattern_message.channel == pattern_channel
-            assert pattern_message.message == {"event": 2}
-            pattern_pubsub.punsubscribe(pattern)
-            pattern_pubsub.close()
-
-            if "SSUBSCRIBE" in _command_catalog_names(client.command("COMMAND")):
-                _exercise_shard_pubsub(client, producer, f"{channel}:shard")
-    finally:
-        with suppress(Exception):
-            if keys:
-                client.delete(*keys)
-        client.close()
-        producer.close()
-
-
-def test_real_ferricstore_named_data_helpers_cover_native_protocol_surface() -> None:
-    _require_protocol_transport()
-
-    client = _client()
-    suffix = _suffix()
-    prefix = f"py-sdk:native-helper:{{{suffix}}}:"
-    keys: list[str] = []
-    covered: set[str] = set()
-
-    def key(name: str) -> str:
-        value = f"{prefix}{name}"
-        keys.append(value)
-        return value
-
-    def call(name: str, *args: Any, **kwargs: Any) -> Any:
-        covered.add(name)
-        return getattr(client, name)(*args, **kwargs)
-
-    try:
-        string_key = key("string")
-        assert _ok(call("set", string_key, "abc", px=60_000, encode=False))
-        assert _ok(call("kv_set", key("kv"), {"answer": 42}, px=60_000))
-        assert call("kv_get", keys[-1]) == {"answer": 42}
-        assert call("exists", string_key) == 1
-        assert _ok(
-            call(
-                "mset",
-                {
-                    key("mset-a"): "a",
-                    key("mset-b"): "b",
-                },
-                encode=False,
-            )
-        )
-        assert call("mget", keys[-2], keys[-1], decode=False)[:2] in ([b"a", b"b"], ["a", "b"])
-        assert _ok(
-            call(
-                "kv_mset",
-                {
-                    key("kmset-a"): {"a": 1},
-                    key("kmset-b"): {"b": 2},
-                },
-            )
-        )
-        assert call("kv_mget", keys[-2], keys[-1]) == [{"a": 1}, {"b": 2}]
-        assert (
-            call(
-                "msetnx",
-                {
-                    key("msetnx-a"): "a",
-                    key("msetnx-b"): "b",
-                },
-                encode=False,
-            )
-            == 1
-        )
-        counter_key = key("counter")
-        assert call("incr", counter_key) == 1
-        assert call("incrby", counter_key, 4) == 5
-        assert call("decr", counter_key) == 4
-        assert call("decrby", counter_key, 2) == 2
-        assert float(_text(call("incrbyfloat", key("float"), 1.5))) >= 1.5
-        append_key = key("append")
-        assert call("append", append_key, "abc", encode=False) == 3
-        assert call("strlen", append_key) == 3
-        assert call("getrange", append_key, 0, 1) in (b"ab", "ab")
-        assert call("setrange", append_key, 1, "Q", encode=False) == 3
-        assert call("getex", append_key, px=60_000, decode=False) in (b"aQc", "aQc")
-        assert call("ttl", append_key) >= 0
-        assert call("pttl", append_key) >= 0
-        assert call("persist", append_key) in (0, 1)
-        assert call("expire", append_key, 60) == 1
-        assert call("pexpire", append_key, 60_000) == 1
-        assert call("expireat", append_key, int(time.time()) + 60) == 1
-        assert call("pexpireat", append_key, int(time.time() * 1000) + 60_000) == 1
-        assert call("expiretime", append_key) >= 0
-        assert call("pexpiretime", append_key) >= 0
-        assert call("type", append_key) in (b"string", "string")
-        assert call("setnx", key("setnx"), "1", encode=False) == 1
-        assert _ok(call("setex", key("setex"), 60, "1", encode=False))
-        assert _ok(call("psetex", key("psetex"), 60_000, "1", encode=False))
-        copy_key = key("copy")
-        renamed_key = key("renamed")
-        renamed_nx_key = key("renamed-nx")
-        assert call("copy", string_key, copy_key, "REPLACE") == 1
-        assert _ok(call("rename", copy_key, renamed_key))
-        assert call("renamenx", renamed_key, renamed_nx_key) == 1
-        assert call("randomkey") is not None
-        assert call("scan", 0, "MATCH", f"{prefix}*") is not None
-        assert call("keys", f"{prefix}*")
-        assert call("dbsize") >= 1
-        assert call("object", "ENCODING", string_key) is not None
-        assert call("memory", "USAGE", string_key) >= 0
-        assert call("getdel", key("getdel"), decode=False) is None
-        assert call("unlink", key("unlink-missing")) >= 0
-        assert call("delete", key("delete-missing")) >= 0
-        assert call("kv_delete", key("kv-delete-missing")) >= 0
-
-        hash_key = key("hash")
-        assert call("hset", hash_key, {"field": "value", "count": "1"}) >= 1
-        assert call("hget", hash_key, "field") == "value"
-        assert call("hmget", hash_key, "field", "missing")[0] == "value"
-        assert call("hgetall", hash_key)
-        assert call("hexists", hash_key, "field") == 1
-        assert call("hkeys", hash_key)
-        assert call("hvals", hash_key)
-        assert call("hlen", hash_key) >= 2
-        assert call("hdel", hash_key, "field") == 1
-
-        raw_hash_key = key("hash-raw")
-        assert client.command("HSET", raw_hash_key, "field", "value", "count", "1") >= 1
-        assert call("hincrby", raw_hash_key, "count", 2) == 3
-        assert float(_text(call("hincrbyfloat", raw_hash_key, "float", 1.25))) >= 1.25
-        assert call("hsetnx", raw_hash_key, "new", "item", encode=False) == 1
-        assert call("hstrlen", raw_hash_key, "field") == 5
-        assert call("hrandfield", raw_hash_key, 1, "WITHVALUES")
-        assert call("hscan", raw_hash_key, 0)
-        assert call("hexpire", raw_hash_key, 60, "field")[0] in (1, -1)
-        assert call("httl", raw_hash_key, "field")
-        assert call("hpersist", raw_hash_key, "field")
-        assert call("hpexpire", raw_hash_key, 60_000, "field")[0] in (1, -1)
-        assert call("hpttl", raw_hash_key, "field")
-        assert call("hexpiretime", raw_hash_key, "field")
-        assert call("hgetex", raw_hash_key, "PX", 60_000, "FIELDS", 1, "field")[0] in (
-            b"value",
-            "value",
-        )
-        assert call("hsetex", raw_hash_key, 60, "temp", "1") >= 0
-        assert call("hgetdel", raw_hash_key, "temp")[0] in (b"1", "1")
-        assert call("hdel", raw_hash_key, "new") == 1
-
-        list_key = key("list")
-        list_dst = key("list-dst")
-        assert call("lpush", list_key, "b", "a", encode=False) == 2
-        assert call("rpush", list_key, "c", encode=False) == 3
-        assert call("lrange", list_key, 0, -1)
-        assert call("llen", list_key) == 3
-        assert call("lindex", list_key, 0) in (b"a", "a")
-        assert _ok(call("lset", list_key, 1, "bb", encode=False))
-        assert call("lrem", list_key, 0, "bb", encode=False) == 1
-        assert _ok(call("ltrim", list_key, 0, 1))
-        assert call("lpos", list_key, "a", encode=False) == 0
-        assert call("linsert", list_key, "AFTER", "a", "aa", encode=False) >= 0
-        assert call("lmove", list_key, list_dst, "LEFT", "RIGHT") is not None
-        assert call("rpoplpush", list_dst, list_key) is not None
-        assert call("lpushx", list_key, "left", encode=False) >= 1
-        assert call("rpushx", list_key, "right", encode=False) >= 1
-        assert call("blpop", list_key, timeout=1) is not None
-        assert call("rpush", list_key, "block", encode=False) >= 1
-        assert call("brpop", list_key, timeout=1) is not None
-        assert call("rpush", list_key, "move", encode=False) >= 1
-        assert call("blmove", list_key, list_dst, "LEFT", "RIGHT", 1) is not None
-        assert call("rpush", list_key, "mpop", encode=False) >= 1
-        assert call("blmpop", 1, [list_key], "LEFT", count=1) is not None
-        assert call("rpush", list_key, "tail", encode=False) >= 1
-        assert call("rpop", list_key) is not None
-        assert call("lpop", list_key) is not None
-
-        set_a = key("set-a")
-        set_b = key("set-b")
-        assert call("sadd", set_a, "a", "b", encode=False) == 2
-        assert call("sadd", set_b, "b", "c", encode=False) == 2
-        assert call("sismember", set_a, "a", encode=False) == 1
-        assert call("smismember", set_a, "a", "z", encode=False)
-        assert call("scard", set_a) == 2
-        assert call("smembers", set_a)
-        assert call("srandmember", set_a, 1)
-        assert call("sdiff", set_a, set_b)
-        assert call("sinter", set_a, set_b)
-        assert call("sunion", set_a, set_b)
-        assert call("sdiffstore", key("sdiff"), set_a, set_b) >= 0
-        assert call("sinterstore", key("sinter"), set_a, set_b) >= 0
-        assert call("sunionstore", key("sunion"), set_a, set_b) >= 0
-        assert call("sintercard", 2, set_a, set_b, "LIMIT", 10) >= 0
-        assert call("smove", set_a, set_b, "a", encode=False) in (0, 1)
-        assert call("sscan", set_a, 0)
-        assert call("spop", set_b, 1) is not None
-        assert call("srem", set_a, "b", encode=False) in (0, 1)
-
-        zset = key("zset")
-        assert call("zadd", zset, {"a": 1, "b": 2, "c": 3}) == 3
-        assert call("zscore", zset, "a") is not None
-        assert call("zrank", zset, "a") == 0
-        assert call("zrevrank", zset, "c") == 0
-        assert call("zrange", zset, 0, -1)
-        assert call("zrevrange", zset, 0, -1)
-        assert call("zcard", zset) == 3
-        assert _text(call("zincrby", zset, 1, "a"))
-        assert call("zcount", zset, "-inf", "+inf") >= 3
-        assert call("zrandmember", zset, 1, "WITHSCORES")
-        assert call("zmscore", zset, "a", "missing")
-        assert call("zrangebyscore", zset, "-inf", "+inf")
-        assert call("zrevrangebyscore", zset, "+inf", "-inf")
-        assert call("zscan", zset, 0)
-        assert call("zrem", zset, "b") == 1
-        assert call("zpopmin", zset, 1)
-        assert call("zpopmax", zset, 1)
-
-        bitmap = key("bitmap")
-        bitmap_out = key("bitmap-out")
-        assert call("setbit", bitmap, 7, 1) == 0
-        assert call("getbit", bitmap, 7) == 1
-        assert call("bitcount", bitmap) >= 1
-        assert call("bitpos", bitmap, 1) >= 0
-        assert call("bitop", "OR", bitmap_out, bitmap) >= 1
-
-        hll = key("hll")
-        hll_dst = key("hll-dst")
-        assert call("pfadd", hll, "a", "b") in (0, 1)
-        assert call("pfcount", hll) >= 1
-        assert _ok(call("pfmerge", hll_dst, hll))
-
-        geo = key("geo")
-        geo_dst = key("geo-dst")
-        assert call("geoadd", geo, 13.361389, 38.115556, "palermo") == 1
-        assert call("geoadd", geo, 15.087269, 37.502669, "catania") == 1
-        assert call("geopos", geo, "palermo")
-        assert call("geodist", geo, "palermo", "catania", "km") is not None
-        assert call("geohash", geo, "palermo")
-        assert call("geosearch", geo, "FROMMEMBER", "palermo", "BYRADIUS", 200, "km")
-        assert (
-            call(
-                "geosearchstore",
-                geo_dst,
-                geo,
-                "FROMMEMBER",
-                "palermo",
-                "BYRADIUS",
-                200,
-                "km",
-            )
-            >= 0
-        )
-
-        stream = key("stream")
-        stream_id = call("xadd", stream, {"field": "value"}, encode=False)
-        group = f"group-{suffix}"
-        assert stream_id is not None
-        assert call("xlen", stream) >= 1
-        assert call("xrange", stream, "-", "+")
-        assert call("xrevrange", stream, "+", "-")
-        assert call("xread", {stream: "0"}, count=1) is not None
-        assert call("xinfo", "STREAM", stream)
-        assert _ok(call("xgroup", "CREATE", stream, group, "0"))
-        assert call("xreadgroup", group, "consumer", {stream: ">"}, count=1) is not None
-        assert call("xack", stream, group, stream_id) >= 0
-        assert call("xtrim", stream, "MAXLEN", "~", 10) >= 0
-        assert call("xdel", stream, stream_id) >= 0
-
-        bloom = key("bf")
-        assert _ok(call("bf_reserve", bloom, 0.01, 100))
-        assert call("bf_add", bloom, "a") in (0, 1)
-        assert call("bf_madd", bloom, "b", "c")
-        assert call("bf_exists", bloom, "a") in (0, 1)
-        assert call("bf_mexists", bloom, "a", "z")
-        assert call("bf_card", bloom) >= 1
-        assert call("bf_info", bloom)
-
-        cuckoo = key("cf")
-        assert _ok(call("cf_reserve", cuckoo, 100))
-        assert call("cf_add", cuckoo, "a") in (0, 1)
-        assert call("cf_addnx", cuckoo, "b") in (0, 1)
-        assert call("cf_exists", cuckoo, "a") in (0, 1)
-        assert call("cf_mexists", cuckoo, "a", "z")
-        assert call("cf_count", cuckoo, "a") >= 0
-        assert call("cf_del", cuckoo, "a") in (0, 1)
-        assert call("cf_info", cuckoo)
-
-        cms_a = key("cms-a")
-        cms_b = key("cms-b")
-        cms_dst = key("cms-dst")
-        cms_prob = key("cms-prob")
-        assert _ok(call("cms_initbydim", cms_a, 20, 4))
-        assert _ok(call("cms_initbydim", cms_b, 20, 4))
-        assert _ok(call("cms_initbyprob", cms_prob, 0.01, 0.99))
-        assert call("cms_incrby", cms_a, "a", 2, "b", 3)
-        assert call("cms_incrby", cms_b, "a", 1)
-        assert call("cms_query", cms_a, "a", "b")
-        assert _ok(call("cms_merge", cms_dst, 2, cms_a, cms_b))
-        assert call("cms_info", cms_dst)
-
-        topk = key("topk")
-        assert _ok(call("topk_reserve", topk, 3))
-        assert call("topk_add", topk, "a", "b", "a")
-        assert call("topk_incrby", topk, "c", 2)
-        assert call("topk_query", topk, "a", "z")
-        assert call("topk_list", topk, "WITHCOUNT")
-        assert call("topk_count", topk, "a", "z")
-        assert call("topk_info", topk)
-
-        tdigest = key("tdigest")
-        tdigest_src = key("tdigest-src")
-        tdigest_dst = key("tdigest-dst")
-        assert _ok(call("tdigest_create", tdigest))
-        assert _ok(call("tdigest_add", tdigest, 1, 2, 3, 4))
-        assert call("tdigest_quantile", tdigest, 0.5)
-        assert call("tdigest_cdf", tdigest, 2)
-        assert call("tdigest_rank", tdigest, 2)
-        assert call("tdigest_revrank", tdigest, 2)
-        assert call("tdigest_byrank", tdigest, 1)
-        assert call("tdigest_byrevrank", tdigest, 1)
-        assert call("tdigest_trimmed_mean", tdigest, 0.1, 0.9) is not None
-        assert call("tdigest_min", tdigest) is not None
-        assert call("tdigest_max", tdigest) is not None
-        assert call("tdigest_info", tdigest)
-        assert _ok(call("tdigest_create", tdigest_src))
-        assert _ok(call("tdigest_add", tdigest_src, 5, 6))
-        assert _ok(call("tdigest_merge", tdigest_dst, 2, tdigest, tdigest_src, "OVERRIDE"))
-        assert _ok(call("tdigest_reset", tdigest))
-
-        assert call("ping") in (b"PONG", "PONG", True)
-        assert call("echo", "hello") in (b"hello", "hello")
-        assert call("server_info") is not None
-        assert call("command_info", "GET") is not None
-        assert call("slowlog", "GET", 10) is not None
-        assert call("config", "GET", "*") is not None
-        if not _http_integration():
-            with client.transaction(watch=[key("watched")]) as transaction:
-                assert transaction.set(key("tx-set"), "value", encode=False) in (
-                    b"QUEUED",
-                    "QUEUED",
-                )
-        assert call("publish", key("channel"), {"event": "helper"}) >= 0
-        shard_pubsub = "SPUBLISH" in _command_catalog_names(client.command("COMMAND"))
-        if shard_pubsub:
-            assert call("spublish", key("channel"), {"event": "helper"}) >= 0
-        assert call("pubsub", "CHANNELS") is not None
-
-        non_docker_safe_helpers = {
-            "command",
-            "flushall",
-            "flushdb",
-            "select",
-            "subscribe",
-            "unsubscribe",
-            "psubscribe",
-            "punsubscribe",
-            "ssubscribe",
-            "sunsubscribe",
-        }
-        session_only_helpers = {"discard", "multi", "transaction_exec", "unwatch", "watch"}
-        public_helpers = {
-            name
-            for name, value in DataCommandsMixin.__dict__.items()
-            if callable(value) and not name.startswith("_")
-        }
-        # Servers before sharded Pub/Sub (the 0.11.4 compatibility image) have no SPUBLISH.
-        unavailable_helpers = set() if shard_pubsub else {"spublish"}
-        assert (
-            public_helpers
-            - covered
-            - non_docker_safe_helpers
-            - session_only_helpers
-            - unavailable_helpers
-            == set()
-        )
-    finally:
-        with suppress(Exception):
-            if keys:
-                client.delete(*keys)
-        client.close()
-
-
-def test_real_ferricstore_topology_client_reroutes_after_leader_node_stop() -> None:
-    _require_protocol_transport()
-    project, compose_file = _require_cluster_failure_fixture()
-
-    client = _topology_client()
-    suffix = _suffix()
-    key = f"{{py-sdk-failover:{suffix}}}:kv"
-    stopped_service: str | None = None
-    stopped_url: str | None = None
-
-    try:
-        before_route = client.route(key)
-        old_leader = _text(before_route["leader_node"])
-        old_endpoint = before_route["endpoint"]
-        stopped_service = _service_from_node(old_leader)
-        stopped_url = (
-            f"ferric://{_field(old_endpoint, 'host')}:{_field(old_endpoint, 'native_port')}"
-        )
-
-        assert _ok(client.kv_set(key, {"phase": "before"}))
-        assert client.kv_get(key) == {"phase": "before"}
-
-        _docker_compose(project, compose_file, "stop", "-t", "1", stopped_service, timeout=90)
-
-        with pytest.raises((FerricStoreError, OSError, TimeoutError, ConnectionError)):
-            client.kv_set(key, {"phase": "stale-route"})
-
-        after_route = _wait_route_change(client, key, old_leader)
-        assert _text(after_route["leader_node"]) != old_leader
-
-        assert _ok(client.kv_set(key, {"phase": "after"}))
-        assert client.kv_get(key) == {"phase": "after"}
-    finally:
-        if stopped_service is not None:
-            _docker_compose(project, compose_file, "start", stopped_service, timeout=90)
-        if stopped_url is not None:
-            _wait_native_url(stopped_url, timeout=90)
-        if stopped_service is not None:
-            # FerricStore removes a stopped voter before it is restarted.  The
-            # restored process is reachable again, but the surviving quorum is
-            # intentionally a two-voter membership until an administrative
-            # rejoin.  That server lifecycle is separate from SDK rerouting.
-            _wait_cluster_synced(minimum_members=2, timeout=120)
-        with suppress(Exception):
-            client.delete(key)
         client.close()

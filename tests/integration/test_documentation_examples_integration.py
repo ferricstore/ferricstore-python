@@ -1,14 +1,8 @@
-"""The examples of the comments and the guides do on a real server what they say.
+"""The examples of the comments and the guides do on ferricstore2 what they say.
 
-A server may refuse an example that is made for the other one, or for a newer one, when the
-comment says which server it needs.
-
-On FerricStore: the server is emptied before each one, so this runs only
-when ``FERRICSTORE_DISPOSABLE=1`` says that nobody needs its data. ``run_native_integration.sh``
-sets it for the server it starts.
-
-On ferricstore2: the same, each on a new node with a directory of its own. The key-value examples
-are the ones it refuses. This runs when ``FERRICSTORE_BINARY`` names the program.
+Each example runs on a fresh ferricstore2 node with a temporary directory of its own. Legacy
+key-value examples that note they are not served by ferricstore2 are skipped when the server
+refuses them. This suite runs when ``FERRICSTORE_BINARY`` names the ferricstore2 program.
 """
 
 from __future__ import annotations
@@ -29,19 +23,12 @@ from tests.documentation_examples import Example, comment_examples, guide_exampl
 from tests.documentation_runner import (
     DOCUMENTED_HTTP_URL,
     NotOnThisServerError,
-    empty,
     run_guide,
     run_session,
 )
 
-_URL = os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 _BINARY = os.environ.get("FERRICSTORE_BINARY", "")
 
-_on_ferricstore = pytest.mark.skipif(
-    os.environ.get("FERRICSTORE_INTEGRATION") != "1"
-    or os.environ.get("FERRICSTORE_DISPOSABLE") != "1",
-    reason="set FERRICSTORE_INTEGRATION=1 and FERRICSTORE_DISPOSABLE=1 (empties the server)",
-)
 _on_ferricstore2 = pytest.mark.skipif(
     not _BINARY, reason="set FERRICSTORE_BINARY to the ferricstore2 program"
 )
@@ -59,30 +46,6 @@ _GUIDES = {
 }
 
 
-@_on_ferricstore
-@pytest.mark.parametrize("module", _SESSIONS)
-def test_comments_on_ferricstore(module: str) -> None:
-    mistakes = [
-        mistake
-        for example in _SESSIONS[module]
-        if DOCUMENTED_HTTP_URL not in example.code
-        if (mistake := _on_an_empty_server(example))
-    ]
-
-    assert not mistakes, "\n\n" + "\n\n".join(mistakes)
-
-
-def _on_an_empty_server(example: Example) -> str | None:
-    """Run an example, and once more with time for the server to catch up if it goes wrong."""
-    mistake = None
-    for pause in (0, 1.5):
-        empty(_URL)
-        mistake = _run(example, _URL, pause=pause)
-        if mistake is None:
-            break
-    return mistake
-
-
 def _run(example: Example, url: str, *, http_url: str = "", pause: float = 0) -> str | None:
     try:
         return run_session(example, url, http_url=http_url, pause=pause)
@@ -90,16 +53,6 @@ def _run(example: Example, url: str, *, http_url: str = "", pause: float = 0) ->
         if _NAMES_ITS_SERVER.search(example.comments):
             return None
         return f"{example.where}\n  say which server this needs: {refusal}"
-
-
-@_on_ferricstore
-@pytest.mark.parametrize("path", _GUIDES, ids=lambda path: path.name)
-def test_guides_on_ferricstore(path: Path) -> None:
-    if guide_server(path) == "ferricstore2":
-        return
-    empty(_URL)
-
-    assert run_guide(_GUIDES[path], _URL, pause=0.5) is None
 
 
 @_on_ferricstore2
@@ -118,7 +71,7 @@ def test_comments_on_ferricstore2(tmp_path: Path) -> None:
 def test_guides_on_ferricstore2(
     path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if guide_server(path) == "ferricstore":
+    if guide_server(path) in {"legacy", "ferricstore"}:
         return
     https = any(DOCUMENTED_HTTP_URL in example.code for example in _GUIDES[path] if example.runs)
     with _node(_certificate(tmp_path) if https else None) as (url, http_url):

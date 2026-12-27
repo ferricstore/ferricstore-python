@@ -179,8 +179,8 @@ In a handler you need none of this: the payload and `ctx.value` come whole.
 that are larger, as `payload_max_bytes` does for payloads. The Flow's `value_omitted` then
 names them and `value_sizes` has their sizes: `{"photo": 200002}`. In a handler,
 `ctx.value("photo")` gives a dict with that `value_size` in place of the value.
-ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 ignore the limit in a claim and in
-`get`, and send every value whole.
+`ferricstore2` up to 0.2.13 ignores the limit in a claim and in `get`, and sends every value
+whole; `ferricstore2` 0.2.14+ enforces it.
 
 ## Results
 

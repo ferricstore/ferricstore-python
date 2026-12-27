@@ -1,7 +1,7 @@
 # Local development
 
-For work on the SDK itself: a checkout, a server on your machine, and the tests. To use the
-SDK in your own program, read the [Quickstart](quickstart.md).
+For work on the SDK itself: a checkout, a `ferricstore2` server on your machine, and the
+tests. To use the SDK in your own program, read the [Quickstart](quickstart.md).
 
 ## SDK setup
 
@@ -14,39 +14,26 @@ python3 -m venv .venv
 pip install -e ".[dev]"
 ```
 
-## Start FerricStore with Docker
+## Start ferricstore2
 
-Using Docker Compose from this repo:
-
-```bash
-docker compose up -d ferricstore
-python scripts/wait_for_ferricstore.py
-```
-
-Or with a direct Docker command:
+Download (or reuse) the pinned `ferricstore2 v0.2.15` binary and start a local node:
 
 ```bash
-docker run --name ferricstore-dev \
-  -p 6388:6388 \
-  -e FERRICSTORE_PROTECTED_MODE=false \
-  -v ferricstore-dev-data:/data \
-  quay.io/ferricstore/ferricstore:0.12.19@sha256:91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d
+FERRICSTORE_BINARY="$(scripts/ensure_ferricstore2.sh)"
+"$FERRICSTORE_BINARY" --data-dir ./flows --host 127.0.0.1 --port 6388
 ```
 
-This starts one local FerricStore server on:
+This starts one local `ferricstore2` server on:
 
 ```text
 ferric://127.0.0.1:6388
 ```
 
-If you built the server image locally, replace the image name:
+If you built `ferricstore2` from source locally, point `FERRICSTORE_BINARY` at your binary:
 
 ```bash
-docker run --name ferricstore-dev \
-  -p 6388:6388 \
-  -e FERRICSTORE_PROTECTED_MODE=false \
-  -v ferricstore-dev-data:/data \
-  your-local-image:tag
+export FERRICSTORE_BINARY=/path/to/ferricstore2
+"$FERRICSTORE_BINARY" --data-dir ./flows --host 127.0.0.1 --port 6388
 ```
 
 ## Run examples
@@ -54,7 +41,7 @@ docker run --name ferricstore-dev \
 ```bash
 python examples/order_workflow.py
 python examples/queue_worker.py
-python examples/protocol_commands.py
+python examples/fanout_workflow.py
 ```
 
 ## Run tests
@@ -72,62 +59,52 @@ What CI runs besides them:
 ruff check .
 ruff format --check .
 mypy src/ferricstore
+python -m bandit -q -c pyproject.toml -r src/ferricstore
 ```
 
-To run the examples themselves on ferricstore2, name the program. Each comment gets a new
-server with a temporary directory:
+To run the documentation examples themselves on `ferricstore2`, name the program. Each
+comment and guide gets a fresh `ferricstore2` node with a temporary directory:
 
 ```bash
-FERRICSTORE_BINARY=/path/to/ferricstore2 \
+FERRICSTORE_BINARY="$(scripts/ensure_ferricstore2.sh)" \
   pytest tests/integration/test_documentation_examples_integration.py
 ```
 
-Run the native integration suite with its isolated Docker network:
+Run the native TCP integration suite against the pinned `ferricstore2 v0.2.15` binary:
 
 ```bash
 scripts/run_native_integration.sh
 ```
 
-The runner starts the pinned FerricStore image, executes the Python SDK tests in
-the same Compose network, and removes the stack afterward. This also avoids
-Docker Desktop host-port forwarding issues with native protocol frames. Pass a
-test path or normal pytest selectors to narrow a run:
+The runner downloads (or reuses cached) `ferricstore2 v0.2.15`, verifies its SHA-256
+checksum, starts a fresh server with a temporary data directory, runs the integration tests
+(including the documentation examples), and stops the server afterward. Pass a test path or
+normal pytest selectors to narrow a run:
 
 ```bash
 scripts/run_native_integration.sh tests/integration/test_ferricstore_integration.py -k topology
 ```
 
-It runs the examples of the documentation too, and empties the server before each. On a
-server of your own that happens only with `FERRICSTORE_DISPOSABLE=1`.
-
-The same tests over HTTPS, with users and rights:
+Run the same workflow integration suite over authenticated TLS HTTP/1.1 (JSON and
+MessagePack):
 
 ```bash
-scripts/run_http_integration.sh
+FERRICSTORE_HTTP_COMPACT=0 scripts/run_http_integration.sh
+FERRICSTORE_HTTP_COMPACT=1 scripts/run_http_integration.sh
 ```
 
-This runner makes a certificate authority of its own, checks that the server refuses a
-request without a user and a `SET` of a user who may not write, and gives the tests
-`FERRICSTORE_USERNAME`, `FERRICSTORE_PASSWORD` and `FERRICSTORE_CA_FILE`. Sessions that need
-a native connection run in `scripts/run_native_integration.sh`.
+This runner makes an ephemeral certificate authority, starts `ferricstore2` with HTTPS
+enabled, bootstraps ACL users, checks that the server refuses an unauthenticated request
+(HTTP 401) and a `FLOW.CREATE` from a restricted user (`noperm`), and passes
+`FERRICSTORE_USERNAME`, `FERRICSTORE_PASSWORD`, `FERRICSTORE_CA_FILE`, and
+`FERRICSTORE_HTTP_COMPACT` to pytest. Features that require a persistent native connection
+(such as push subscriptions and topology routing) run in `scripts/run_native_integration.sh`.
 
 ## Stop local services
 
-For the Compose server:
+Stop a foreground `ferricstore2` process with `Ctrl-C`, and remove its local data directory
+when you want a clean slate:
 
 ```bash
-docker compose down -v
-```
-
-For the direct `docker run` server:
-
-```bash
-docker stop ferricstore-dev
-docker rm ferricstore-dev
-```
-
-Delete local data:
-
-```bash
-docker volume rm ferricstore-dev-data
+rm -rf ./flows
 ```

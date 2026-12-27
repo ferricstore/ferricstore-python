@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import ssl
 import uuid
 from typing import Any
 
@@ -31,13 +32,34 @@ def _url() -> str:
     return os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 
 
+def _client_options() -> dict[str, Any]:
+    if not _url().startswith(("http://", "https://")):
+        return {}
+    options: dict[str, Any] = {"max_request_bytes": 4 * 1024 * 1024}
+    username = os.environ.get("FERRICSTORE_USERNAME")
+    password = os.environ.get("FERRICSTORE_PASSWORD")
+    ca_file = os.environ.get("FERRICSTORE_CA_FILE")
+    compact = os.environ.get("FERRICSTORE_HTTP_COMPACT")
+    if username is not None:
+        options["username"] = username
+    if password is not None:
+        options["password"] = password
+    if ca_file is not None:
+        context = ssl.create_default_context(cafile=ca_file)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        options["ssl_context"] = context
+    if compact is not None:
+        options["compact"] = compact.lower() in {"1", "true", "yes"}
+    return options
+
+
 def _big(marker: str) -> dict[str, Any]:
     return {"marker": marker, "text": "x" * 200_000}
 
 
 def test_queue_worker_gets_every_payload_whole():
     run_id = uuid.uuid4().hex
-    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    flow = FlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
     try:
         queue = QueueClient(flow).queue(type=f"py-big-queue-{run_id}")
         sent = {
@@ -67,7 +89,7 @@ def test_queue_worker_gets_every_payload_whole():
 
 def test_queue_worker_without_claim_payload_keeps_compact_claims():
     run_id = uuid.uuid4().hex
-    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    flow = FlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
     try:
         queue = QueueClient(flow).queue(type=f"py-compact-queue-{run_id}")
         queue.enqueue(f"doc-{run_id}", payload={"text": "x"})
@@ -86,7 +108,7 @@ def test_queue_worker_without_claim_payload_keeps_compact_claims():
 
 def test_workflow_handlers_get_the_payload_whole_in_every_state():
     run_id = uuid.uuid4().hex
-    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    flow = FlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
     try:
         payload = _big("workflow")
         seen: dict[str, Any] = {}
@@ -119,7 +141,7 @@ def test_workflow_handlers_get_the_payload_whole_in_every_state():
 def test_async_queue_and_workflow_get_the_payload_whole():
     async def run() -> None:
         run_id = uuid.uuid4().hex
-        flow = AsyncFlowClient.from_url(_url(), codec=JsonCodec())
+        flow = AsyncFlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
         try:
             queue = AsyncQueueClient(flow).queue(type=f"py-async-big-queue-{run_id}")
             payload = _big("async-queue")
@@ -170,7 +192,7 @@ def test_async_queue_and_workflow_get_the_payload_whole():
 
 def test_claim_capped_with_payload_max_bytes_names_the_reference():
     run_id = uuid.uuid4().hex
-    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    flow = FlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
     try:
         type_name = f"py-big-capped-{run_id}"
         payload = _big("capped")
@@ -194,7 +216,7 @@ def test_claim_capped_with_payload_max_bytes_names_the_reference():
 
 
 def test_a_step_that_was_done_before_gives_its_whole_result():
-    flow = FlowClient.from_url(_url(), codec=JsonCodec())
+    flow = FlowClient.from_url(_url(), codec=JsonCodec(), **_client_options())
     try:
         type_name = f"py-big-step-{uuid.uuid4().hex}"
         report = _big("report")

@@ -29,11 +29,8 @@ curl -L https://github.com/ferricstore/ferricstore2/releases/download/v$VERSION/
 It prints `READY port=6388` when you can connect, and stays in the foreground:
 leave it running and use a second terminal. Your work is kept in `./flows`. You
 can watch it in the browser at `http://127.0.0.1:8080/console`; the user is
-`default`, and any password will do. (From ferricstore2 0.2.14 on,
+`default`, and any password will do. (From `ferricstore2` 0.2.14 on,
 `npx @ferricstore/ferricstore2 --data-dir ./flows` does the same.)
-
-There is a second server, FerricStore. It runs the same work and also has
-key-value commands. You need it only for [those](key-value.md).
 
 ## A queue
 
@@ -193,7 +190,7 @@ More in [Async APIs](async.md).
 | Work that is done in one go | `QueueClient`, `AsyncQueueClient` |
 | Work with several steps | `WorkflowClient`, `AsyncWorkflowClient` |
 | Your own loop, or a tool that looks at Flows | `FlowClient`, `AsyncFlowClient` |
-| A LangGraph graph that must survive a crash, and a FerricStore server | [`FerricStoreSaver`](langgraph.md) |
+| A LangGraph graph run as a workflow step | [`LangGraphFlow`](langgraph.md) |
 
 ## Next steps
 

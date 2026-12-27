@@ -71,9 +71,9 @@ paid with R-556
 ```
 
 Payment services send the same event more than once. The second signal cannot move the
-order again, because the order is no longer in `awaiting_payment`. ferricstore2 also knows
-the `idempotency_key` and answers a repeat like the first. FerricStore refuses the repeat
-with `ERR flow state mismatch`, which is why the function looks at the state.
+order again, because the order is no longer in `awaiting_payment`. `ferricstore2` also honors
+`idempotency_key` and answers a repeat like the first; the state check also guards against
+signals arriving after the Flow has moved on.
 
 ## What a signal can do
 
