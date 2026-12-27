@@ -23,7 +23,8 @@ comments in the code:
   # flow: external           the state on this line is left by a signal or another program
   # flow: ignore FLOW003     do not tell this about this line
 
-exit code: 0 no errors (there may be warnings), 1 errors, 2 a path or file that cannot be read
+exit code: 0 no errors (there may be warnings and recommendations), 1 errors,
+           2 a path or file that cannot be read
 """
 
 
@@ -46,10 +47,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
     )
     options = parser.parse_args(arguments)
     try:
-        project = Project.read(options.paths)
+        report = check(find_flows(Project.read(options.paths)), options.external)
     except BadInputError as error:
         sys.stderr.write(f"{error}\n")
         return 2
-    report = check(find_flows(project), options.external)
+    except RecursionError:
+        sys.stderr.write("the code of a workflow is nested too deeply to be read\n")
+        return 2
     sys.stdout.write(f"{as_json(report) if options.json else as_text(report)}\n")
     return 1 if count_errors(report) else 0

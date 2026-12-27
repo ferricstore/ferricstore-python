@@ -11,6 +11,10 @@ The project is currently public alpha. APIs may change before `1.0`.
   finds states without a handler, forgotten `return`s, and Flows that can never end. It
   has `--json`, exit codes for CI, and `# flow:` comments for what is meant to be so.
   See the [guide](docs/check.md), which also has a text for your `AGENTS.md`.
+- `python -m ferricstore.check` also recommends how to make work safe to run twice:
+  an outside call without an idempotency key (FLOW101), a key that is another one on each
+  run (FLOW102), and SQL that adds to a number or adds a row without a conflict clause
+  (FLOW103). A recommendation never changes the exit code.
 - The guide to children says now that a child always starts in `queued`, whatever the
   `initial_state` of its workflow is.
 - Fixed `examples/order_workflow.py` and `examples/state_machine_workflow.py`. Both used

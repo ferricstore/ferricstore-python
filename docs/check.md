@@ -55,7 +55,7 @@ orders.py:14: error FLOW001: "pack" goes to "shipp", which has no handler
   why: no worker takes a Flow in this state, so it stays there
   fix: write "ship" if that is what you mean, or add a handler for it. If the Flow waits there on purpose, for a signal or another program, add no handler, which would end the wait: mark the line with # flow: external
 
-1 workflow, 2 errors, 0 warnings, 0 suppressed, 0 not checked
+1 workflow, 2 errors, 0 warnings, 0 recommendations, 0 suppressed, 0 not checked
 ```
 
 **Read the first part too.** It shows each state and what can follow it. Compare it with what
@@ -67,7 +67,8 @@ that it does not see is missing for it.
 ## What it tells
 
 An **error** can be shown from the code. A **warning** may be right: look at it and decide. When
-some of the code cannot be read, an error becomes a warning.
+some of the code cannot be read, an error becomes a warning. A **recommendation** is about work
+that is [not safe to run twice](#work-that-may-run-twice). It is advice, and never fails a run.
 
 | Code | It means | What to do |
 | --- | --- | --- |
@@ -77,6 +78,9 @@ some of the code cannot be read, an error becomes a warning.
 | FLOW004 | A warning: no Flow comes to this state, or its handler never runs because it has a name such as `cancelled`, where only the server puts a Flow. | Go to it from another state, or change the name. Keep it as long as [older Flows](workflow.md#change-a-workflow-that-is-running) may be in it. |
 | FLOW005 | A warning: the name of the next state is computed, so it cannot be checked. | Write the names out, with an `if` for each. |
 | FLOW006 | A handler builds `transition(...)` or another outcome, or calls a function that does, and does not return it. A warning when it called a function and returns something else later. | Put `return` before it. A handler that returns nothing completes the Flow. |
+| FLOW101 | A recommendation: a call that does something each time, such as `requests.post`, without an idempotency key. | Pass `f"{ctx.id}:<state>"` as the key. When the service takes none, make the call with [`ctx.effect`](governance.md#effects). |
+| FLOW102 | A recommendation: an idempotency key made with `uuid4()`, `random`, `time.time()`, `datetime.now()` or the like. A second run sends another key, so the call counts as a new one. | Build it from `ctx.id`, so that a second run sends the same key. |
+| FLOW103 | A recommendation: SQL that changes a number by an amount, such as `x = x + 1`. For an `INSERT` without a conflict clause it is a question: a unique constraint may protect it, and the checker does not see your tables. | [Save a key](#a-change-in-a-database) in the same transaction as the change. |
 | FLOW000 | A warning: a `# flow:` comment that does nothing. | Write it as shown below. |
 
 It follows `transition`, `ctx.step`, `ctx.advance`, `ctx.wait_for_children`, signals,
@@ -84,6 +88,95 @@ It follows `transition`, `ctx.step`, `ctx.advance`, `ctx.wait_for_children`, sig
 may be constants, enums, or in a table such as `NEXT[answer]`. It knows workflows made with
 `client.workflow(...)` and with a class, sync and async, and handlers in other files, also those
 that a function such as `register(orders)` adds.
+
+## Work that may run twice
+
+A worker can stop after a handler charged a card and before the Flow moved on. The handler then
+runs again. FLOW101, FLOW102 and FLOW103 show places where the second run does the work again.
+
+The key is what makes the second run harmless, so it has to be right for the place:
+
+- **The same on each run.** `ctx.id` and the name of the state are. `ctx.attempts`, the time and
+  the lease are not.
+- **Another one for each piece of work.** Two calls in one state need two keys. In a loop, add
+  the id of the item.
+- **With the round, when a Flow comes to a state again on purpose**, such as each month. Count
+  the rounds in a value, `transition("bill", values={"round": n + 1})`, and add it to the key.
+  Without it, the second month is taken for a repeat and is not billed.
+- **With `ctx.partition_key`, when you use partitions.** Two of them can have a Flow with the
+  same id.
+
+The `fix:` line says which of these count at that place.
+
+### A change in a database
+
+Save the key in the same transaction as the change, in a column where it is unique. Make the
+change only when the key was new. Here the handler fails after its change and runs again:
+
+```python
+import sqlite3
+
+from ferricstore import JsonCodec, RetryPolicy, WorkflowClient, complete
+
+shop = sqlite3.connect(":memory:", check_same_thread=False)
+shop.execute("CREATE TABLE stock (item TEXT PRIMARY KEY, amount INTEGER)")
+shop.execute("CREATE TABLE done (key TEXT PRIMARY KEY)")
+shop.execute("INSERT INTO stock VALUES ('cup', 10)")
+shop.commit()
+
+flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
+packing = flows.workflow(
+    type="packing", initial_state="pack", retry_policy=RetryPolicy(base_ms=1, max_ms=1)
+)
+runs = []
+
+
+@packing.state("pack")
+def pack(ctx):
+    runs.append(ctx.id)
+    with shop:  # One transaction: the key and the change are saved together, or neither is.
+        saved = shop.execute(
+            "INSERT INTO done VALUES (?) ON CONFLICT DO NOTHING", (f"{ctx.id}:pack",)
+        )
+        if saved.rowcount == 1:
+            shop.execute("UPDATE stock SET amount = amount - 1 WHERE item = 'cup'")
+    if len(runs) == 1:
+        raise ConnectionError("lost before the Flow moved on")
+    return complete()
+
+
+packing.start("order-7", payload={})
+worker = packing.worker(block_ms=1_000)
+while flows.get("order-7").state != "completed":
+    worker.run_once()
+
+print("runs:", len(runs))
+print("cups:", shop.execute("SELECT amount FROM stock").fetchone()[0])
+```
+
+```text
+runs: 2
+cups: 9
+```
+
+Two transactions would not do: a worker that stops between them has saved the key and not made
+the change, or the other way round.
+
+### What it knows
+
+**Calls.** The list is short, so that you can trust what is on it: `POST` and `PATCH` with
+`requests`, `httpx`, `aiohttp` and `urllib`; `create` of `stripe`; mail with `smtplib`,
+`aiosmtplib`, SES of `boto3`, `sendgrid`, `resend` and `send_mail` of Django; messages and calls
+with `twilio`; `chat_postMessage` of `slack_sdk`. A function of your own counts when it makes
+such a call and has an argument such as `idempotency_key=None` that you do not give.
+
+**SQL** that is written out in the call or in a constant, for `execute`, `executemany`,
+`fetchrow` and the like. An f-string or an ORM such as `row.total += 1` is not read.
+
+It says nothing about calls made with `ctx.effect(...).call(...)` or `@ctx.effect(...)`, because
+they are not made twice. `with ctx.effect(...)` is different: it writes the call down, but its
+body runs each time. What `ctx.step(run=...)` runs is checked as well: its result is stored after
+it ran, and a worker can stop in between.
 
 ## States that wait
 
@@ -129,14 +222,15 @@ def nobody_answered(ctx):
 return transition("bill", run_at_ms=next_month)  # flow: ignore FLOW003 until it is cancelled
 ```
 
-The comment names the rules, and counts for its line only. The last line of the output says how
+The comment names the rules, and counts for its line only. `# flow: ignore FLOW103 id is unique`
+says that a table protects itself. The last line of the output says how
 many messages were kept quiet. For FLOW002, FLOW003 and FLOW004 it belongs on the line of the
 workflow or of the handler, where the message points to.
 
 ## In CI
 
 The exit code is 0 without errors, 1 with errors, and 2 when a path is missing or a file is not
-Python. Warnings do not fail the run.
+Python. Warnings and recommendations do not fail the run.
 
 ```yaml
 - run: pip install ferricstore
@@ -144,8 +238,8 @@ Python. Warnings do not fail the run.
 ```
 
 `--json` writes `workflows`, `errors`, `suppressed` and `not_checked` as numbers, `diagnostics`
-as a list with `code`, `severity`, `file`, `line`, `workflow`, `state`, `message`, `why` and
-`fix`, `unread` as a list with the `file` and `line` of each place that is not checked and `what`
+as a list with `code`, `severity` (`error`, `warning` or `recommendation`), `file`, `line`,
+`workflow`, `state`, `message`, `why` and `fix`, `unread` as a list with the `file` and `line` of each place that is not checked and `what`
 is there, and `graph` with the states of each workflow.
 
 ## With an AI that writes code
@@ -159,7 +253,9 @@ An AI does not know of this command unless you tell it. Put this in the `AGENTS.
 After each change to a workflow, run `python -m ferricstore.check .` on the whole project.
 
 1. Compare the states it prints with what the workflow has to do. Look for a step that is missing.
-2. Correct each error as its `fix:` line says, and look at each warning.
+2. Correct each error as its `fix:` line says, and look at each warning. Look at each
+   recommendation too: a second run of the handler must not do the work twice. Do what `fix:`
+   says when it fits the place. A key that is the same for two payments loses the second one.
 3. A state that waits for a signal or a person has no handler. Mark it `# flow: external`. Only
    when the wait has a time limit, go there with `run_at_ms` and write a handler for what happens
    when the time is over. This needs no second workflow.
@@ -170,10 +266,12 @@ After each change to a workflow, run `python -m ferricstore.check .` on the whol
 
 ## What it cannot tell
 
-- **Whether a step can run twice without harm.** A worker may die after it charged a card and
-  before the Flow moved on, and the handler then runs again. Give every outside service an
-  [idempotency key](production.md#make-every-step-safe-to-repeat). A clean result says nothing
-  about that.
+- **Whether a step can run twice without harm.** It recommends a key where it knows the call.
+  It does not know every service, does not see your tables, and does not look at the handlers of
+  a [queue](worker.md). No recommendations does not mean that a second run is safe. Give every
+  outside service an [idempotency key](production.md#make-every-step-safe-to-repeat).
+- **Whether a key is the right one.** It sees that a call gets a key and that the key stays the
+  same, not that it belongs to this piece of work.
 - **Whether the workflow does the right thing.** It knows the way from state to state, not what
   you want.
 - **What is decided while the code runs.** It lists the places where it could not read on under

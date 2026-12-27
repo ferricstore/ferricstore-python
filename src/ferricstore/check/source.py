@@ -11,6 +11,7 @@ import tokenize
 import warnings
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import takewhile
 from pathlib import Path
 from typing import NamedTuple
@@ -120,6 +121,23 @@ class SourceFile:
         """Collect the names of every scope."""
         self.scope = Scope(self.tree, self)
         _Binder(self).visit_all(self.tree.body, self.scope)
+
+    @cached_property
+    def parents(self) -> dict[ast.AST, ast.AST]:
+        """What each node is in."""
+        return {child: node for node in ast.walk(self.tree) for child in ast.iter_child_nodes(node)}
+
+    def around(self, node: ast.AST) -> Iterator[ast.AST]:
+        """What a node is in, nearest first."""
+        while node in self.parents:
+            node = self.parents[node]
+            yield node
+
+    def scope_of(self, node: ast.AST) -> Scope:
+        """The scope that the names of a node belong to."""
+        return next(
+            (self.scopes[part] for part in self.around(node) if part in self.scopes), self.scope
+        )
 
     def code(self, node: ast.AST) -> str:
         """The code of a node as it is written, or on one line when it takes several."""
@@ -260,6 +278,11 @@ def defaults(call: ast.Call, function: FunctionNode) -> dict[str, ast.expr]:
     """What parameters are when a call does not give them. Empty when that cannot be told."""
     if has_open_arguments(call) or any(isinstance(value, ast.Starred) for value in call.args):
         return {}
+    return all_defaults(function)
+
+
+def all_defaults(function: FunctionNode) -> dict[str, ast.expr]:
+    """What the parameters of a function are when nothing is given for them."""
     args = function.args
     places = [arg.arg for arg in (*args.posonlyargs, *args.args)]
     found = dict(zip(reversed(places), reversed(args.defaults), strict=False))
@@ -302,6 +325,18 @@ def keyword(call: ast.Call, *names: str) -> ast.expr | None:
     return next((item.value for item in call.keywords if item.arg in names), None)
 
 
+def is_none(node: ast.expr | None) -> bool:
+    """Whether a value is left out, or written as ``None``."""
+    return node is None or (isinstance(node, ast.Constant) and node.value is None)
+
+
+def root_name(node: ast.AST) -> str | None:
+    """``ctx`` for ``ctx.flow.signal``."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
 def has_open_arguments(call: ast.Call) -> bool:
     """Whether a call passes ``**something``, so that not all of its arguments can be read."""
     return any(item.arg is None for item in call.keywords)
@@ -309,8 +344,7 @@ def has_open_arguments(call: ast.Call) -> bool:
 
 def has_a_time(node: ast.AST) -> bool:
     """Whether a move says when the next handler runs: ``run_at_ms=deadline``."""
-    time = keyword(node, "run_at_ms") if isinstance(node, ast.Call) else None
-    return time is not None and not (isinstance(time, ast.Constant) and time.value is None)
+    return isinstance(node, ast.Call) and not is_none(keyword(node, "run_at_ms"))
 
 
 def returned_values(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.expr]:
@@ -365,7 +399,9 @@ class Project:
                     continue
                 try:
                     files[full] = _parse(path, full)
-                except (SyntaxError, ValueError, RecursionError, OSError) as error:
+                except RecursionError:
+                    problems.append(f"{path}: nested too deeply to be read")
+                except (SyntaxError, ValueError, OSError) as error:
                     problems.append(f"{path}: {error or type(error).__name__}")
         if problems:
             raise BadInputError("\n".join(problems))
@@ -394,18 +430,62 @@ class Project:
 
     def given(self, node: ast.expr, scope: Scope) -> list[tuple[ast.expr, Scope]]:
         """What the calls of a function give for one of its parameters."""
-        bound = self._lookup(node, scope) if isinstance(node, ast.Name) else None
-        if bound is None or not isinstance(node, ast.Name) or not isinstance(bound[0], Parameter):
+        found = self._parameter(node, scope)
+        if found is None or not isinstance(node, ast.Name):
             return []
-        owner = bound[1]
-        function = owner.node
-        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            return []
+        function, owner = found
         skipped = gets_self(function, owner.parent)
         calls = [
             (arguments(call, function, skipped), where) for call, where in self._calls_of(function)
         ]
         return [(given[node.id], where) for given, where in calls if node.id in given]
+
+    def assigned(self, node: ast.expr, scope: Scope) -> tuple[ast.expr, Scope] | None:
+        """The code that gave a name its value, also when that only says ``uuid4().hex``."""
+        bound = self._lookup(node, scope) if isinstance(node, ast.Name) else None
+        if bound is None or not isinstance(bound[0], ast.expr):
+            return None
+        return bound[0], bound[1]
+
+    def default(self, node: ast.expr, scope: Scope) -> tuple[ast.expr, Scope] | None:
+        """What a parameter is when a call of its function does not give it."""
+        found = self._parameter(node, scope)
+        if found is None:
+            return None
+        function, owner = found
+        value = all_defaults(function).get(ast.unparse(node))
+        return (value, owner.parent or owner) if value is not None else None
+
+    def annotation(self, node: ast.expr, scope: Scope) -> tuple[ast.expr, Scope] | None:
+        """The type that a function writes at one of its parameters."""
+        found = self._parameter(node, scope)
+        if found is None:
+            return None
+        function, owner = found
+        args = function.args
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            if arg.arg == ast.unparse(node) and arg.annotation is not None:
+                return arg.annotation, owner.parent or owner
+        return None
+
+    def _parameter(self, node: ast.expr, scope: Scope) -> tuple[FunctionNode, Scope] | None:
+        """The function that a name is a parameter of, and its scope."""
+        bound = self._lookup(node, scope) if isinstance(node, ast.Name) else None
+        if bound is None or not isinstance(bound[0], Parameter):
+            return None
+        function = bound[1].node
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return None
+        return function, bound[1]
+
+    def function(self, call: ast.Call, scope: Scope) -> tuple[FunctionNode, Scope] | None:
+        """The function of your own that a call is for."""
+        found = self.resolve(call.func, scope)
+        if isinstance(found, Bound) and isinstance(
+            found.node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        ):
+            return found.node, found.scope
+        return None
 
     def _calls_of(self, function: ast.AST) -> list[tuple[ast.Call, Scope]]:
         if self._callers is None:

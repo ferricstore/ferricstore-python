@@ -8,15 +8,18 @@ that it calls are followed too. Both sides of an ``if`` count, whatever the cond
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple, TypeVar
 
 from ferricstore.check.flows import Handler, Workflow
+from ferricstore.check.guards import STRAIGHT, Guards, Way, makes_an_effect
 from ferricstore.check.source import (
     Bound,
     FunctionNode,
     Names,
+    Outside,
     Parameter,
     Project,
     Scope,
@@ -31,6 +34,7 @@ from ferricstore.check.source import (
     keyword,
     parameters,
     returned_values,
+    root_name,
 )
 
 _OUTCOMES = {
@@ -42,6 +46,14 @@ _OUTCOMES = {
 }
 # Calls of ``ctx.flow`` and ``ctx.client`` that move or end the Flow by hand.
 _BY_HAND = ("cancel", "complete", "fail", "release", "retry", "rewind", "step", "transition")
+# Functions that call the function they are given, in another thread.
+_THREADS = frozenset(
+    {
+        "anyio.to_thread.run_sync",
+        "asyncio.to_thread",
+        "starlette.concurrency.run_in_threadpool",
+    }
+)
 # States that stand for "the server moves this Flow now" and "nobody can tell".
 _PARKED = "\0parked"
 _SOMEWHERE = "\0somewhere"
@@ -96,6 +108,21 @@ class Dropped(NamedTuple):
     sure: bool
 
 
+@dataclass(eq=False)
+class CallMade:
+    """A call that a handler makes, and what is known of the way there."""
+
+    # As it is made: ``post(url)`` for ``asyncio.to_thread(post, url)``.
+    call: ast.Call
+    # As it is written.
+    node: ast.expr
+    scope: Scope
+    # What this function calls the handler's context. ``None`` when it does not have it.
+    context: str | None
+    way: Way
+    states: set[str]
+
+
 @dataclass
 class Reading:
     """What the handlers of a workflow do."""
@@ -110,16 +137,19 @@ class Reading:
     unread: list[Place] = field(default_factory=list)
     # Outcomes that are made and thrown away.
     dropped: list[Dropped] = field(default_factory=list)
+    calls: dict[tuple[ast.expr, Way], CallMade] = field(default_factory=dict)
+    # What each handler calls its context.
+    contexts: dict[str, str] = field(default_factory=dict)
 
 
-def read_handlers(project: Project, workflow: Workflow) -> Reading:
+def read_handlers(project: Project, workflow: Workflow, guards: Guards) -> Reading:
     """Follow every handler of a workflow."""
     reading = Reading()
     for handler in workflow.handlers.values():
         if handler.function is None:
             reading.unread.append(Place(handler.state, handler.node, handler.file))
         else:
-            _Reader(project, reading).handler(handler, handler.function)
+            _Reader(project, reading, guards, handler).read(handler.function)
             _wrapped(project, handler, reading)
     return reading
 
@@ -171,6 +201,22 @@ _Returns = list[tuple[_Point, _Values]]
 _Given = tuple[tuple[str, Names], ...]
 
 
+class _Call(NamedTuple):
+    """A function that is followed, the states in which it is called, and its texts."""
+
+    function: FunctionNode
+    states: frozenset[str]
+    given: _Given
+
+
+class _Key(NamedTuple):
+    """All that decides what a function does."""
+
+    call: _Call
+    context: str | None
+    way: Way
+
+
 @dataclass
 class _Loop:
     """The points at which the lines in a loop leave it, or start its next round."""
@@ -187,6 +233,7 @@ class _Frame:
     context: str | None
     # The texts that this call gives for parameters.
     given: _Given = ()
+    way: Way = STRAIGHT
     returns: _Returns = field(default_factory=list)
     loops: list[_Loop] = field(default_factory=list)
     # For each ``try`` around the line: every point at which its body may raise.
@@ -194,16 +241,30 @@ class _Frame:
 
 
 class _Reader:
-    def __init__(self, project: Project, reading: Reading) -> None:
-        self._project = project
-        self._reading = reading
-        self._active: list[tuple[ast.AST, frozenset[str], _Given]] = []
-        self._known: dict[tuple[ast.AST, str | None, frozenset[str], _Given], _Returns] = {}
+    """Follows one handler, and notes what it does."""
 
-    def handler(self, handler: Handler, function: FunctionNode) -> None:
+    def __init__(
+        self, project: Project, reading: Reading, guards: Guards, handler: Handler
+    ) -> None:
+        self._project = project
+        self._handler = handler
+        self._reading = reading
+        self._guards = guards
+        self._active: list[_Call] = []
+        # The active functions that something in them comes back to.
+        self._comes_back: set[_Call] = set()
+        # The functions without an end that wait for one of those.
+        self._open: list[_Key] = []
+        self._known: dict[_Key, _Returns] = {}
+
+    def read(self, function: FunctionNode) -> None:
+        """Follow the handler, whose function this is."""
+        handler = self._handler
         names = parameters(function)
         is_method = isinstance(handler.scope.node, ast.ClassDef)
         context = names[int(is_method)] if len(names) > int(is_method) else None
+        if context is not None:
+            self._reading.contexts[handler.state] = context
         start = _Point(frozenset({handler.state}))
         for point, values in self._function(function, handler.scope, context, start):
             for state in sorted(point.states - {_PARKED, _SOMEWHERE}):
@@ -247,26 +308,72 @@ class _Reader:
         context: str | None,
         start: _Point,
         given: _Given = (),
+        way: Way = STRAIGHT,
     ) -> _Returns:
         """Follow a function, and tell where it returns and with what."""
-        key = (function, context, start.states, given)
+        call = _Call(function, start.states, given)
+        key = _Key(call, context, way)
         if key in self._known:
             return self._known[key]
-        active = (function, start.states, given)
-        if active in self._active or len(self._active) > _MAX_DEPTH:
+        begin = self._begin(call)
+        if begin is not None:
+            self._comes_back.add(begin)
             return []  # It calls itself: that adds nothing new.
-        self._active.append(active)
-        frame = _Frame(self._project.inner_scope(function, scope), context, given)
-        begin = _Point(start.states)
+        if len(self._active) > _MAX_DEPTH:
+            return self._too_deep(start)
+        self._active.append(call)
+        frame = _Frame(self._project.inner_scope(function, scope), context, given, way)
+        point = _Point(start.states)
         if isinstance(function, ast.Lambda):
-            frame.returns.extend(self._ways(function.body, begin, frame))
+            frame.returns.extend(self._ways(function.body, point, frame))
         else:
-            end = self._block(function.body, begin, frame)
+            end = self._block(function.body, point, frame)
             if end is not None:
                 frame.returns.append((end, _PLAIN))
         self._active.pop()
-        self._known[key] = list(dict.fromkeys(frame.returns))
+        returns = list(dict.fromkeys(frame.returns))
+        self._known[key] = self._settled(key, returns, frame.scope.file)
         return self._known[key]
+
+    def _begin(self, call: _Call) -> _Call | None:
+        """The active call that this one comes back to.
+
+        It is one that is the same, or the first one when a function gives itself another text
+        each time: ``send(ctx, text + "x")``.
+        """
+        if call in self._active:
+            return call
+        if len(self._active) <= _MAX_DEPTH:
+            return None
+        times = Counter(active.function for active in self._active)
+        return next((active for active in self._active if times[active.function] > 2), None)
+
+    def _too_deep(self, start: _Point) -> _Returns:
+        """What is known of a function that is not followed.
+
+        The place to tell is the handler, so that it is no new way each time.
+        """
+        unread = Outcome("unread", self._handler.node, self._handler.file)
+        return [(_Point(start.states), frozenset({unread}))]
+
+    def _settled(self, key: _Key, returns: _Returns, file: SourceFile) -> _Returns:
+        """What a function returns, when it may be one that has no end."""
+        is_around = key.call in self._comes_back
+        self._comes_back.discard(key.call)
+        if self._comes_back:
+            # It comes back to a function around it, and only that one can tell. Until then it is
+            # known to have no end, so that it is followed once.
+            if not returns:
+                self._open.append(key)
+            return returns
+        for each in self._open:
+            self._known.pop(each, None)
+        self._open.clear()
+        if not returns and is_around:
+            # No code runs in a circle for ever: another function, in no file here, is what runs.
+            unread = Outcome("unread", key.call.function, file)
+            return [(_Point(key.call.states), frozenset({unread}))]
+        return returns
 
     # Statements
 
@@ -277,7 +384,9 @@ class _Reader:
             if point is None:
                 return None
             _may_fail(point, frame)
-            if isinstance(statement, (ast.With, ast.AsyncWith)) and statements[index + 1 :]:
+            if isinstance(statement, (ast.With, ast.AsyncWith)) and (
+                statements[index + 1 :] or self._leaves_errors_out(statement, frame)
+            ):
                 point = self._with(statement, point, frame)
             else:
                 point = self._statement(statement, point, frame)
@@ -326,8 +435,16 @@ class _Reader:
             return point
         return self._assign(node, point, frame)
 
+    def _leaves_errors_out(self, node: ast.With | ast.AsyncWith, frame: _Frame) -> bool:
+        """Whether it is ``with suppress(Empty):``, which goes on after an error."""
+        makers = [self._project.resolve(_called(i.context_expr), frame.scope) for i in node.items]
+        return any(isinstance(m, Outside) and m.name == "contextlib.suppress" for m in makers)
+
     def _with(self, node: ast.With | ast.AsyncWith, point: _Point, frame: _Frame) -> _Point | None:
-        """A ``with`` that has code after it: when it never ends, that code is for an error."""
+        """A ``with`` that goes on after an error, or has code after it.
+
+        When it never ends, that code is for an error.
+        """
         anywhere = [point]
         frame.tries.append(anywhere)
         end = self._statement(node, point, frame)
@@ -497,15 +614,19 @@ class _Reader:
             given += values - _PLAIN
         return point, given
 
-    def _call(self, call: ast.Call, point: _Point, frame: _Frame) -> _Returns:
+    def _call(
+        self, node: ast.Call, point: _Point, frame: _Frame, written: ast.expr | None = None
+    ) -> _Returns:
+        call = self._in_a_thread(node, frame) or node
         point, given = self._arguments(call, point, frame)
+        self._note(call, written or node, point, frame)
         _may_fail(point, frame)
         outcome = self._made(call, frame.scope, frame)
         if outcome is not None:
             return [(point, frozenset({outcome}))]
         if given:
             return self._call_with_outcomes(call, point, frame, given)
-        if frame.context is not None and _root(call.func) == frame.context:
+        if frame.context is not None and root_name(call.func) == frame.context:
             return [(self._context_call(call, point, frame), _PLAIN)]
         followed = self._own_function(call, point, frame)
         if followed is not None:
@@ -515,6 +636,23 @@ class _Reader:
             self._reading.by_hand |= point.states
             return [(point, frozenset({Outcome("unread", call, frame.scope.file)}))]
         return [(point, _PLAIN)]
+
+    def _note(self, call: ast.Call, node: ast.expr, point: _Point, frame: _Frame) -> None:
+        made = CallMade(call, node, frame.scope, frame.context, frame.way, set())
+        states = point.states - {_PARKED, _SOMEWHERE}
+        self._reading.calls.setdefault((node, frame.way), made).states.update(states)
+
+    def _in_a_thread(self, call: ast.Call, frame: _Frame) -> ast.Call | None:
+        """``pay(ctx)`` for ``asyncio.to_thread(pay, ctx)``."""
+        is_method = isinstance(call.func, ast.Attribute) and call.func.attr == "run_in_executor"
+        first = 1 if is_method else 0
+        if len(call.args) <= first:
+            return None
+        if not is_method:
+            found = self._project.resolve(call.func, frame.scope)
+            if not isinstance(found, Outside) or found.name not in _THREADS:
+                return None
+        return _call_of(call.args[first], call.args[first + 1 :], call.keywords)
 
     def _call_with_outcomes(
         self, call: ast.Call, point: _Point, frame: _Frame, given: Sequence[Outcome]
@@ -577,7 +715,10 @@ class _Reader:
             for decorator in getattr(function, "decorator_list", ())
         ):
             self._reading.raises |= point.states  # Its decorator may leave the outcome out.
-        ways = self._function(function, scope, context, point, told)
+        way = self._guards.way(call, frame.scope, frame.way)
+        if any(makes_an_effect(node) for node in getattr(function, "decorator_list", ())):
+            way = way._replace(by_effect=True)
+        ways = self._function(function, scope, context, point, told, way)
         return [(_Point(end.states, point.values), values) for end, values in ways]
 
     def _own(self, call: ast.Call, frame: _Frame) -> tuple[FunctionNode, Scope] | None:
@@ -604,12 +745,29 @@ class _Reader:
 
     def _step(self, call: ast.Call, point: _Point, frame: _Frame) -> _Point:
         file = frame.scope.file
+        self._run(keyword(call, "run"), point, frame)
         targets = self._names(keyword(call, "to_state"), frame)
         if targets is None:
             self._unknown_target(call, point, file)
             return point.moved({_SOMEWHERE})
         self._edges(point.states, targets, "step", call, file)
         return point.moved(targets.values)
+
+    def _run(self, run: ast.expr | None, point: _Point, frame: _Frame) -> None:
+        """Follow what ``ctx.step`` runs, for its calls only: what it returns is a value."""
+        if run is None:
+            return
+        call = _call_of(run, [], [])
+        if isinstance(run, ast.Call):
+            maker = self._project.resolve(run.func, frame.scope)
+            if not isinstance(maker, Outside) or maker.name != "functools.partial" or not run.args:
+                return
+            call = _call_of(run.args[0], run.args[1:], run.keywords)
+        whole, self._reading = self._reading, Reading(calls=self._reading.calls)
+        way = self._guards.way(run, frame.scope, frame.way)._replace(in_step=True)
+        inner = _Frame(frame.scope, frame.context, frame.given, way)
+        self._call(call, point, inner, written=run)
+        self._reading = whole
 
     def _children(self, call: ast.Call, point: _Point, frame: _Frame) -> _Point:
         file = frame.scope.file
@@ -618,7 +776,7 @@ class _Reader:
             self._unknown_target(call, point, file)
             return point.moved({_PARKED})
         self._edges(point.states, waiting, "wait", call, file)
-        for name in ("success", "failure"):
+        for name in ("success", "failure") if self._can_fail(call, frame) else ("success",):
             targets = self._names(keyword(call, name), frame)
             if targets is None:
                 self._unknown_target(call, point, file)
@@ -626,9 +784,26 @@ class _Reader:
                 self._edges(waiting.values, targets, "children", call, file)
         return point.moved({_PARKED})
 
+    def _can_fail(self, call: ast.Call, frame: _Frame) -> bool:
+        """Whether children that failed can send their parent to the state ``failure``."""
+        failed = self._names(keyword(call, "on_child_failed"), frame)
+        if failed is None or failed.values != ("ignore",):
+            return True
+        wait = keyword(call, "wait")
+        names = self._names(wait, frame)
+        # With "any" it goes there when not one of them went well.
+        return wait is not None and (names is None or names.values != ("all",))
+
     def _unknown_target(self, call: ast.Call, point: _Point, file: SourceFile) -> None:
         for state in sorted(point.states - {_PARKED, _SOMEWHERE}):
             _add(self._reading.computed, Place(state, call, file))
+
+
+def _call_of(
+    function: ast.expr, arguments: list[ast.expr], keywords: list[ast.keyword]
+) -> ast.Call:
+    """The call that other code makes with a function that it is given."""
+    return ast.copy_location(ast.Call(function, arguments, keywords), function)
 
 
 def _may_fail(point: _Point, frame: _Frame) -> None:
@@ -674,13 +849,6 @@ def _is_name(node: ast.expr, name: str | None) -> bool:
 def _passes(call: ast.Call, name: str | None) -> bool:
     values = [*call.args, *(item.value for item in call.keywords)]
     return any(_is_name(value, name) for value in values)
-
-
-def _root(node: ast.expr) -> str | None:
-    """``ctx`` for ``ctx.flow.signal``."""
-    while isinstance(node, ast.Attribute):
-        node = node.value
-    return node.id if isinstance(node, ast.Name) else None
 
 
 def _goes_through_client(node: ast.expr) -> bool:

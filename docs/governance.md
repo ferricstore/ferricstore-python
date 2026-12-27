@@ -88,6 +88,9 @@ has no such keys, for example for an e-mail, let `replay` decide what is worse: 
 twice or not at all.
 
 - The server requires an `idempotency_key`. Send the same key to the other service.
+- `with ctx.effect(...)` writes the note around a block of code. The block runs each time and
+  `replay` is not used. After an error in the block the note is `failed` for good, and every
+  later run ends with an error. Use `effect.call` for what must not happen twice.
 - `operation_digest` says what exactly is asked, such as the amount. The same effect with
   another digest is refused, so a retry cannot charge another sum.
 - `confirmed` and `failed` are final. To undo a payment, reserve a new effect such as

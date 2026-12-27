@@ -8,14 +8,22 @@ import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 
-from ferricstore.check.flows import FIRST_STATE, Flows, Mention, Workflow
+from ferricstore.check.flows import FIRST_STATE, Flows, Mention, Start, Workflow
+from ferricstore.check.guards import Guards
 from ferricstore.check.handlers import Edge, Place, Reading, read_handlers
+from ferricstore.check.repeats import Repeats, WorkflowFacts
 from ferricstore.check.source import Bound, Project, SourceFile, Unread, has_a_time, keyword
 
 ERROR = "error"
 WARNING = "warning"
+RECOMMENDATION = "recommendation"
 
-_CODES = frozenset(f"FLOW00{number}" for number in range(7))
+_CODES = frozenset(
+    {
+        *(f"FLOW00{number}" for number in range(7)),
+        *("FLOW101", "FLOW102", "FLOW103"),
+    }
+)
 _IGNORE = re.compile(r"ignore\s+(FLOW\d{3}(?:\s*,\s*FLOW\d{3})*)\b")
 _EXTERNAL = re.compile(r"external\b")
 
@@ -101,13 +109,16 @@ class Report:
 
 def check(flows: Flows, external: Collection[str]) -> Report:
     """Apply every rule to every workflow."""
-    readings = {id(flow): read_handlers(flows.project, flow) for flow in flows.workflows}
+    guards = Guards(flows.project)
+    repeats = Repeats(flows.project, guards)
+    readings = {id(flow): read_handlers(flows.project, flow, guards) for flow in flows.workflows}
     results = _Results(flows.project)
     unread: dict[ast.AST, UnreadPlace] = {}
     views = []
     for flow in flows.workflows:
         rules = _Rules(flows, flow, readings, external, results)
         rules.apply()
+        rules.recommend(repeats)
         views.append(rules.view())
         for node, file, what in _unread(flow, readings[id(flow)]):
             unread.setdefault(node, UnreadPlace(file.label, getattr(node, "lineno", 1), what))
@@ -252,6 +263,29 @@ class _Rules:
         self._unreached_states()
         self._computed_targets()
         self._dropped_outcomes()
+
+    def recommend(self, repeats: Repeats) -> None:
+        """Find what a second run of a handler would do twice."""
+        facts = WorkflowFacts(
+            self._own.contexts,
+            self._line_of,
+            self._comes_again,
+            self._flow.has_partitions or any(start.names_a_partition for start in self._starts()),
+        )
+        for found in repeats.find(iter(self._own.calls.values()), facts):
+            where = (found.file, found.node)
+            texts = (found.message, found.why, found.fix)
+            self._add(found.code, RECOMMENDATION, where, found.state, *texts)
+
+    def _comes_again(self, state: str) -> bool:
+        """Whether a Flow can leave a state and come back to it."""
+        # A step that is stored moves the Flow on. It does not run once more from there.
+        ways = [
+            edge.target
+            for edge in self._edges
+            if edge.source == state and not (edge.by == "step" and edge.target == state)
+        ]
+        return state in self._reach(ways)
 
     # The graph
 
@@ -518,14 +552,18 @@ class _Rules:
 
     def _every_start_names_its_state(self) -> bool:
         """Whether no Flow uses the first state: ``orders.start("order-1", state="charge")``."""
+        starts = [start.names_a_state for start in self._starts()]
+        return any(starts) and all(starts)
+
+    def _starts(self) -> list[Start]:
+        """The calls that start Flows of this workflow."""
         type_ = self._flow.type
-        starts = [
-            start.names_a_state
+        return [
+            start
             for start in self._flows.starts
             if start.workflow is self._flow
             or (start.workflow is None and type_ is not None and start.type == type_)
         ]
-        return any(starts) and all(starts)
 
     # FLOW003
 
@@ -751,4 +789,13 @@ def _line(node: ast.AST) -> int:
     return getattr(node, "lineno", 1)
 
 
-__all__ = ["ERROR", "WARNING", "Diagnostic", "Report", "StateView", "WorkflowView", "check"]
+__all__ = [
+    "ERROR",
+    "RECOMMENDATION",
+    "WARNING",
+    "Diagnostic",
+    "Report",
+    "StateView",
+    "WorkflowView",
+    "check",
+]
