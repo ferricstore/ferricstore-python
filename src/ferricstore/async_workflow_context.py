@@ -1422,8 +1422,9 @@ class AsyncWorkflowFlowCommands:
 class AsyncWorkflowEffect:
     """A call to the outside world that is made at most once. Made by ``ctx.effect(...)``.
 
-    ``call`` does everything: note it, make the call, note the outcome. ``reserve``,
-    ``confirm`` and ``fail`` do the parts, for work that does not fit in one function.
+    ``call`` does everything: note it, make the call, note the outcome. ``async with`` does it
+    for a block of code. ``reserve``, ``confirm`` and ``fail`` do the parts. Use one effect for
+    one call: the second time it is taken for a repeat.
 
     Attributes:
         ctx: The context of the handler it belongs to.
@@ -1486,7 +1487,9 @@ class AsyncWorkflowEffect:
         self.reservation: EffectResult | None = None
         self._result: EffectResult | None = None
         self._started_at: float | None = None
+        self._begun = False
         self._closed = False
+        self._in_block = False
         self._reservation_task: asyncio.Task[EffectResult] | None = None
         self._settlement_task: asyncio.Task[EffectResult] | None = None
         self._settlement_kind: str | None = None
@@ -1684,6 +1687,18 @@ class AsyncWorkflowEffect:
                     continue
                 raise
 
+    async def _begin(self) -> EffectResult:
+        """Reserve for one run of the call. The next run on this object asks the server again.
+
+        A call in the block of the effect's own ``with`` is still the first one.
+        """
+        if self._closed or (self._begun and not self._in_block):
+            self.reservation = None
+            self._reservation_task = None
+        self._begun = True
+        self._in_block = False
+        return await self.reserve()
+
     async def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Note the call, make it, and note how it went.
 
@@ -1712,7 +1727,7 @@ class AsyncWorkflowEffect:
             >>> await effect.call(send_mail, "ann@example.com")
             'mail-31'
         """
-        reservation = await self.reserve()
+        reservation = await self._begin()
         replayed, replay_value = resolve_effect_replay(reservation, self.replay)
         if replayed:
             if inspect.isawaitable(replay_value):
@@ -1747,12 +1762,21 @@ class AsyncWorkflowEffect:
         return wrapper
 
     async def __aenter__(self) -> AsyncWorkflowEffect:
-        """Reserve the effect. ``replay`` is not used here: read ``reservation``."""
-        await self.reserve()
+        """Reserve the effect. When it was reserved before, the block does not run.
+
+        ``replay`` is not used here: Python cannot leave a block out and go on after it.
+
+        Raises:
+            EffectAlreadyReservedError: An earlier attempt reserved it. Its ``reservation`` is
+                the note. Catch it around the ``async with`` to decide what to do.
+        """
+        resolve_effect_replay(await self._begin(), None)
+        self._in_block = True
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Confirm the effect, or note it as failed after an exception, unless you did."""
+        self._in_block = False
         if self._closed:
             return
         if exc_type is None:
@@ -2020,7 +2044,8 @@ class AsyncWorkflowContext(AsyncDurableWorkflowContextMixin):
         worker dies in between, the next attempt finds the note and does not make the call
         again: it raises ``EffectAlreadyReservedError``, or calls ``replay``. The same
         happens after a call that failed, so a retry of the Flow needs a ``replay`` that
-        looks at the note's ``status`` and makes the call when it is safe to.
+        looks at the note's ``status`` and makes the call when it is safe to. With
+        ``async with`` there is no ``replay``: catch the error around it.
 
         Args:
             effect_key: A name for this call within the Flow, such as ``"charge"``.

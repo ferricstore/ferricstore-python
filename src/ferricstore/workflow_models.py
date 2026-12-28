@@ -1436,8 +1436,9 @@ class WorkflowFlowCommands:
 class WorkflowEffect:
     """A call to the outside world that is made at most once. Made by ``ctx.effect(...)``.
 
-    ``call`` does everything: note it, make the call, note the outcome. ``reserve``,
-    ``confirm`` and ``fail`` do the parts, for work that does not fit in one function.
+    ``call`` does everything: note it, make the call, note the outcome. ``with`` does it for
+    a block of code. ``reserve``, ``confirm`` and ``fail`` do the parts. Use one effect for
+    one call: the second time it is taken for a repeat.
 
     Attributes:
         ctx: The context of the handler it belongs to.
@@ -1461,7 +1462,9 @@ class WorkflowEffect:
     """
 
     __slots__ = (
+        "_begun",
         "_closed",
+        "_in_block",
         "_result",
         "_started_at",
         "ctx",
@@ -1515,7 +1518,9 @@ class WorkflowEffect:
         self.reservation: EffectResult | None = None
         self._result: EffectResult | None = None
         self._started_at: float | None = None
+        self._begun = False
         self._closed = False
+        self._in_block = False
 
     def reserve(self) -> EffectResult:
         """Note at the server that you are about to make the call.
@@ -1643,6 +1648,17 @@ class WorkflowEffect:
         self._closed = True
         return self._result
 
+    def _begin(self) -> EffectResult:
+        """Reserve for one run of the call. The next run on this object asks the server again.
+
+        A call in the block of the effect's own ``with`` is still the first one.
+        """
+        if self._closed or (self._begun and not self._in_block):
+            self.reservation = None
+        self._begun = True
+        self._in_block = False
+        return self.reserve()
+
     def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Note the call, make it, and note how it went.
 
@@ -1671,7 +1687,7 @@ class WorkflowEffect:
             >>> effect.call(send_mail, "ann@example.com")
             'mail-31'
         """
-        reservation = self.reserve()
+        reservation = self._begin()
         replayed, replay_value = resolve_effect_replay(reservation, self.replay)
         if replayed:
             return replay_value
@@ -1702,12 +1718,21 @@ class WorkflowEffect:
         return wrapper
 
     def __enter__(self) -> WorkflowEffect:
-        """Reserve the effect. ``replay`` is not used here: read ``reservation``."""
-        self.reserve()
+        """Reserve the effect. When it was reserved before, the block does not run.
+
+        ``replay`` is not used here: Python cannot leave a block out and go on after it.
+
+        Raises:
+            EffectAlreadyReservedError: An earlier attempt reserved it. Its ``reservation`` is
+                the note. Catch it around the ``with`` to decide what to do.
+        """
+        resolve_effect_replay(self._begin(), None)
+        self._in_block = True
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Confirm the effect, or note it as failed after an exception, unless you did."""
+        self._in_block = False
         if self._closed:
             return
         if exc_type is None:
@@ -1995,7 +2020,8 @@ class WorkflowContext(SyncDurableWorkflowContextMixin):
         worker dies in between, the next attempt finds the note and does not make the call
         again: it raises ``EffectAlreadyReservedError``, or calls ``replay``. The same
         happens after a call that failed, so a retry of the Flow needs a ``replay`` that
-        looks at the note's ``status`` and makes the call when it is safe to.
+        looks at the note's ``status`` and makes the call when it is safe to. With
+        ``with`` there is no ``replay``: catch the error around it.
 
         Args:
             effect_key: A name for this call within the Flow, such as ``"charge"``.

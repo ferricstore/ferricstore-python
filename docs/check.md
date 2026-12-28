@@ -174,9 +174,8 @@ such a call and has an argument such as `idempotency_key=None` that you do not g
 **SQL** that is written out in the call or in a constant, for `execute`, `executemany`,
 `fetchrow` and the like. An f-string or an ORM such as `row.total += 1` is not read.
 
-It says nothing about calls made with `ctx.effect(...).call(...)` or `@ctx.effect(...)`, because
-they are not made twice. `with ctx.effect(...)` is different: it writes the call down, but its
-body runs each time. What `ctx.step(run=...)` runs is checked as well: its result is stored after
+It says nothing about calls made through `ctx.effect(...)`, with `.call(...)`, `@` or `with`,
+because they are not made twice. What `ctx.step(run=...)` runs is checked as well: its result is stored after
 it ran, and a worker can stop in between.
 
 ## States that wait

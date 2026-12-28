@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from ferricstore.check.guards import Guards, Way, effect_around
+from ferricstore.check.guards import Guards, Way
 from ferricstore.check.handlers import CallMade
 from ferricstore.check.keys import Keys
 from ferricstore.check.services import Service, Services
@@ -143,13 +143,6 @@ class _Writer:
         effect = f'ctx.effect("{state}", ..., idempotency_key={key}, replay=...).call(...)'
         effect = effect.replace("ctx.", f"{each.made.context or 'ctx'}.", 1)
         why = f"{_DIES} and {service.again}"
-        if effect_around(each.made.node, each.made.scope) is not None:
-            return (
-                f'"{state}" calls {name} again on a second run, also inside this "with"',
-                '"with ctx.effect(...)" writes the call down, but does not skip it when it was '
-                "made before",
-                f"make the call with {effect}",
-            )
         if service.takes is None:
             return (
                 f'"{state}" calls {name}, which takes no idempotency key',

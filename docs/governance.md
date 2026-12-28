@@ -82,24 +82,72 @@ What happens when the handler runs again for the same Flow depends on the note:
 | `failed` | The call raised an error. | Make it again if the error allows it. |
 
 For the last three `ctx.effect` does not make the call. It calls `replay` with the note, or
-raises `EffectAlreadyReservedError` when you gave none. The example can pay again in both
-unclear cases, because the bank does nothing twice for the same key. When the other service
-has no such keys, for example for an e-mail, let `replay` decide what is worse: sending it
-twice or not at all.
+raises `EffectAlreadyReservedError` when you gave none.
+
+**Give a `replay`, or catch that error.** Without either, one timeout is enough to end the Flow:
+each retry finds the note, raises the error again, and after the last one the Flow is `failed`.
+
+The example can pay again in both unclear cases, because the bank does nothing twice for the
+same key. When the other service has no such keys, for example for an e-mail, let `replay`
+decide what is worse: sending it twice or not at all.
 
 - The server requires an `idempotency_key`. Send the same key to the other service.
-- `with ctx.effect(...)` writes the note around a block of code. The block runs each time and
-  `replay` is not used. After an error in the block the note is `failed` for good, and every
-  later run ends with an error. Use `effect.call` for what must not happen twice.
+- An effect is for one call, also within one run. A second try in a loop, after a timeout,
+  finds the note `failed`.
 - `operation_digest` says what exactly is asked, such as the amount. The same effect with
   another digest is refused, so a retry cannot charge another sum.
 - `confirmed` and `failed` are final. To undo a payment, reserve a new effect such as
   `"refund"`.
 - Only the worker that holds the Flow can write effects.
 
-Outside a workflow, call the parts yourself with `client.effect_reserve`, `effect_confirm`
-and `effect_fail`. `client.effect_compensate` is for something that was reserved and then
-let go, such as a hotel room.
+### Around a block of code
+
+`with ctx.effect(...)` does the same for lines that do not fit in one function. `replay` is not
+used there. When there is a note already, the block does not run and `with` raises
+`EffectAlreadyReservedError`. Catch it, and decide by the note. Here the handler fails after the
+mail was sent, and runs again:
+
+```python
+from ferricstore import EffectAlreadyReservedError, RetryPolicy
+
+mails = flows.workflow(
+    type="mail", initial_state="send", retry_policy=RetryPolicy(base_ms=1, max_ms=1)
+)
+sent = []
+
+
+@mails.state("send")
+def send(ctx):
+    try:
+        with ctx.effect("mail", "email", idempotency_key=f"{ctx.id}:mail") as effect:
+            sent.append(ctx.id)
+            effect.confirm(external_id=f"mail-{len(sent)}")
+            print("sent", effect.effect_key, "for", ctx.id)
+    except EffectAlreadyReservedError as error:
+        note = error.reservation
+        if note.status != "confirmed":
+            raise  # Nobody knows whether it was sent. The Flow fails, and a person looks.
+        print("not sent again, it is", note.external_id)
+        return complete(result=note.external_id)
+    raise ConnectionError("lost before the Flow moved on")
+
+
+mails.start("order-7-mail")
+mailer = mails.worker(block_ms=1_000)
+while flows.get("order-7-mail").state != "completed":
+    mailer.run_once()
+```
+
+```text
+sent mail for order-7-mail
+not sent again, it is mail-1
+```
+
+### Outside a workflow
+
+Call the parts yourself, with `client.effect_reserve`, `effect_confirm` and `effect_fail`.
+`client.effect_compensate` is for something that was reserved and then let go, such as a hotel
+room.
 
 ## Approvals
 
