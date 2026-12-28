@@ -3,10 +3,11 @@ from __future__ import annotations
 import uuid
 from typing import TypedDict
 
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from ferricstore import JsonCodec, WorkflowClient
-from ferricstore.langgraph import FerricStoreSaver, LangGraphFlow
+from ferricstore.langgraph import LangGraphFlow
 
 
 class CounterState(TypedDict):
@@ -26,7 +27,9 @@ client = WorkflowClient.from_url(
     "ferric://127.0.0.1:6388",
     codec=JsonCodec(),
 )
-checkpointer = FerricStoreSaver(client.flow, key_prefix="example:langgraph:flow")
+# Keeps the steps of the graph in this process. Workers on several machines need one that they
+# all reach, such as PostgresSaver of langgraph-checkpoint-postgres.
+checkpointer = InMemorySaver()
 graph = builder.compile(checkpointer=checkpointer)
 
 

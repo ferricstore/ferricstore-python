@@ -29,7 +29,6 @@ class _ClientPushMixin(_ClientMixinBase):
         A claim with ``block_ms`` waits on the server too, but every batch needs a new request;
         here the server sends the next Flow while you still work on the last one. You are the
         worker: finish each Flow with ``complete``, ``retry`` or ``fail`` as after a claim.
-        Needs ferricstore2; the FerricStore (Elixir) server refuses it.
 
         Args:
             type: The type of Flow to work on.

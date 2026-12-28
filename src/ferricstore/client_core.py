@@ -408,7 +408,7 @@ class _ClientCoreMixin(_ClientMixinBase):
         To decide by what a key holds, watch it, read it, and call ``multi`` when you start to
         write, as in the second example.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: One of the keys you will use, so that the right connection is chosen.
@@ -448,7 +448,7 @@ class _ClientCoreMixin(_ClientMixinBase):
         A message reaches whoever listens at that moment, and no one else. For work that
         must not be lost make a Flow instead.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A :class:`PubSubSession` with a connection of its own. Close it.
@@ -547,7 +547,7 @@ class _ClientCoreMixin(_ClientMixinBase):
         something. The workers do all this for you with ``protocol_wake_hints=True``. On
         ferricstore2 use ``open_push_subscription``, which hands you the Flows themselves.
 
-        Needs the FerricStore (Elixir) server and a native connection.
+        Kept for compatibility: ferricstore2 does not support it.
 
         Args:
             type: The type of Flow.
@@ -564,7 +564,7 @@ class _ClientCoreMixin(_ClientMixinBase):
 
         Raises:
             RuntimeError: The connection cannot receive events, for example over HTTP.
-            FerricStoreError: The server does not have it: ferricstore2.
+            FerricStoreError: The server does not support it.
 
         Example:
             ::
@@ -634,9 +634,9 @@ class FlowClient(
     :class:`WorkflowClient` (several states); for ``asyncio`` use
     :class:`AsyncFlowClient`.
 
-    It speaks to two servers. ferricstore2 has Flows only. The FerricStore (Elixir)
-    server has Flows and the key-value commands, such as ``set`` and ``hset``; every
-    command that needs it says so.
+    It works with ferricstore2, which has Flows only. The key-value commands, such as ``set``
+    and ``hset``, are kept for compatibility: ferricstore2 does not support them, and each of
+    them says so.
 
     Example:
         Hand over an e-mail to be sent, and send it somewhere else later:

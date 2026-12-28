@@ -49,8 +49,8 @@ class SyncProtocolSubscriptionMixin:
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
 
         An event is only a hint: claim afterwards. ``FlowClient.subscribe_flow_wake`` is the same.
-        Needs the FerricStore (Elixir) server; with ferricstore2 use ``block_ms`` on a claim, or
-        a push subscription.
+        Kept for compatibility: ferricstore2 does not support it. Use ``block_ms`` on a claim,
+        or a push subscription.
 
         One adapter has one such request: a new call replaces the old one. After a lost
         connection it is made again by itself.
@@ -187,8 +187,8 @@ class AsyncProtocolSubscriptionMixin:
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
 
         An event is only a hint: claim afterwards. ``FlowClient.subscribe_flow_wake`` is the same.
-        Needs the FerricStore (Elixir) server; with ferricstore2 use ``block_ms`` on a claim, or
-        a push subscription.
+        Kept for compatibility: ferricstore2 does not support it. Use ``block_ms`` on a claim,
+        or a push subscription.
 
         One adapter has one such request: a new call replaces the old one. After a lost
         connection it is made again by itself.

@@ -161,7 +161,7 @@ history.
 | `ERR flow is terminal; use FLOW.REWIND` | It has ended. | Leave it, or [`rewind`](history.md#go-back) it. |
 | `CROSSSLOT Flow dependency keys …` | A parent and its children are in different partitions. | Give all of them the parent's partition. |
 | `CROSSSLOT Flow shared value refs …` | A shared value is in another partition than the Flow. | `value_put(..., partition_key=…)` with the Flow's. |
-| `ERR command … is not supported by this server` | It is a deprecated key-value command; `ferricstore2` is workflow-only. | Use Flow commands ([queues](worker.md), [workflows](workflow.md), [named values](data.md)) instead. |
+| `ERR FSNP opcode 0x0102 is not supported by this server`, `ERR command INCR is not supported by this server` | A deprecated key-value call, such as `client.set` or `client.incr`: `ferricstore2` has Flows only. | Use Flow commands ([queues](worker.md), [workflows](workflow.md), [named values](data.md)) instead. |
 | `ERR native unknown flow option …`, `unsupported opcode` | The server is older than this option or call. | Look in the call's comment which version it needs. |
 | `NOAUTH` | You did not sign in. The server asks everybody to as soon as one user has a password. | [Sign in](transports.md#sign-in). |
 | `WRONGPASS` | The name or the password is wrong. | [Sign in](transports.md#sign-in). |

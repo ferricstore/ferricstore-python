@@ -185,7 +185,7 @@ class AsyncPubSubSession:
     It takes a connection of its own at the first subscription, so the client stays
     free for other work. Close it to give that back.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Example:
         Show price changes until none came for a second:
@@ -446,7 +446,7 @@ class AsyncTransactionSession:
     afterwards. When a watched key changed, nothing is done, and the end of the block raises
     ``TransactionAbortedError``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Example:
         Pay for an order only when no one changed it in the meantime:

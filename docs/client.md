@@ -164,7 +164,7 @@ remain in the SDK for backwards compatibility, but `ferricstore2` refuses them:
 
 | Area | Methods |
 | --- | --- |
-| [Key-value data](key-value.md) | A method for each command, such as `kv_set`, `incr`, `hset`, `zadd`, `xadd`, `publish`; `pubsub_session`, `transaction` |
+| [Key-value data](key-value.md), legacy: not on `ferricstore2` | A method for each command, such as `kv_set`, `incr`, `hset`, `zadd`, `xadd`, `publish`; `pubsub_session`, `transaction` |
 | Locks, limits and caches | `cas`, `lock`, `extend_lock`, `unlock`, `ratelimit_add`, `fetch_or_compute`, `fetch_or_compute_result`, `fetch_or_compute_error`, `key_info` |
 | The cluster | `cluster_info`, `cluster_health`, `cluster_status`, `cluster_stats`, `cluster_slots`, `cluster_keyslot`, `cluster_join`, `cluster_leave`, `cluster_failover`, `cluster_features`, `cluster_features_raise` |
 | The store | `ferricstore_config`, `ferricstore_metrics`, `ferricstore_metrics_text`, `ferricstore_hotness`, `ferricstore_blobgc` |

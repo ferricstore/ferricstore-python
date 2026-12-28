@@ -376,7 +376,7 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
     async def supports_flow_push_delivery(self) -> bool:
         """Tell whether the server can send Flows to a subscriber by itself. It connects first.
 
-        ferricstore2 can; a FerricStore server cannot.
+        ferricstore2 can.
 
         Returns:
             ``True`` when ``AsyncFlowClient.open_push_subscription`` works on this server.

@@ -8,7 +8,8 @@ from typing import Any
 from ferricstore.errors import FerricStoreError, InvalidCommandError
 from ferricstore.protocol_common import _map_get
 
-#: The oldest FerricStore server this package works with.
+#: The oldest version of the HELLO answer that this package can work with. ferricstore2
+#: gives a newer one.
 MINIMUM_SERVER_VERSION = "0.11.4"
 #: The largest request a server reads before the connection has signed in, in bytes.
 UNAUTHENTICATED_MAX_FRAME_BYTES = 64 * 1024

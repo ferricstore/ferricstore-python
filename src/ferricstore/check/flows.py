@@ -9,6 +9,7 @@ from ferricstore.check.source import (
     Bound,
     FunctionNode,
     Names,
+    Outside,
     Project,
     Scope,
     SourceFile,
@@ -104,6 +105,19 @@ class Start:
     names_a_partition: bool
 
 
+@dataclass(frozen=True)
+class Begin:
+    """A call that puts a new Flow in a state by itself, whatever the workflow says."""
+
+    workflow: Workflow | None
+    type: str | None
+    states: Names
+    # False when the state is left out, and it is ``queued``.
+    is_named: bool
+    node: ast.expr
+    file: SourceFile
+
+
 @dataclass
 class Flows:
     """Everything the files say about workflows."""
@@ -116,6 +130,9 @@ class Flows:
     # States that Flows are put in by other calls than an outcome or a signal.
     entered: list[Mention] = field(default_factory=list)
     starts: list[Start] = field(default_factory=list)
+    # Workflows without handlers: a program makes one to start Flows with it.
+    starters: list[Workflow] = field(default_factory=list)
+    begins: list[Begin] = field(default_factory=list)
     # The types that a ``ChildSpec`` names.
     child_types: set[str] = field(default_factory=set)
 
@@ -144,7 +161,8 @@ class _Finder:
         for file in self._project.files:
             for call, scope in file.calls:
                 self._other_call(call, scope)
-        self._flows.workflows = [flow for flow in self._by_node.values() if _has_handlers(flow)]
+        for flow in self._by_node.values():
+            (self._flows.workflows if _has_handlers(flow) else self._flows.starters).append(flow)
         return self._flows
 
     # Workflows
@@ -310,8 +328,10 @@ class _Finder:
         flow = self._workflow_of(node, scope)
         if flow is not None or steps > 5:
             return [flow] if flow is not None else []
-        given = self._project.given(node, scope)
-        flows = [flow for each in given for flow in self._workflows_of(*each, steps + 1)]
+        origins = self._project.origins(
+            node, scope, lambda *each: self._workflow_of(*each) is not None
+        )
+        flows = [flow for each in origins for flow in self._workflows_of(*each, steps + 1)]
         return list(dict.fromkeys(flows))
 
     def _only_workflow_of(self, node: ast.expr, scope: Scope) -> Workflow | None:
@@ -417,7 +437,7 @@ class _Finder:
         elif self._project.sdk_name(call.func, scope) == "RetryPolicy":
             self._mention(self._flows.entered, scope, keyword(call, "exhausted_to"), None)
         elif name == "schedule_create":
-            self._schedule(keyword(call, "target"), scope)
+            self._schedule(call, keyword(call, "target"), scope)
         elif "claim" in name or name == "queue":
             states = keyword(call, "state", "states")
             type_ = keyword(call, "type") or (call.args[0] if call.args else None)
@@ -432,10 +452,73 @@ class _Finder:
             in_partition = not is_none(keyword(call, "partition_key"))
             flow = self._only_workflow_of(receiver, scope)
             self._flows.starts.append(Start(flow, started, names_a_state, in_partition))
+            if name in _BEGINS and (flow is None or states is not None):
+                self._begin(call, scope, flow, started, states)
         elif name.startswith(("transition", "step", "advance")):
             self._mention(self._flows.entered, scope, keyword(call, "to_state"), None)
 
-    def _schedule(self, target: ast.expr | None, scope: Scope) -> None:
+    def _begin(
+        self,
+        call: ast.Call,
+        scope: Scope,
+        flow: Workflow | None,
+        type_: str | None,
+        states: ast.expr | None,
+    ) -> None:
+        """Note where ``client.create`` starts a Flow. Without a state that is ``queued``."""
+        named = Names((FIRST_STATE,), sure=not has_open_arguments(call))
+        if states is not None:
+            read = self._project.name_list(states, scope)
+            if read is None:
+                return
+            named = read
+        elif has_open_arguments(call):
+            return
+        if flow is None:
+            receiver = call.func.value if isinstance(call.func, ast.Attribute) else call.func
+            is_client = self._is_a_client(receiver, scope)
+            if type_ is None or is_client is False or not _uses_sdk(scope.file):
+                return
+            named = named._replace(sure=named.sure and is_client is True)
+        is_named = states is not None
+        self._flows.begins.append(Begin(flow, type_, named, is_named, call, scope.file))
+
+    def _is_a_client(self, node: ast.expr, scope: Scope, steps: int = 0) -> bool | None:
+        """Whether an object is a client of this SDK. ``None`` when nobody can tell."""
+        if steps > 5:
+            return None
+        found = self._project.resolve(node, scope)
+        if isinstance(found, Outside):
+            return found.name.startswith("ferricstore.")
+        if found is None and isinstance(node, ast.Attribute) and node.attr in ("client", "flow"):
+            return self._is_a_client(node.value, scope, steps + 1)
+        if found is None:
+            noted = self._project.annotation(node, scope)
+            if noted is not None:
+                return self._is_a_client(*noted, steps + 1)
+            origins = self._project.origins(
+                node, scope, lambda *each: self._project.annotation(*each) is not None
+            )
+            given = {self._is_a_client(*each, steps + 1) for each in origins}
+            return given.pop() if len(given) == 1 else None
+        value, where = found
+        if isinstance(value, ast.Await):
+            return self._is_a_client(value.value, where, steps + 1)
+        if isinstance(value, ast.Call):
+            maker = self._project.resolve(value.func, where)
+            if isinstance(maker, Bound) and isinstance(
+                maker.node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                inner = self._project.inner_scope(maker.node, maker.scope)
+                made = {
+                    self._is_a_client(answer, inner, steps + 1)
+                    for answer in returned_values(maker.node)
+                }
+                return made.pop() if len(made) == 1 else None
+            return self._is_a_client(value.func, where, steps + 1) if maker is not None else None
+        return False if isinstance(value, ast.ClassDef) else None
+
+    def _schedule(self, call: ast.Call, target: ast.expr | None, scope: Scope) -> None:
         """The Flow that a schedule makes each time. Without a state it starts in ``queued``."""
         fields = _written_fields(target)
         if fields is None:
@@ -449,6 +532,9 @@ class _Finder:
         self._flows.entered.append(Mention(type_, named, scope.file))
         in_partition = not is_none(fields.get("partition_key"))
         self._flows.starts.append(Start(None, type_, True, in_partition))
+        if type_ is not None and named is not None:
+            begin = Begin(None, type_, named, state is not None, call, scope.file)
+            self._flows.begins.append(begin)
 
     def _mention(
         self,
@@ -494,6 +580,10 @@ def _written_fields(table: ast.expr | None) -> dict[str, ast.expr] | None:
 
 
 _UNKNOWN = ast.Constant(None)
+# The calls of a client, and of a workflow, that make Flows.
+_BEGINS = frozenset(
+    {"create", "create_many", "enqueue", "enqueue_many", "start", "start_and_claim", "start_flow"}
+)
 
 
 def _policy(call: ast.Call, scope: Scope) -> Bound | None:
@@ -529,6 +619,7 @@ def _uses_sdk(file: SourceFile) -> bool:
 
 __all__ = [
     "FIRST_STATE",
+    "Begin",
     "Flows",
     "Handler",
     "Mention",

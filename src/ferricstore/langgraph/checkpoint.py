@@ -1,6 +1,6 @@
 """Keep LangGraph checkpoints in FerricStore, so a graph goes on after a restart.
 
-Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+Legacy command, kept for compatibility: ferricstore2 does not support it.
 """
 
 from __future__ import annotations
@@ -749,7 +749,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
     a half-finished run is then found again after a restart, and by every process that uses the
     same server. The graph's ``async`` methods work too: they run the saver in a thread.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         client: The client it sends commands with. Closing the client is your part.
@@ -801,7 +801,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
             ValueError: The settings hold no ``thread_id``.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from ferricstore.langgraph import FerricStoreSaver
             >>> saver = FerricStoreSaver(client)
@@ -834,7 +834,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
             The checkpoints. All are read before the first one is given.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import FerricStoreSaver
@@ -879,7 +879,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import FerricStoreSaver
@@ -923,7 +923,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import FerricStoreSaver
@@ -1058,7 +1058,7 @@ class FerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from ferricstore.langgraph import FerricStoreSaver
             >>> FerricStoreSaver(client).delete_thread("chat-42")
@@ -1098,7 +1098,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
     same server. It
     works only with the graph's ``async`` methods, such as ``ainvoke``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         client: The client it sends commands with. Closing the client is your part.
@@ -1244,7 +1244,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
             ValueError: The settings hold no ``thread_id``.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from ferricstore.langgraph import AsyncFerricStoreSaver
             >>> saver = AsyncFerricStoreSaver(client)
@@ -1277,7 +1277,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
             The checkpoints. All are read before the first one is given.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import AsyncFerricStoreSaver
@@ -1326,7 +1326,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import AsyncFerricStoreSaver
@@ -1376,7 +1376,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.checkpoint.base import empty_checkpoint
             >>> from ferricstore.langgraph import AsyncFerricStoreSaver
@@ -1416,7 +1416,7 @@ class AsyncFerricStoreSaver(_FerricStoreSaverBase):
             TimeoutError: Another writer held the thread for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from ferricstore.langgraph import AsyncFerricStoreSaver
             >>> await AsyncFerricStoreSaver(client).adelete_thread("chat-42")

@@ -409,18 +409,51 @@ def test_calls_through_an_effect_are_left_alone(check: Checker, body: str) -> No
     assert charge(check, body, before).codes == []
 
 
-def test_an_effect_used_with_with_does_not_skip_the_call(check: Checker) -> None:
-    """Checked on a real server: the block runs again, whatever the note says.
+def test_an_effect_around_a_block_is_as_good(check: Checker) -> None:
+    """Checked on a real server: the block does not run when the effect has a note."""
+    before = """
+    import requests
 
-    Looking at the note in the block is no advice to give. After an error in the block the note
-    is final, and leaving the block then raises on every later run.
+    def pay(ctx):
+        requests.post("https://bank")
+
+    def again(note):
+        return None
     """
-    body = f'with {_EFFECT}:\n    requests.post("https://bank")'
+    for body in (
+        f'with {_EFFECT}:\n    requests.post("https://bank")',
+        f'with lock, {_EFFECT} as effect:\n    for part in "ab":\n        pay(ctx)',
+        f'effect = {_EFFECT}\nwith effect:\n    requests.post("https://bank")',
+    ):
+        assert charge(check, body, before).codes == [], body
+
+
+def test_an_async_effect_around_a_block_is_as_good(check: Checker) -> None:
+    code = f"""
+    import httpx
+
+    http = httpx.AsyncClient()
+
+    def again(note):
+        return None
+
+    {_ORDERS.strip()}
+
+    @orders.state("charge")
+    async def charge(ctx):
+        async with {_EFFECT}:
+            await http.post("https://bank")
+        return complete()
+    """
+    assert check(textwrap.dedent(code)).codes == []
+
+
+def test_an_effect_says_nothing_about_calls_beside_its_block(check: Checker) -> None:
     before = "import requests\ndef again(note):\n    return None\n"
-    diagnostic = charge(check, body, before).only("FLOW101")
-    assert ".call(" in diagnostic["fix"]
-    assert "with" in diagnostic["why"]
-    assert "reservation" not in diagnostic["fix"]
+    beside = f'with {_EFFECT}:\n    pass\nrequests.post("https://bank")'
+    assert ".call(" in charge(check, beside, before).only("FLOW101")["fix"]
+    other = 'with ctx.budget("tokens", 5):\n    requests.post("https://bank")'
+    assert charge(check, other, before).codes == ["FLOW101"]
 
 
 # The key has to be right for the place
@@ -490,7 +523,7 @@ def test_two_calls_of_a_state_need_two_keys(check: Checker) -> None:
     [
         (', partition_by=["shop"]', 'orders.start("order-1", attributes={"shop": "a"})'),
         ("", 'orders.start("order-1", partition_key="a")'),
-        ("", 'flows.flow.create("order-1", type="order", partition_key="a")'),
+        ("", 'flows.flow.create("order-1", type="order", state="charge", partition_key="a")'),
     ],
 )
 def test_ids_are_unique_only_in_their_partition(check: Checker, made: str, started: str) -> None:

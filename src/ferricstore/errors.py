@@ -265,8 +265,10 @@ class FlowAlreadyExistsError(FerricStoreError):
 class EffectAlreadyReservedError(FerricStoreError):
     """A handler ran again and found that its outside call may already have been made.
 
-    ``ctx.effect(...).call(...)`` raises it instead of calling twice. Ask the other
-    system what happened, or give ``replay=`` a function that returns the first result.
+    ``ctx.effect(...)`` raises it instead of calling twice, from ``call``, a decorated
+    function or ``with``. Look at the ``status`` of the note. ``"confirmed"``: the call was
+    made. ``"failed"``: it raised an error. ``"reserved"``: nobody knows, so ask the other
+    system. ``call`` can also take a ``replay=`` that returns the answer instead of the error.
 
     Args:
         reservation: The effect as the server has it.
@@ -289,18 +291,19 @@ class EffectAlreadyReservedError(FerricStoreError):
 
     def __init__(self, reservation: Any) -> None:
         """Make the error. The SDK does this; the class describes the arguments."""
-        super().__init__(
-            "workflow effect is already reserved; external call was not replayed",
-            raw=reservation,
-        )
+        text = "workflow effect is already reserved; external call was not replayed"
+        key, status = (getattr(reservation, name, None) for name in ("effect_key", "status"))
+        if key and status:
+            text += f' (effect "{key}", status "{status}")'
+        super().__init__(text, raw=reservation)
         self.reservation = reservation
 
 
 class LockHeldError(FerricStoreError):
     """Another owner holds the lock.
 
-    Wait and try again, or leave the work to the owner. Locks need the FerricStore
-    (Elixir) server; ferricstore2 has only Flows.
+    Wait and try again, or leave the work to the owner. Locks are legacy: ferricstore2 does not
+    support them.
 
     Example:
         Let one machine build the nightly report::
@@ -319,8 +322,8 @@ class LockHeldError(FerricStoreError):
 class LockNotOwnedError(FerricStoreError):
     """You do not hold the lock you wanted to release or extend.
 
-    It ran out and may belong to somebody else by now. Stop the work it protected. Locks
-    need the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    It ran out and may belong to somebody else by now. Stop the work it protected. Locks are
+    legacy: ferricstore2 does not support them.
 
     Example:
         Stop when the lock was lost on the way::

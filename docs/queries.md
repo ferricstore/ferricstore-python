@@ -35,6 +35,7 @@ for number, country in enumerate(["DE", "PT", "PT", "FR"], start=1):
         correlation_id="black-friday",
         attributes={"country": country},
     )
+    time.sleep(0.002)  # each in a millisecond of its own, for the order below
 
 [job] = client.claim_flows("order", worker="w1", partition_key="shop-7", limit=1, block_ms=1_000)
 client.fail(
@@ -173,6 +174,9 @@ order-3 queued
 - The keys and texts of a record are `bytes`, and `run_id` comes back as `b"id"`.
 - The list after `RETURN RECORDS` chooses the fields, up to 32. Without it you get the whole
   record, but never the payload.
+- Flows with the same `created_at_ms` come in an order that stays the same, but is not the
+  order in which they were made. A second field, as in
+  `ORDER BY created_at_ms ASC, priority DESC`, decides between them.
 - There is no `OR`, `NOT`, `<` or `LIKE`. For one of several values write `IN (…)`, for a
   time or number `BETWEEN a AND b`.
 

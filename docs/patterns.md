@@ -24,8 +24,7 @@ example that runs.
 | Answer a user in the fewest milliseconds | Push | [Push](push.md) |
 | Find what failed, and run it again | `failures`, and `rewind` | [Queries](queries.md#lists), [history](history.md#go-back) |
 | Try two versions of a step on real work | Copies of a Flow | [History](history.md#try-another-way-with-copies) |
-| Keep the state of an agent | The LangGraph saver, on a FerricStore server | [LangGraph](langgraph.md) |
-| Keep a result that is slow to make | `fetch_or_compute`, on a FerricStore server | [Key-value stores](key-value.md#cache-slow-work) |
+| Run an agent so that it survives a crash | `LangGraphFlow` | [LangGraph](langgraph.md) |
 
 ## Where to put data
 

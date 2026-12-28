@@ -101,7 +101,6 @@ These are for workers that must do many thousand Flows a second. Measure before 
 | `complete_async_depth`, for workflows `apply_async_depth` | Finish so many batches in the background while the next ones run. |
 | `claim_prefetch` | Have so many claims waiting at the server while handlers run. Needs `block_ms`. |
 | `fuse_complete_claim` | End a batch and claim the next in one request. Needs `claim_payload=False` and no `claim_values`, and in sync workers `claim_drain_batches` of 2 or more. |
-| `protocol_wake_hints` | Have the server say when there is work. FerricStore server only. |
 | `claim_connections`, `command_connections` | Connections for claims, and for the rest. |
 | `server_shards`, `producer_loop_thread` | Async only: how partitions are divided, and a thread of its own for new Flows. |
 

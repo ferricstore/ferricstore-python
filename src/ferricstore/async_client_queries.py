@@ -79,8 +79,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             values: Names of the named values to return with it.
             value_max_bytes: Leave out a named value larger than this many bytes;
                 ``value_omitted`` names it and ``value_sizes`` has its size.
-                ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 send every value
-                whole.
+                ferricstore2 up to 0.2.13 sends every value whole.
             payload: ``True`` adds the payload, the result and the error, run through the
                 client's codec. Without it those three are ``None``.
             payload_max_bytes: Leave out a payload, result or error larger than this many
@@ -211,8 +210,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         A search must name one partition (``partition_key = @p``), and ``LIMIT`` goes up to
         100.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create("order-1", type="order", partition_key="shop", state="paid")
@@ -383,8 +381,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             The Flows in the order of their last change, without payloads. An empty list
             when none match.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create("email-1", type="email", partition_key="shop")
@@ -449,8 +446,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         Raises:
             ValueError: There is no attribute and no state fact to search for.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create(
@@ -502,8 +498,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             count: Accepted by the server, but it does not limit the count.
             attributes: Only Flows with these attributes. With ``state="any"`` the type's
                 policy must index them, or the count is 0: see ``attributes``.
-            consistent_projection: ``False`` accepts a count that is a moment old, for a
-                faster answer. ferricstore2 is always up to date.
+            consistent_projection: Changes nothing on ferricstore2, which is always up to date.
 
         Returns:
             A dict; the number is under ``"count"``.
@@ -543,8 +538,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
                 for every state.
             partition_key: Only this partition. Flows created without one when left out.
             count: At most this many attributes, up to 1,000. 100 when left out.
-            consistent_projection: ``True`` waits until the index has taken in every write
-                up to now. ferricstore2 is always up to date.
+            consistent_projection: Changes nothing on ferricstore2, which is always up to date.
 
         Returns:
             A list of ``{"name": ..., "count": ...}``, the most used first.
@@ -590,8 +584,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
                 for every state.
             partition_key: Only this partition. Flows created without one when left out.
             count: At most this many values, up to 1,000. 100 when left out.
-            consistent_projection: ``True`` waits until the index has taken in every write
-                up to now. ferricstore2 is always up to date.
+            consistent_projection: Changes nothing on ferricstore2, which is always up to date.
 
         Returns:
             A list of ``{"value": ..., "count": ...}``, the most used first.
@@ -646,8 +639,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             The Flows in the order in which they ended, without payloads. An ended Flow is
             there until its retention is over, 7 days unless the policy says otherwise.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create("order-1", type="order", partition_key="shop")
@@ -700,8 +692,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         Returns:
             The Flows in the order in which they failed, without payloads or errors.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create("order-1", type="order", partition_key="shop")
@@ -904,10 +895,8 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         Args:
             type: The type of Flow.
             partition_key: Only this partition. Flows created without one when left out.
-            include_cold: ``True`` also counts ended Flows that the FerricStore server keeps
-                on disk only. ferricstore2 always counts all.
-            consistent_projection: ``True`` waits until the index has taken in every write
-                up to now. ferricstore2 is always up to date.
+            include_cold: Changes nothing on ferricstore2, which always counts all.
+            consistent_projection: Changes nothing on ferricstore2, which is always up to date.
 
         Returns:
             A dict with ``bytes`` keys: ``b"queued"``, ``b"running"``, ``b"completed"``,
@@ -951,8 +940,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         Returns:
             The Flows, the longest without a worker first, without payloads.
 
-        On the FerricStore server the index follows a write a moment later, so a Flow you
-        created just now may be missing; ferricstore2 finds it at once.
+        A Flow that you created just now is found at once.
 
         Example:
             >>> await client.create("order-1", type="order", partition_key="shop")
@@ -1063,8 +1051,7 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
         """Read what happened to one Flow: every claim, move, retry and signal.
 
         Use it to answer "why did this order take four hours?", and to find the event to
-        ``rewind`` to. Both servers answer it; the older ``flow_history`` works on
-        FerricStore only.
+        ``rewind`` to. The older ``flow_history`` does not work on ferricstore2.
 
         Args:
             id: The Flow.
@@ -1081,10 +1068,8 @@ class _AsyncClientQueriesMixin(_AsyncClientMixinBase):
             event: Only events of this kind, such as ``"claimed"``, ``"retry"`` or
                 ``"failed"``.
             worker: Only events of this worker.
-            include_cold: ``False`` leaves out the events that the FerricStore server has
-                moved to disk, which can be all of them. ferricstore2 always returns all.
-            consistent_projection: ``False`` accepts a history that is a moment old, for a
-                faster answer. ferricstore2 is always up to date.
+            include_cold: Changes nothing on ferricstore2, which always returns all events.
+            consistent_projection: Changes nothing on ferricstore2, which is always up to date.
             values: ``True`` adds the payload, result and error of each event.
             payload_max_bytes: Leave out a payload, result or error larger than this many
                 bytes. 64 KiB, the most, when left out.

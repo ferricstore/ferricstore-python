@@ -399,8 +399,7 @@ class ProtocolAdapterPool:
         ``execute_batch`` does the same with a list you made yourself.
 
         Args:
-            transaction: Only ``False``. For all or nothing use ``FlowClient.transaction``, on a
-                FerricStore server.
+            transaction: Only ``False``. ferricstore2 has no transactions.
 
         Returns:
             A :class:`ProtocolPipeline`.
@@ -540,9 +539,6 @@ class ProtocolAdapterPool:
         Use it when a command is slower than you expect: the trace tells waiting for the
         connection, sending and waiting for the server apart.
 
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
-
         Args:
             *args: The command's name, then its arguments.
 
@@ -576,9 +572,6 @@ class ProtocolAdapterPool:
         lane_id: int,
     ) -> dict[str, Any]:
         """Send one command on a lane you choose, and learn where its time went.
-
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         A lane is one of the queues that share a connection: the server works through one lane
         in order, and through different lanes at the same time.
@@ -616,9 +609,6 @@ class ProtocolAdapterPool:
         lane_id: int,
     ) -> dict[str, Any]:
         """Send a command the SDK has already read on a lane, and learn where its time went.
-
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         The SDK reads a command once and then uses it several times, for example to route it
         and to send it. In a program ``execute_command`` is enough.
@@ -988,7 +978,7 @@ class ProtocolAdapterPool:
     def submit_mget(self, keys: Sequence[Any]) -> Future[Any]:
         """Read many keys without waiting for the answer.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
         ``FlowClient.mget`` waits and runs the values through the codec.
 
         Args:
@@ -1018,8 +1008,8 @@ class ProtocolAdapterPool:
     def submit_mset_same_value(self, keys: Sequence[Any], value: Any) -> Future[Any]:
         """Write the same value to many keys without waiting for the answer.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
-        The value is sent once, whatever the number of keys. Use it to reset many counters.
+        Legacy command, kept for compatibility: ferricstore2 does not support it. The value is
+        sent once, whatever the number of keys. Use it to reset many counters.
 
         Args:
             keys: The keys. They must be on one shard: give them the same part in braces, such
@@ -1047,8 +1037,8 @@ class ProtocolAdapterPool:
     def submit_mset_payload(self, payload: bytes) -> Future[Any]:
         """Send the bytes of an ``MSET`` that was built before, without waiting.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
-        For programs that send the same bytes often, such as a benchmark.
+        Legacy command, kept for compatibility: ferricstore2 does not support it. For programs
+        that send the same bytes often, such as a benchmark.
 
         Args:
             payload: The body of the command, from ``build_protocol_command``.
@@ -1076,8 +1066,8 @@ class ProtocolAdapterPool:
     def submit_mset_payload_on_lane(self, payload: bytes, lane_id: int) -> Future[Any]:
         """Send the bytes of an ``MSET`` that was built before on a lane you choose.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
-        For programs that send the same bytes often, such as a benchmark.
+        Legacy command, kept for compatibility: ferricstore2 does not support it. For programs
+        that send the same bytes often, such as a benchmark.
 
         Args:
             payload: The body of the command, from ``build_protocol_command``.
@@ -1393,8 +1383,8 @@ class ProtocolAdapterPool:
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
 
         An event is only a hint: claim afterwards. ``FlowClient.subscribe_flow_wake`` is the same.
-        Needs the FerricStore (Elixir) server; with ferricstore2 use ``block_ms`` on a claim, or
-        a push subscription.
+        Kept for compatibility: ferricstore2 does not support it. Use ``block_ms`` on a claim,
+        or a push subscription.
 
         One adapter has one such request: a new call replaces the old one. After a lost
         connection it is made again by itself.

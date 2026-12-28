@@ -1,6 +1,6 @@
 """Keep what an agent should remember across conversations in FerricStore.
 
-Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+Legacy command, kept for compatibility: ferricstore2 does not support it.
 """
 
 from __future__ import annotations
@@ -754,7 +754,7 @@ class FerricStoreStore(_FerricStoreStoreBase):
     There is no search by meaning: ``query`` is ignored. Documents have no expiry: a
     ``ttl`` raises ``NotImplementedError``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         client: The client it sends commands with. Closing the client is your part.
@@ -809,7 +809,7 @@ class FerricStoreStore(_FerricStoreStoreBase):
             TimeoutError: Another writer held one of the documents for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.store.base import GetOp, PutOp
             >>> from ferricstore.langgraph import FerricStoreStore
@@ -866,7 +866,7 @@ class AsyncFerricStoreStore(_FerricStoreStoreBase):
     all work. The plain ones, such as ``get``, do not. There is no search by meaning: ``query`` is
     ignored. Documents have no expiry: a ``ttl`` raises ``NotImplementedError``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         client: The client it sends commands with. Closing the client is your part.
@@ -940,7 +940,7 @@ class AsyncFerricStoreStore(_FerricStoreStoreBase):
             TimeoutError: Another writer held one of the documents for more than 30 seconds.
 
         Example:
-            Needs the FerricStore (Elixir) server:
+            Legacy, not supported by ferricstore2:
 
             >>> from langgraph.store.base import GetOp, PutOp
             >>> from ferricstore.langgraph import AsyncFerricStoreStore

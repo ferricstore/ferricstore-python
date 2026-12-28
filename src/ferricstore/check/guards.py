@@ -162,11 +162,21 @@ class Guards:
         root = _outer_function(parents)
         is_noted = root is not None and self._body(root).keeps_a_note
         return Way(
-            before.by_effect or is_noted,
+            before.by_effect or is_noted or self._is_in_an_effect(parents, scope),
             before.in_step,
             before.in_loop or _is_in_a_loop(node, parents),
             before.once or self.is_once(node, scope),
         )
+
+    def _is_in_an_effect(self, parents: Sequence[ast.AST], scope: Scope) -> bool:
+        """Whether this is in the block of a ``with ctx.effect(...)``."""
+        effects = (
+            self._project.assigned(item.context_expr, scope) or (item.context_expr, scope)
+            for parent in parents
+            if isinstance(parent, (ast.With, ast.AsyncWith))
+            for item in parent.items
+        )
+        return any(makes_an_effect(effect) for effect, _scope in effects)
 
     def statements(self, call: ast.Call, scope: Scope) -> tuple[Statement, ...]:
         """The SQL that a call runs, when its text is in the code."""
@@ -274,16 +284,6 @@ def _is_in_a_loop(node: ast.AST, parents: Sequence[ast.AST]) -> bool:
 def _outer_function(parents: Sequence[ast.AST]) -> _Function | None:
     """The function that all of this is in, when one is made in another."""
     return next((part for part in reversed(parents) if isinstance(part, _Function)), None)
-
-
-def effect_around(node: ast.AST, scope: Scope) -> ast.With | ast.AsyncWith | None:
-    """The ``with ctx.effect(...)`` that a call is in."""
-    for parent in scope.file.around(node):
-        if isinstance(parent, (ast.With, ast.AsyncWith)) and any(
-            makes_an_effect(item.context_expr) for item in parent.items
-        ):
-            return parent
-    return None
 
 
 def makes_an_effect(node: ast.AST) -> bool:

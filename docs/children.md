@@ -183,7 +183,7 @@ In a workflow use `ctx.wait_for_children`. A handler that calls `ctx.flow.spawn_
 and then returns a transition can come too late: fast children may have moved the parent
 on already.
 
-## Example
+## A whole program
 
 There is a program to run in
 [`examples/fanout_workflow.py`](../examples/fanout_workflow.py).

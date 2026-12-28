@@ -6,6 +6,41 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- **Fixed: `with ctx.effect(...)` could make an outside call twice.** Its block ran on each run
+  of the handler, whatever the note of the effect said. A payment in it was made again when
+  the handler failed after it, or when the worker stopped in between. After an error in the
+  block it was made again on every retry, and the Flow still ended as `failed` with "Effect is
+  already terminal". Now the block does not run when the effect has a note, and the `with`
+  raises `EffectAlreadyReservedError`, as `effect.call(...)` without a `replay` does. Every
+  earlier version that has `ctx.effect` has this fault, sync and async.
+  **What to change:** code that read `effect.reservation` in the block must catch the error
+  around the `with` and read `error.reservation`. See
+  [Around a block of code](docs/governance.md#around-a-block-of-code).
+- **Fixed: an effect that was used twice in one run made the call twice**, for example in a
+  loop that tries again after a timeout. The second time asks the server now, so it calls
+  `replay` or raises `EffectAlreadyReservedError`. A function decorated with one effect that
+  you call for several things needs one effect for each.
+- `EffectAlreadyReservedError` says which effect it is about and what its note says.
+- `python -m ferricstore.check` finds a wrong first state in the program that starts the
+  Flows, also when the handlers are in another file: `client.create(..., state="chrage")`,
+  `start(id, state=...)` and a workflow whose `initial_state` has no handler are FLOW002.
+  Before, nothing was said.
+- `python -m ferricstore.check` no longer guesses. A handler that returned what a call gave
+  which it could not follow, such as a function of another package, was shown as
+  "completed", with false warnings about the states after it. That is a `?` under
+  `not checked` now. It also follows more calls: functions and outcomes in a table,
+  `functools.partial`, `asyncio.gather`, and methods of your own objects.
+- `python -m ferricstore.check` ends in a moment on code whose functions all call each other
+  and hand a client on. It seemed to hang there.
+- The guide to [LangGraph](docs/langgraph.md) and its examples use `LangGraphFlow` with a
+  checkpointer of LangGraph, and run on `ferricstore2`. They showed `FerricStoreSaver`,
+  which needs key-value commands that `ferricstore2` does not have.
+- Comments say which commands `ferricstore2` does not support, in place of describing two
+  servers. [Troubleshooting](docs/troubleshooting.md) has the exact texts of "is not
+  supported by this server".
+- The guide to [queries](docs/queries.md) says what decides the order of Flows with the same
+  time, and its example no longer depends on it.
+
 ## 0.22.0 - 2026-12-27
 
 - Added `python -m ferricstore.check PATH...`. It reads your workflows without running

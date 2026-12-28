@@ -200,9 +200,8 @@ class Keys:
             if isinstance(node, ast.Name):
                 table = _together((table, self._set_later(node.id, scope)))
             return table
-        given = self._project.given(node, scope)
         default = self._project.default(node, scope)
-        given += [default] if default is not None else []
+        given = [*self._project.given(node, scope), *([default] if default is not None else [])]
         return _together(self._table(*each) for each in given) if given else _UNKNOWN
 
     def _table_that_is_made(self, call: ast.Call, scope: Scope) -> _Table:

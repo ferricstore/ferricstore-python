@@ -74,8 +74,8 @@ class ValueConfig:
     Attributes:
         value_max_bytes: The most bytes of one value to load. For a larger one
             ``ctx.value`` gives a dict with its ``value_size`` and ``value_omitted`` in
-            place of the value. ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26
-            send a value asked for with ``claim_values`` whole.
+            place of the value. ferricstore2 up to 0.2.13 sends a value asked for with
+            ``claim_values`` whole.
         local_cache: ``True`` keeps a value that ``ctx.value(...)`` read, so that
             reading it again in the same handler sends nothing. It costs memory for
             as long as the handler runs.
@@ -162,8 +162,7 @@ class WorkerConfig:
         claim_payload: Whether to load the payloads. Queues do unless this is
             ``False``.
         value_max_bytes: Leave out a named value larger than this many bytes;
-            ``value_omitted`` names it. ferricstore2 up to 0.2.13 and FerricStore up to
-            0.12.26 send every value whole.
+            ``value_omitted`` names it. ferricstore2 up to 0.2.13 sends every value whole.
         block_ms: How long the server may hold a claim until there is work, in
             milliseconds. ``0`` waits indefinitely at the server, so ``run_once()`` on an idle
             queue blocks until work arrives and ``close()`` can hit its timeout while waiting.
@@ -179,8 +178,8 @@ class WorkerConfig:
             the worker moves on to the next ones.
         claim_prefetch: How many claims to have waiting at the server while handlers
             run. Needs ``block_ms``.
-        protocol_wake_hints: ``True`` lets the server say when there is work.
-            FerricStore server only.
+        protocol_wake_hints: Kept for compatibility: ferricstore2 does not support it. Use
+            ``block_ms`` or a push subscription.
         scan_before_blocking: ``True`` asks each of the worker's own partitions once
             before it waits for all of them.
         complete_async_depth: Finish up to this many batches in the background, while

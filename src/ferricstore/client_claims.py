@@ -154,8 +154,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 with ``get``.
             value_max_bytes: Leave out a named value larger than this many bytes;
                 ``value_omitted`` names it and ``value_sizes`` has its size.
-                ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 send every value
-                whole.
+                ferricstore2 up to 0.2.13 sends every value whole.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
             include_attributes: ``False`` leaves the attributes out, to save bytes.
@@ -299,8 +298,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 with ``get``.
             value_max_bytes: Leave out a named value larger than this many bytes;
                 ``value_omitted`` names it and ``value_sizes`` has its size.
-                ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 send every value
-                whole.
+                ferricstore2 up to 0.2.13 sends every value whole.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
             include_attributes: ``False`` leaves the attributes out, to save bytes.
@@ -714,8 +712,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 with ``get``.
             value_max_bytes: Leave out a named value larger than this many bytes;
                 ``value_omitted`` names it and ``value_sizes`` has its size.
-                ferricstore2 up to 0.2.13 and FerricStore up to 0.12.26 send every value
-                whole.
+                ferricstore2 up to 0.2.13 sends every value whole.
             include_attributes: ``False`` leaves the attributes out, to save bytes.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.

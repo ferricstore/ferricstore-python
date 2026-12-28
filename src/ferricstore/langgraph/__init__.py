@@ -1,4 +1,7 @@
-"""LangGraph checkpoint persistence and cross-thread memory backed by FerricStore.
+"""Run a LangGraph graph as a step of a workflow, with :class:`LangGraphFlow`.
+
+The checkpointers and stores in this module are legacy: they need key-value commands, which
+ferricstore2 does not support. Give the graph a checkpointer of LangGraph.
 
 Install the optional dependency before importing this module::
 

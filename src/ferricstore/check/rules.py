@@ -8,11 +8,20 @@ import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 
-from ferricstore.check.flows import FIRST_STATE, Flows, Mention, Start, Workflow
+from ferricstore.check.flows import FIRST_STATE, Begin, Flows, Mention, Start, Workflow
 from ferricstore.check.guards import Guards
 from ferricstore.check.handlers import Edge, Place, Reading, read_handlers
 from ferricstore.check.repeats import Repeats, WorkflowFacts
-from ferricstore.check.source import Bound, Project, SourceFile, Unread, has_a_time, keyword
+from ferricstore.check.source import (
+    Bound,
+    Names,
+    Project,
+    SourceFile,
+    Unread,
+    has_a_time,
+    keyword,
+    root_name,
+)
 
 ERROR = "error"
 WARNING = "warning"
@@ -249,6 +258,17 @@ class _Rules:
         self._signals = [
             signal for signal in flows.signals if signal.workflow in (None, flow, *self._mates)
         ]
+        self._starters = [
+            starter
+            for starter in flows.starters
+            if flow.type is not None and starter.type == flow.type and starter.is_made_here
+        ]
+        self._begins = [
+            begin
+            for begin in flows.begins
+            if (begin.workflow is None and flow.type is not None and begin.type == flow.type)
+            or begin.workflow in (flow, *self._mates, *self._starters)
+        ]
         self._edges = self._all_edges()
         self._external = set(external) | self._marked_external()
         self._first_missing = False
@@ -324,10 +344,13 @@ class _Rules:
             for edge in self._edges
             if any(_EXTERNAL.match(text) for text in comments_at(edge.file, edge.node))
         }
-        if self._flow.first and any(
-            _EXTERNAL.match(text) for text in comments_at(self._flow.file, self._flow.node)
-        ):
-            marked.update(self._flow.first.values)
+        starts = [
+            *((each.first, each.file, each.node) for each in (self._flow, *self._starters)),
+            *((each.states, each.file, each.node) for each in self._begins),
+        ]
+        for states, file, node in starts:
+            if states and any(_EXTERNAL.match(text) for text in comments_at(file, node)):
+                marked.update(states.values)
         return marked
 
     def _known(self, state: str) -> _Known:
@@ -389,7 +412,7 @@ class _Rules:
             if is_any or mention.type == self._flow.type:
                 yield mention
 
-    def _is_all_read(self, state: str, edges: Sequence[Edge] = ()) -> bool:
+    def _is_all_read(self, state: str, nodes: Sequence[ast.AST] = ()) -> bool:
         """Whether a handler or a signal for a state that is not found is really not there."""
         if not (self._flow.complete and all(mate.complete for mate in self._mates)):
             return False
@@ -409,13 +432,13 @@ class _Rules:
             if not (flow.is_made_here or flow.handlers)
         ]
         # Code elsewhere that takes any state is about this one only when something names it.
-        is_named = bool(doubts) and self._is_named_elsewhere(state, edges)
+        is_named = bool(doubts) and self._is_named_elsewhere(state, nodes)
         return not any(
             is_named or is_about_this or file is self._flow.file for file, is_about_this in doubts
         )
 
-    def _is_named_elsewhere(self, state: str, edges: Sequence[Edge]) -> bool:
-        here = {id(node) for edge in edges for node in ast.walk(edge.node)}
+    def _is_named_elsewhere(self, state: str, places: Sequence[ast.AST]) -> bool:
+        here = {id(node) for place in places for node in ast.walk(place)}
         here |= {id(node) for node in ast.walk(self._flow.node)}
         return any(id(node) not in here for node in self._project.mentions(state))
 
@@ -469,7 +492,9 @@ class _Rules:
         )
 
     def _missing(self, target: str, edge: Edge, edges: Sequence[Edge]) -> None:
-        sure = self._is_all_read(target, edges) and any(edge.sure for edge in edges)
+        sure = self._is_all_read(target, [edge.node for edge in edges]) and any(
+            edge.sure for edge in edges
+        )
         lines = sorted({_line(other.node) for other in edges if other.file is edge.file})[1:]
         also = f" (also on line {', '.join(map(str, lines))})" if lines else ""
         why = "no worker takes a Flow in this state, so it stays there"
@@ -505,28 +530,99 @@ class _Rules:
         )
 
     def _first_state(self) -> None:
-        flow = self._flow
-        if flow.first is None or not flow.handlers or not flow.is_made_here:
+        if not self._handled:
             return
-        missing = [state for state in flow.first.values if self._needs_handler(state)]
-        if not missing or self._every_start_names_its_state():
-            return
-        self._first_missing = True
-        first = missing[0]
+        told = set()
+        for flow in (self._flow, *self._mates, *self._starters):
+            first = self._missing_first(flow)
+            if first is None:
+                continue
+            if flow.handlers:
+                told.add(first)
+            if flow not in self._mates:
+                self._first_missing = True
+                self._wrong_first(flow, first)
+        for begin in self._begins:
+            missing = [state for state in begin.states.values if self._needs_handler(state)]
+            if missing and (begin.is_named or not (FIRST_STATE in told or self._is_own(begin))):
+                self._first_missing = True
+                self._wrong_begin(begin, missing[0])
+
+    def _is_own(self, begin: Begin) -> bool:
+        """Whether it is ``ctx.flow.create`` in a handler, which knows the first state."""
+        return any(
+            made.node is begin.node and root_name(made.node.func) == made.context
+            for reading in self._readings
+            for made in reading.calls.values()
+            if isinstance(made.node, ast.Call)
+        )
+
+    def _missing_first(self, flow: Workflow) -> str | None:
+        """The state without a handler that Flows of a workflow start in, if there is one."""
+        if flow.first is None or not flow.is_made_here or not self._uses_first(flow):
+            return None
+        return next((state for state in flow.first.values if self._needs_handler(state)), None)
+
+    def _uses_first(self, flow: Workflow) -> bool:
+        """Whether a Flow may start in the first state of a workflow.
+
+        It does not when each start names a state: ``orders.start("order-1", state="charge")``.
+        """
+        starts = self._starts()
+        own = [start.names_a_state for start in starts if start.workflow is flow]
+        if flow in self._starters:
+            return not all(own) if own else flow.first_is_given
+        mine = [
+            start.names_a_state for start in starts if start.workflow in (None, flow, *self._mates)
+        ]
+        if not mine and starts:
+            return False  # Another program starts them.
+        return not (mine and all(mine))
+
+    def _wrong_first(self, flow: Workflow, first: str) -> None:
         message = f'Flows start in "{first}", which has no handler'
         if not flow.first_is_given:
             message = f'no initial_state is given, so Flows start in "{first}", with no handler'
         self._add(
             "FLOW002",
-            ERROR if flow.first.sure and self._is_all_read(first) else WARNING,
+            ERROR if self._is_sure(flow.first, first, flow.node) else WARNING,
             (flow.file, flow.node),
             first,
             message,
             "no worker takes a new Flow, so nothing happens",
             self._advice(first)
             if flow.first_is_given
-            else f'set initial_state to the first state, such as "{next(iter(flow.handlers))}"',
+            else f'set initial_state to the first state, such as "{self._first_handler()}"',
         )
+
+    def _wrong_begin(self, begin: Begin, state: str) -> None:
+        self._add(
+            "FLOW002",
+            ERROR if self._is_sure(begin.states, state, begin.node) else WARNING,
+            (begin.file, begin.node),
+            state,
+            f'this starts a Flow of type "{self._flow.type or self._flow.name}" in "{state}", '
+            "which has no handler",
+            "no worker takes it, so nothing happens",
+            self._advice(state)
+            if begin.is_named
+            else f'name the state, state="{self._begin()}", or use start() of the workflow, which '
+            "knows the first one",
+        )
+
+    def _is_sure(self, names: Names | None, state: str, node: ast.AST) -> bool:
+        return names is not None and names.sure and self._is_all_read(state, nodes=[node])
+
+    def _begin(self) -> str:
+        """The state with a handler that Flows start in, as far as anybody can tell."""
+        for flow in (*self._starters, self._flow):
+            for state in flow.first.values if flow.first else ():
+                if state in self._handled:
+                    return state
+        return self._first_handler()
+
+    def _first_handler(self) -> str:
+        return next(state for flow in (self._flow, *self._mates) for state in flow.handlers)
 
     def _first_state_of_children(self) -> None:
         flow = self._flow
@@ -550,18 +646,13 @@ class _Rules:
             "Flows of this type are also started in another way, a function may handle both states",
         )
 
-    def _every_start_names_its_state(self) -> bool:
-        """Whether no Flow uses the first state: ``orders.start("order-1", state="charge")``."""
-        starts = [start.names_a_state for start in self._starts()]
-        return any(starts) and all(starts)
-
     def _starts(self) -> list[Start]:
-        """The calls that start Flows of this workflow."""
+        """The calls that start Flows of this type."""
         type_ = self._flow.type
         return [
             start
             for start in self._flows.starts
-            if start.workflow is self._flow
+            if start.workflow in (self._flow, *self._starters)
             or (start.workflow is None and type_ is not None and start.type == type_)
         ]
 
@@ -615,7 +706,13 @@ class _Rules:
         flow = self._flow
         if flow.first is None or not flow.complete or self._first_missing:
             return None
-        entries = set(flow.first.values)
+        entries: set[str] = set()
+        for each in (flow, *self._starters):
+            if each.first is None:
+                return None
+            # A worker may leave out where Flows start: another program starts them.
+            uses = self._uses_first(each)
+            entries |= {s for s in each.first.values if uses or not self._needs_handler(s)}
         sources = {*self._handled, *(edge.target for edge in self._edges), *entries}
         for mention in self._about_type(self._flows.entered):
             if mention.states is None:
@@ -677,9 +774,7 @@ class _Rules:
                 (handler.file, handler.node),
                 state,
                 f'no Flow comes to "{state}"',
-                f'nothing leads there from "{"".join(self._flow.first.values[:1])}"'
-                if self._flow.first
-                else "nothing leads there",
+                f'nothing leads there from "{self._begin()}"',
                 "go to it from another state, or remove it when no Flow is in it any more",
             )
 
