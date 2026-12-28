@@ -1,6 +1,6 @@
 """Key-value, data-structure, pub/sub and transaction commands of ``FlowClient``.
 
-Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+Legacy command, kept for compatibility: ferricstore2 does not support it.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 class DataCommandsMixin:
     """Key-value and data-structure commands, as methods of ``FlowClient``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Use these for state that is not a unit of work: caches, counters, sessions,
     leaderboards, feature flags. Use Flows for work that must be finished.
@@ -2979,8 +2979,7 @@ class DataCommandsMixin:
         Args:
             streams: Each stream and the last id you have seen; ``"0"`` reads from the
                 start. To begin at the newest entry use the ``last-generated-id`` of
-                ``xinfo``. ``"$"`` means the same, but FerricStore up to 0.12.26 does not wake a
-                reader that waits with it.
+                ``xinfo``. ``"$"`` means the same.
             count: The most entries to return per stream.
             block_ms: How long to wait when there is nothing new; ``0`` waits without
                 end. Left out, the call answers at once. Any other number must be lower

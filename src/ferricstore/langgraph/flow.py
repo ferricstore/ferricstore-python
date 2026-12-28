@@ -437,8 +437,8 @@ class LangGraphFlow(_LangGraphFlowBase):
 
     Use it when an agent's run must survive a crash of the worker, be retried by the server, or
     wait hours for a person. The graph should have a checkpointer that keeps its data outside
-    the process, such as ``FerricStoreSaver``: then the next attempt goes on where the last one
-    stopped.
+    the process, such as LangGraph's ``PostgresSaver``: then the next attempt goes on where the
+    last one stopped.
 
     By default the Flow's payload is the graph's input, and the graph's last value becomes the
     Flow's result. A graph that runs in ``async`` handlers needs ``AsyncLangGraphFlow``.
@@ -765,8 +765,8 @@ class AsyncLangGraphFlow(_LangGraphFlowBase):
 
     Use it when an agent's run must survive a crash of the worker, be retried by the server, or
     wait hours for a person. The graph should have a checkpointer that keeps its data outside
-    the process, such as ``AsyncFerricStoreSaver``: then the next attempt goes on where the last one
-    stopped.
+    the process, such as LangGraph's ``AsyncPostgresSaver``: then the next attempt goes on where
+    the last one stopped.
 
     By default the Flow's payload is the graph's input, and the graph's last value becomes the
     Flow's result. The callables given to it may be plain functions or ``async`` ones.

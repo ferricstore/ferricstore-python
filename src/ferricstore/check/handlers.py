@@ -13,6 +13,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple, TypeVar
 
+from ferricstore.check.callees import Callee, Callees
 from ferricstore.check.flows import Handler, Workflow
 from ferricstore.check.guards import STRAIGHT, Guards, Way, makes_an_effect
 from ferricstore.check.source import (
@@ -59,7 +60,10 @@ _PARKED = "\0parked"
 _SOMEWHERE = "\0somewhere"
 _MAX_DEPTH = 25
 # What holds outcomes and gives them back: ``{"paid": transition("ship")}[answer]``.
-_CONTAINERS = (ast.Dict, ast.List, ast.Set, ast.Starred, ast.Subscript, ast.Tuple)
+_CONTAINERS = (ast.Dict, ast.List, ast.Set, ast.Starred, ast.Tuple)
+# An outcome that code got which cannot be read, and one that such code may give.
+_UNREAD = "unread"
+_UNKNOWN = "unknown"
 _Item = TypeVar("_Item")
 
 
@@ -250,12 +254,14 @@ class _Reader:
         self._handler = handler
         self._reading = reading
         self._guards = guards
+        self._callees = Callees(project)
         self._active: list[_Call] = []
         # The active functions that something in them comes back to.
         self._comes_back: set[_Call] = set()
         # The functions without an end that wait for one of those.
         self._open: list[_Key] = []
         self._known: dict[_Key, _Returns] = {}
+        self._made_at: dict[object, _Values] = {}
 
     def read(self, function: FunctionNode) -> None:
         """Follow the handler, whose function this is."""
@@ -274,7 +280,7 @@ class _Reader:
     def _outcome(self, state: str, outcome: Outcome) -> None:
         if outcome.node is None or outcome.file is None:
             self._reading.ends.setdefault(state, set()).add(outcome.kind)
-        elif outcome.kind == "unread":
+        elif outcome.kind in (_UNREAD, _UNKNOWN):
             _add(self._reading.unread, Place(state, outcome.node, outcome.file))
         elif outcome.kind != "transition":
             self._reading.ends.setdefault(state, set()).add(outcome.kind)
@@ -353,7 +359,7 @@ class _Reader:
 
         The place to tell is the handler, so that it is no new way each time.
         """
-        unread = Outcome("unread", self._handler.node, self._handler.file)
+        unread = Outcome(_UNREAD, self._handler.node, self._handler.file)
         return [(_Point(start.states), frozenset({unread}))]
 
     def _settled(self, key: _Key, returns: _Returns, file: SourceFile) -> _Returns:
@@ -371,7 +377,7 @@ class _Reader:
         self._open.clear()
         if not returns and is_around:
             # No code runs in a circle for ever: another function, in no file here, is what runs.
-            unread = Outcome("unread", key.call.function, file)
+            unread = Outcome(_UNREAD, key.call.function, file)
             return [(_Point(key.call.states), frozenset({unread}))]
         return returns
 
@@ -457,17 +463,56 @@ class _Reader:
             point, values = self._value(value, point, frame)
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                if isinstance(target, ast.Name):
-                    point = point.with_value(target.id, values)
+                point = self._given_to(target, value, values, point, frame)
             return point
         return self._parts(node, point, frame)
+
+    def _given_to(
+        self, target: ast.expr, value: ast.expr, values: _Values, point: _Point, frame: _Frame
+    ) -> _Point:
+        """What each name gets in ``next_, order = decide(ctx.payload), ctx.payload``."""
+        if isinstance(target, ast.Name):
+            return point.with_value(target.id, values)
+        if not isinstance(target, (ast.List, ast.Tuple)):
+            return point
+        parts = self._listed(value, frame)
+        if parts is not None and len(parts) == len(target.elts):
+            for name, part in zip(target.elts, parts, strict=True):
+                held = self._value(part, point, frame)[1]
+                point = self._given_to(name, part, held, point, frame)
+            return point
+        return self._part_of(target, value, values, point, frame)
+
+    def _part_of(
+        self, target: ast.expr, value: ast.expr, values: _Values, point: _Point, frame: _Frame
+    ) -> _Point:
+        """The same when nobody can tell which part of an answer it is."""
+        part = Outcome(_UNKNOWN, value, frame.scope.file)
+        held = frozenset({part}) if values - _PLAIN else _PLAIN
+        for name in ast.walk(target):
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                point = point.with_value(name.id, held)
+        return point
+
+    def _listed(self, node: ast.expr, frame: _Frame) -> list[ast.expr] | None:
+        """What is in a list, also in ``await asyncio.gather(charge(order), load(order))``."""
+        node = node.value if isinstance(node, ast.Await) else node
+        parts = node.elts if isinstance(node, (ast.List, ast.Tuple)) else None
+        if isinstance(node, ast.Call):
+            maker = self._project.resolve(node.func, frame.scope)
+            is_all = isinstance(maker, Outside) and maker.name == "asyncio.gather"
+            parts = node.args if is_all else None
+        is_whole = parts is not None and not any(isinstance(part, ast.Starred) for part in parts)
+        return parts if is_whole else None
 
     def _loop(
         self, node: ast.For | ast.AsyncFor | ast.While, point: _Point, frame: _Frame
     ) -> _Point | None:
         head = node.test if isinstance(node, ast.While) else node.iter
         endless = isinstance(node, ast.While) and _is_true(node.test)
-        point = self._value(head, point, frame)[0]
+        point, values = self._value(head, point, frame)
+        if not isinstance(node, ast.While):
+            point = self._part_of(node.target, node.iter, values, point, frame)
         while True:
             loop = _Loop()
             frame.loops.append(loop)
@@ -482,6 +527,7 @@ class _Reader:
 
     def _try(self, node: ast.stmt, point: _Point, frame: _Frame) -> _Point | None:
         body: list[_Point] = [point]
+        before = len(frame.returns)
         frame.tries.append(body)
         end = self._block(getattr(node, "body", []), point, frame)
         frame.tries.pop()
@@ -494,7 +540,11 @@ class _Reader:
         after = _join(ends)
         if not last:
             return after
+        made = len(frame.returns)
         finished = self._block(last, after or anywhere, frame)
+        if finished is None:
+            # A ``return`` in ``finally`` counts, and not the ones before it.
+            del frame.returns[before:made]
         return finished if after is not None else None
 
     # Expressions
@@ -555,8 +605,17 @@ class _Reader:
             for part in ast.iter_child_nodes(node):
                 if isinstance(part, ast.expr):
                     point, values = self._value(part, point, frame)
-                    held |= values - _PLAIN
+                    held |= _outcomes_in(values)
             return [(point, held or _PLAIN)]
+        if isinstance(node, ast.Subscript):
+            point, held = self._value(node.value, point, frame)
+            point, values = self._value(node.slice, point, frame)
+            held = self._entries(node, frame) or held
+            return [(point, (held | _outcomes_in(values)) - _PLAIN or _PLAIN)]
+        if isinstance(node, ast.Attribute):
+            point, values = self._value(node.value, point, frame)
+            unclear = frozenset(value for value in values if value.kind in (_UNREAD, _UNKNOWN))
+            return [(point, self._made_before(node, frame.scope) or unclear or _PLAIN)]
         return [(self._parts(node, point, frame), _PLAIN)]
 
     def _either(self, node: ast.BoolOp, point: _Point, frame: _Frame) -> _Returns:
@@ -572,23 +631,70 @@ class _Reader:
             going = []
             for end, values in ways:
                 made = frozenset(value for value in values if _is_made(value))
-                stays, goes_on = (made, values - made) if is_or else (values - made, values)
+                unknown = frozenset(v for v in values if v.kind in (_UNREAD, _UNKNOWN))
+                stays, goes_on = made | unknown, values - made
+                if not is_or:
+                    # What counts as false is a value.
+                    stays, goes_on = _PLAIN if values - made else frozenset(), values
                 if stays:
                     done.append((end, stays))
-                if goes_on and end not in going:
+                may_be_none = is_or and self._may_be_none(part, frame.scope)
+                if (goes_on or may_be_none) and end not in going:
                     going.append(end)
         return done
+
+    def _may_be_none(self, node: ast.expr, scope: Scope) -> bool:
+        """Whether this is ``NEXT.get(kind)``, or a name for it: the table may not have it."""
+        assigned = self._project.assigned(node, scope)
+        value, where = assigned or (node, scope)
+        return (
+            isinstance(value, ast.Call)
+            and len(value.args) == 1
+            and self._project.entries(value, where) is not None
+        )
 
     def _variable(self, node: ast.Name, point: _Point, frame: _Frame) -> _Values:
         for name, values in point.values:
             if name == node.id:
                 return values
-        found = self._project.resolve(node, frame.scope)
-        if not isinstance(found, Bound) or not isinstance(found.node, (ast.Call, *_CONTAINERS)):
-            return _PLAIN
-        parts = [found.node] if isinstance(found.node, ast.Call) else ast.walk(found.node)
-        made = (self._made(part, found.scope) for part in parts if isinstance(part, ast.Call))
-        return frozenset(outcome for outcome in made if outcome is not None) or _PLAIN
+        return self._made_before(node, frame.scope) or _PLAIN
+
+    def _made_before(self, node: ast.expr, scope: Scope) -> _Values:
+        """The outcomes in code that runs before the handler: ``DONE = complete()``.
+
+        Each question is asked once. In a circle the answer is none, so that the others decide.
+        """
+        key = self._project.identity(node, scope)
+        if key not in self._made_at:
+            self._made_at[key] = frozenset()
+            self._made_at[key] = self._read_made(node, scope)
+        return self._made_at[key]
+
+    def _read_made(self, node: ast.expr, scope: Scope) -> _Values:
+        found = self._project.resolve(node, scope)
+        if found is None:
+            origins = self._project.origins(node, scope)
+            return frozenset().union(*(self._made_before(*each) for each in origins))
+        if isinstance(found, Outside):
+            is_known = self._callees.is_known(found)
+            return frozenset() if is_known else frozenset({Outcome(_UNKNOWN, node, scope.file)})
+        value, where = found
+        if isinstance(value, ast.Call):
+            made = self._made(value, where)
+            if made is None and self._callees.is_plain(value, where, ()):
+                return frozenset()
+            return frozenset({made or Outcome(_UNKNOWN, value, where.file)})
+        if not isinstance(value, _CONTAINERS):
+            return frozenset()
+        parts = [part for part in ast.iter_child_nodes(value) if isinstance(part, ast.expr)]
+        inside = (self._made_before(part, where) for part in parts)
+        return frozenset(outcome for held in inside for outcome in _outcomes_in(held))
+
+    def _entries(self, node: ast.Subscript | ast.Call, frame: _Frame) -> _Values:
+        """What ``NEXT[kind]`` and ``NEXT.get(kind, SHIP)`` give, when the table is written out."""
+        found = self._project.entries(node, frame.scope) or []
+        values = [self._made_before(value, scope) or _PLAIN for value, scope in found]
+        return frozenset(value for held in values for value in held)
 
     def _parts(self, node: ast.AST, point: _Point, frame: _Frame) -> _Point:
         """Follow the calls in a node, whatever it is."""
@@ -611,7 +717,7 @@ class _Reader:
         given: list[Outcome] = []
         for part in parts:
             point, values = self._value(part, point, frame)
-            given += values - _PLAIN
+            given += _outcomes_in(values)
         return point, given
 
     def _call(
@@ -624,18 +730,52 @@ class _Reader:
         outcome = self._made(call, frame.scope, frame)
         if outcome is not None:
             return [(point, frozenset({outcome}))]
+        entries = self._entries(call, frame)
+        if entries:
+            return [(point, entries)]
         if given:
             return self._call_with_outcomes(call, point, frame, given)
         if frame.context is not None and root_name(call.func) == frame.context:
             return [(self._context_call(call, point, frame), _PLAIN)]
-        followed = self._own_function(call, point, frame)
+        callees = self._callees.of(call.func, frame.scope)
+        followed = self._own_function(call, point, frame) if callees is None else None
         if followed is not None:
             return followed
+        if callees:
+            return [way for callee in callees for way in self._callee(callee, call, point, frame)]
         if _passes(call, frame.context) and not self._is_known_to_be_harmless(call, frame):
             # It may return an outcome, or move the Flow.
             self._reading.by_hand |= point.states
-            return [(point, frozenset({Outcome("unread", call, frame.scope.file)}))]
-        return [(point, _PLAIN)]
+            return [(point, frozenset({Outcome(_UNREAD, node, frame.scope.file)}))]
+        contexts = {*self._reading.contexts.values(), frame.context} - {None}
+        if self._callees.is_plain(call, frame.scope, {name for name in contexts if name}):
+            return [(point, _PLAIN)]
+        return [(point, frozenset({Outcome(_UNKNOWN, node, frame.scope.file)}))]
+
+    def _callee(self, callee: Callee, call: ast.Call, point: _Point, frame: _Frame) -> _Returns:
+        """Follow one of the functions that a call may be for."""
+        args, keywords = [*callee.args, *call.args], [*callee.keywords, *call.keywords]
+        made = ast.copy_location(ast.Call(callee.node, args, keywords), call)
+        kind = _outcome_kind(self._project, made, callee.scope)
+        if kind is not None:
+            targets = None
+            if kind == "transition":
+                target = args[0] if args else keyword(made, "to_state")
+                is_whole = not call.args and not call.keywords
+                targets = (
+                    self._project.names(target, callee.scope)
+                    if is_whole
+                    else self._names(target, frame)
+                )
+            waits = has_open_arguments(made) or has_a_time(made)
+            outcome = Outcome(kind, call, frame.scope.file, targets, waits)
+            return [(point, frozenset({outcome}))]
+        own = self._project.function(made, callee.scope)
+        if own is not None:
+            return self._follow(own, made, point, frame, written=call)
+        if _passes(call, frame.context):
+            self._reading.by_hand |= point.states
+        return [(point, frozenset({Outcome(_UNREAD, call, frame.scope.file)}))]
 
     def _note(self, call: ast.Call, node: ast.expr, point: _Point, frame: _Frame) -> None:
         made = CallMade(call, node, frame.scope, frame.context, frame.way, set())
@@ -658,7 +798,7 @@ class _Reader:
         self, call: ast.Call, point: _Point, frame: _Frame, given: Sequence[Outcome]
     ) -> _Returns:
         """``audit(transition("ship"))``: it may give the outcome back, or keep it."""
-        unread = Outcome("unread", call, frame.scope.file)
+        unread = Outcome(_UNREAD, call, frame.scope.file)
         made = [outcome.node for outcome in given if _is_made(outcome)]
         if any(node is part for node in made for part in ast.walk(call)):
             for state in sorted(point.states - {_PARKED, _SOMEWHERE}):
@@ -697,8 +837,17 @@ class _Reader:
     def _own_function(self, call: ast.Call, point: _Point, frame: _Frame) -> _Returns | None:
         """Follow a function that is among the files. ``None`` when it is not."""
         found = self._own(call, frame)
-        if found is None:
-            return None
+        return None if found is None else self._follow(found, call, point, frame)
+
+    def _follow(
+        self,
+        found: tuple[FunctionNode, Scope],
+        call: ast.Call,
+        point: _Point,
+        frame: _Frame,
+        written: ast.Call | None = None,
+    ) -> _Returns:
+        """Follow a function for a call, which is ``written`` in another way in the code."""
         function, scope = found
         given = arguments(call, function, gets_self(function, scope))
         # A function in the handler sees the handler's own ``ctx``.
@@ -715,7 +864,7 @@ class _Reader:
             for decorator in getattr(function, "decorator_list", ())
         ):
             self._reading.raises |= point.states  # Its decorator may leave the outcome out.
-        way = self._guards.way(call, frame.scope, frame.way)
+        way = self._guards.way(written or call, frame.scope, frame.way)
         if any(makes_an_effect(node) for node in getattr(function, "decorator_list", ())):
             way = way._replace(by_effect=True)
         ways = self._function(function, scope, context, point, told, way)
@@ -831,7 +980,12 @@ def _position(outcome: Outcome) -> tuple[int, int, str]:
 
 def _is_made(outcome: Outcome) -> bool:
     """Whether ``transition``, ``complete`` or another one made this, and not a plain value."""
-    return outcome.node is not None and outcome.kind != "unread"
+    return outcome.node is not None and outcome.kind not in (_UNREAD, _UNKNOWN)
+
+
+def _outcomes_in(values: _Values) -> _Values:
+    """The outcomes among some values. What may be one, or not, is taken for a value."""
+    return frozenset(value for value in values if value.kind != _UNKNOWN) - _PLAIN
 
 
 def _is_true(node: ast.expr) -> bool:

@@ -6,6 +6,26 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- `python -m ferricstore.check` finds a wrong first state in the program that starts the
+  Flows, also when the handlers are in another file: `client.create(..., state="chrage")`,
+  `start(id, state=...)` and a workflow whose `initial_state` has no handler are FLOW002.
+  Before, nothing was said.
+- `python -m ferricstore.check` no longer guesses. A handler that returned what a call gave
+  which it could not follow, such as a function of another package, was shown as
+  "completed", with false warnings about the states after it. That is a `?` under
+  `not checked` now. It also follows more calls: functions and outcomes in a table,
+  `functools.partial`, `asyncio.gather`, and methods of your own objects.
+- `python -m ferricstore.check` ends in a moment on code whose functions all call each other
+  and hand a client on. It seemed to hang there.
+- The guide to [LangGraph](docs/langgraph.md) and its examples use `LangGraphFlow` with a
+  checkpointer of LangGraph, and run on `ferricstore2`. They showed `FerricStoreSaver`,
+  which needs key-value commands that `ferricstore2` does not have.
+- Comments say which commands `ferricstore2` does not support, in place of describing two
+  servers. [Troubleshooting](docs/troubleshooting.md) has the exact texts of "is not
+  supported by this server".
+- The guide to [queries](docs/queries.md) says what decides the order of Flows with the same
+  time, and its example no longer depends on it.
+
 ## 0.22.0 - 2026-12-27
 
 - Added `python -m ferricstore.check PATH...`. It reads your workflows without running

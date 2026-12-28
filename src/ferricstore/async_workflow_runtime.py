@@ -231,8 +231,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads.
             value_max_bytes: Leave out a named value larger than this many bytes;
-                ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up
-                to 0.2.13 and FerricStore up to 0.12.26 send every value whole.
+                ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up to
+                0.2.13 sends every value whole.
 
         Raises:
             ValueError: ``initial_state`` is not one of ``states``, both names of a pair were
@@ -967,8 +967,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         finished answers are stored and the other Flows released, so that another worker
         takes them right away instead of after the lease.
 
-        Releasing needs ferricstore2 0.2.11 or newer. The FerricStore server refuses it, and
-        there the Flows come back when their lease runs out.
+        Releasing needs ferricstore2 0.2.11 or newer.
 
         Args:
             timeout: How long running handlers may take, in seconds. ``None`` waits for them

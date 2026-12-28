@@ -9,7 +9,7 @@ import re
 import sys
 import tokenize
 import warnings
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import takewhile
@@ -40,6 +40,9 @@ class Parameter(NamedTuple):
 
 class Unreadable(NamedTuple):
     """A name with a value that only running the code would tell."""
+
+    # The list that a loop takes it from.
+    item_of: ast.expr | None = None
 
 
 Value = ast.expr | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
@@ -219,6 +222,8 @@ class _Binder:
         elif isinstance(node, ast.withitem):
             if node.optional_vars is not None:
                 self._target(node.optional_vars, node.context_expr, scope)
+        elif isinstance(node, (ast.For, ast.AsyncFor)) and isinstance(node.target, ast.Name):
+            scope.bind(node.target.id, node.target.lineno, Unreadable(node.iter))
         elif isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor)):
             self._target(node.target, None, scope)
         elif isinstance(node, ast.ExceptHandler) and node.name:
@@ -380,6 +385,7 @@ class Project:
         # that names which lead in a circle come to an end.
         self._imports: dict[tuple[Imported, Path], Found | None] = {}
         self._names: dict[ast.expr, Names | None] = {}
+        self._given: dict[tuple[FunctionNode, str], list[tuple[ast.expr, Scope]]] = {}
 
     @classmethod
     def read(cls, paths: Sequence[Path]) -> Project:
@@ -431,14 +437,64 @@ class Project:
     def given(self, node: ast.expr, scope: Scope) -> list[tuple[ast.expr, Scope]]:
         """What the calls of a function give for one of its parameters."""
         found = self._parameter(node, scope)
-        if found is None or not isinstance(node, ast.Name):
+        if found is None:
             return []
-        function, owner = found
-        skipped = gets_self(function, owner.parent)
-        calls = [
-            (arguments(call, function, skipped), where) for call, where in self._calls_of(function)
-        ]
-        return [(given[node.id], where) for given, where in calls if node.id in given]
+        function, owner, name = found
+        if (function, name) not in self._given:
+            skipped = gets_self(function, owner.parent)
+            called = self._calls_of(function)
+            if skipped and owner.parent and getattr(function, "name", "") == "__init__":
+                called = [*called, *self._calls_of(owner.parent.node)]
+            calls = [(arguments(call, function, skipped), where) for call, where in called]
+            values = [(given[name], where) for given, where in calls if name in given]
+            self._given[function, name] = values
+        return self._given[function, name]
+
+    def origins(
+        self,
+        node: ast.expr,
+        scope: Scope,
+        is_known: Callable[[ast.expr, Scope], bool] = lambda _node, _scope: False,
+    ) -> list[tuple[ast.expr, Scope]]:
+        """What a parameter is in the end, when functions hand it on to each other.
+
+        A parameter that nobody gives is an end too, and one that ``is_known`` says yes to.
+        """
+        found: list[tuple[ast.expr, Scope]] = []
+        seen = {self.identity(node, scope)}
+        waiting = [*reversed(self.given(node, scope))]
+        while waiting:
+            each = waiting.pop()
+            identity = self.identity(*each)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            given = [] if is_known(*each) else self.given(*each)
+            waiting += reversed(given)
+            if not given:
+                found.append(each)
+        return found
+
+    def identity(self, node: ast.expr, scope: Scope) -> object:
+        """The same for each place that names one parameter, and else the place itself."""
+        found = self._parameter(node, scope)
+        return node if found is None else (found[0], found[2])
+
+    def values_of(self, node: ast.Name, scope: Scope) -> list[tuple[ast.expr, Scope]]:
+        """All that a name may be, when that is more than one thing: each value that it gets."""
+        values, owner = self._bindings(node.id, scope) or ([], scope)
+        written = [(value, owner) for _line, value in values if isinstance(value, ast.expr)]
+        if len(written) == len(values) > 1:
+            return written
+        first = values[0][1] if len(values) == 1 else None
+        if not isinstance(first, Unreadable) or first.item_of is None:
+            return []
+        found = self.resolve(first.item_of, owner)
+        items = found.node if isinstance(found, Bound) else None
+        if not isinstance(found, Bound) or not isinstance(items, (ast.List, ast.Set, ast.Tuple)):
+            return []
+        is_whole = not any(isinstance(item, ast.Starred) for item in items.elts)
+        return [(item, found.scope) for item in items.elts] if is_whole else []
 
     def assigned(self, node: ast.expr, scope: Scope) -> tuple[ast.expr, Scope] | None:
         """The code that gave a name its value, also when that only says ``uuid4().hex``."""
@@ -452,8 +508,8 @@ class Project:
         found = self._parameter(node, scope)
         if found is None:
             return None
-        function, owner = found
-        value = all_defaults(function).get(ast.unparse(node))
+        function, owner, name = found
+        value = all_defaults(function).get(name)
         return (value, owner.parent or owner) if value is not None else None
 
     def annotation(self, node: ast.expr, scope: Scope) -> tuple[ast.expr, Scope] | None:
@@ -461,22 +517,33 @@ class Project:
         found = self._parameter(node, scope)
         if found is None:
             return None
-        function, owner = found
+        function, owner, name = found
         args = function.args
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            if arg.arg == ast.unparse(node) and arg.annotation is not None:
+            if arg.arg == name and arg.annotation is not None:
                 return arg.annotation, owner.parent or owner
         return None
 
-    def _parameter(self, node: ast.expr, scope: Scope) -> tuple[FunctionNode, Scope] | None:
-        """The function that a name is a parameter of, and its scope."""
+    def _parameter(self, node: ast.expr, scope: Scope) -> tuple[FunctionNode, Scope, str] | None:
+        """The function that a name is a parameter of, its scope, and the parameter.
+
+        ``self.router`` is one too, when ``__init__`` says ``self.router = router``.
+        """
+        if isinstance(node, ast.Attribute) and _is_self(node.value, scope):
+            owner = scope.enclosing_class()
+            values = owner.names.get(node.attr, []) if owner is not None else []
+            maker = owner.names.get("__init__", []) if owner is not None else []
+            if len(values) != 1 or len(maker) != 1 or not isinstance(maker[0][1], ast.FunctionDef):
+                return None
+            given, scope = values[0][1], self.inner_scope(maker[0][1], scope)
+            return self._parameter(given, scope) if isinstance(given, ast.Name) else None
         bound = self._lookup(node, scope) if isinstance(node, ast.Name) else None
-        if bound is None or not isinstance(bound[0], Parameter):
+        if bound is None or not isinstance(node, ast.Name) or not isinstance(bound[0], Parameter):
             return None
         function = bound[1].node
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             return None
-        return function, bound[1]
+        return function, bound[1], node.id
 
     def function(self, call: ast.Call, scope: Scope) -> tuple[FunctionNode, Scope] | None:
         """The function of your own that a call is for."""
@@ -546,6 +613,16 @@ class Project:
         self, node: ast.Subscript | ast.Call, scope: Scope, steps: int
     ) -> Names | None:
         """The texts of ``NEXT["paid"]`` and ``NEXT.get(key, "ship")``. A table may be changed."""
+        found = self.entries(node, scope, steps)
+        if found is None:
+            return None
+        together = either([self.names(value, where, steps) for value, where in found])
+        return together and Names(together.values, sure=False)
+
+    def entries(
+        self, node: ast.Subscript | ast.Call, scope: Scope, steps: int = 0
+    ) -> list[tuple[ast.expr, Scope]] | None:
+        """What ``NEXT["paid"]`` and ``NEXT.get(key, "ship")`` may be. ``None`` for no table."""
         others: list[ast.expr] = []
         if isinstance(node, ast.Subscript):
             table, key = node.value, node.slice
@@ -570,11 +647,7 @@ class Project:
                 for each, value in zip(keys, values, strict=True)
                 if isinstance(each, ast.Constant) and each.value == key.value
             ]
-        together = either(
-            [self.names(value, found.scope, steps) for value in values]
-            + [self.names(other, scope, steps) for other in others]
-        )
-        return together and Names(together.values, sure=False)
+        return [*((value, found.scope) for value in values), *((other, scope) for other in others)]
 
     def _returned(self, node: ast.expr, scope: Scope, steps: int) -> Names | None:
         """The texts that a function of your own returns."""

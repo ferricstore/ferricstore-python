@@ -35,7 +35,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         same key: read it, work out the new value, and write it with ``cas``. When the
         answer is ``False`` someone else was faster; read again and retry.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key to change.
@@ -74,7 +74,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         it for ever. For work that must not be lost or done twice, a Flow is the better
         choice: it keeps the work as well as the right to do it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -106,7 +106,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def unlock(self, key: str, owner: str) -> int:
         """Release a lock you hold, so the next program does not wait for it to end.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -131,7 +131,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def extend_lock(self, key: str, owner: str, ttl_ms: int) -> int:
         """Hold a lock longer, while the work it protects is still running.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -165,9 +165,9 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Uses a sliding window: at most ``max`` in any ``window_ms``. A refused action is
         not counted. To limit how many Flows do something in a time, use a budget
-        (``budget_reserve``) instead: it works on both servers.
+        (``budget_reserve``) instead.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: What to count, such as ``"login:203.0.113.7"``.
@@ -198,7 +198,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         For finding out why something is slow or uses much memory.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key to look at.
@@ -228,7 +228,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         missing, one caller gets the job of making it. The others wait for that caller's
         answer, so the database behind the cache gets one query and not a thousand.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -275,7 +275,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Stores it and gives it to every caller that is waiting for it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -314,7 +314,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         The callers that are waiting get the error at once, and the next call gets the
         job again. Without this they wait until your time is over.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -344,7 +344,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_health(self) -> Any:
         """Read whether every shard of the server works.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             One entry per shard (``"shard_0"``, ...) with ``role``, ``status``, ``keys``
@@ -362,7 +362,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_stats(self) -> Any:
         """Read how many keys each shard holds and how much memory they take.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``keys`` and ``memory_bytes`` for each shard, and ``total_keys`` and
@@ -383,7 +383,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         Keys in one slot can be used together in one command or transaction. Give keys
         the same text in braces to put them in one slot.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key.
@@ -401,7 +401,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_slots(self) -> Any:
         """Read which shard holds which slots.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A list of ``[first slot, last slot, shard]``.
@@ -417,7 +417,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_status(self) -> Any:
         """Read the state of the cluster: its nodes, and who leads each shard.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A dict with ``mode``, ``role`` and ``node`` of the server that answered,
@@ -433,8 +433,6 @@ class _ClientManagementMixin(_ClientMixinBase):
 
     def cluster_role(self) -> Any:
         """Read what the server that answers does in its cluster.
-
-        Works on both servers.
 
         Returns:
             ``b"voter"``: it takes part in every decision and can lead. ``b"replica"``: it
@@ -452,7 +450,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         After an upgrade the servers stay on the old level, so that you can still go back.
         ``cluster_features_raise`` ends that.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``supported`` (the highest level this release knows), ``active`` (the level in
@@ -471,7 +469,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         Do this once every server runs the new release and you do not want to go back: an
         older release cannot read what the new level writes.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             level: The new level, up to ``cluster_features()["supported"]``.
@@ -493,7 +491,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_join(self, node: str, *, replace: bool = False) -> bool:
         """Add a server to the cluster.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             node: The new server's node name. The servers must be connected already.
@@ -521,7 +519,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Connect to that server directly: the command acts on whichever server gets it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``True`` when it left.
@@ -544,7 +542,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         For moving work away from a server before you restart it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             shard_index: The shard, from 0.
@@ -568,7 +566,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_promote(self, node: str) -> bool:
         """Make a replica a voter, so that it takes part in decisions and can lead.
 
-        Works on both servers, when they run as a cluster.
+        The server must run as a cluster.
 
         Args:
             node: The member's name.
@@ -590,7 +588,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_demote(self, node: str) -> bool:
         """Make a voter a replica: it keeps a copy and answers reads, but does not vote.
 
-        Works on both servers, when they run as a cluster.
+        The server must run as a cluster.
 
         Args:
             node: The member's name.
@@ -615,7 +613,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         longer window means fewer disk writes and slower answers. It is set for each
         prefix, the part of the key before the first ``:``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: ``"GET"`` and maybe a prefix; ``"SET"``, a prefix, ``"window_ms"`` and a
@@ -642,7 +640,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         A low ``hot_read_pct`` means the values in use do not fit in the server's memory,
         or are larger than it keeps there (64 KB by default).
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: ``"TOP"`` and a number, for how many prefixes to count.
@@ -665,7 +663,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         ``ferricstore_metrics_text`` gives the same in Prometheus's format.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -683,7 +681,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def ferricstore_metrics_text(self, *args: Any) -> str:
         """Read the server's counters as Prometheus text, to pass on to your monitoring.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -704,7 +702,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         The server does this by itself from time to time. Call it when the disk is nearly
         full and you have just deleted many large values.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -722,8 +720,6 @@ class _ClientManagementMixin(_ClientMixinBase):
 
     def capabilities(self) -> dict[str, Any]:
         """Ask the server what it can do, before you use something not every server has.
-
-        Works on both servers.
 
         Returns:
             A dict of names and booleans, such as ``namespace_management``. A name that
@@ -745,7 +741,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         Give every service its own user with only the rights it needs, so that a leaked
         password does not open everything. A new user may do nothing and is switched off.
         Once one user has a password, every new connection has to sign in: make a user for
-        yourself first. Works on both servers.
+        yourself first.
 
         Args:
             username: The user's name.
@@ -779,16 +775,14 @@ class _ClientManagementMixin(_ClientMixinBase):
     def acl_del_user(self, username: str) -> Any:
         """Remove a user. Connections it has open lose their rights.
 
-        Works on both servers.
-
         Args:
             username: The user's name.
 
         Returns:
-            ``1``. For a user that is not there ferricstore2 answers ``0``.
+            ``1``. ``0`` for a user that is not there.
 
         Raises:
-            FlowNotFoundError: On the FerricStore server: there is no such user.
+            FerricStoreError: It is the user ``default``, which cannot be removed.
 
         Example:
             >>> client.acl_set_user("temp", ["on", ">a-long-secret"])
@@ -806,8 +800,7 @@ class _ClientManagementMixin(_ClientMixinBase):
 
         Returns:
             A dict with ``enabled``, ``passwords``, ``keys`` and what else the server says:
-            ``rules`` on ferricstore2, ``flags``, ``commands`` and ``channels`` on the
-            FerricStore server. ``None`` for a user that is not there.
+            ``rules``. ``None`` for a user that is not there.
 
         Example:
             >>> user = client.acl_get_user("default")
@@ -821,8 +814,6 @@ class _ClientManagementMixin(_ClientMixinBase):
     def acl_list_users(self) -> Any:
         """Read all users and their rules, one text per user.
 
-        Works on both servers.
-
         Returns:
             A list of texts that start with ``user`` and the name.
 
@@ -835,7 +826,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def acl_save(self) -> Any:
         """Write the users to a file on the server, to copy them to another one.
 
-        Works on both servers. ferricstore2 keeps users without this.
+        ferricstore2 keeps users without this.
 
         Returns:
             ``"OK"``.
@@ -854,9 +845,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Register a namespace, a key prefix that belongs to one customer or team.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix, such as ``"tenant:acme:"``.
@@ -885,9 +874,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def get_namespace(self, prefix: str) -> Any:
         """Read one namespace and the facts kept with it.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix you registered.
@@ -907,9 +894,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def list_namespaces(self) -> Any:
         """Read every registered namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             The server's list.
@@ -927,9 +912,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def delete_namespace(self, prefix: str) -> Any:
         """Remove the registration of a namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix you registered.
@@ -954,9 +937,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Limit how much one namespace may use, so one customer cannot fill the server.
 
-        Only a FerricStore server whose ``capabilities()`` say ``quota_management: True`` answers
-        it. Others, the open-source release and ferricstore2 among them, raise
-        :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -984,9 +965,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def get_quota(self, namespace: str) -> Any:
         """Read the limits of one namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``quota_management: True`` answers
-        it. Others, the open-source release and ferricstore2 among them, raise
-        :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -1006,8 +985,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def quota_usage(self, namespace: str) -> Any:
         """Read how much of its limits one namespace uses.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
-        The open-source release answers too, but counts nothing: every number is ``None``.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -1028,7 +1006,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def cluster_info(self) -> dict[str, Any]:
         """Read the server's health and abilities in one call, for a status page.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``capabilities`` as ``capabilities()`` gives them, and ``health`` with
@@ -1049,8 +1027,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     def namespace_usage(self, prefix: str) -> dict[str, Any]:
         """Read how much is stored under one prefix.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
-        The open-source release answers too, but counts nothing: every number is ``None``.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The namespace's prefix.
@@ -1093,7 +1070,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``query`` instead. Sends the old ``FERRICSTORE.TELEMETRY FLOW_QUERY``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             attrs: Filters, such as ``{"type": "order"}``.
@@ -1126,7 +1103,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``query`` instead. The same as ``telemetry_flow_query``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             attrs: Filters, such as ``{"type": "order"}``.
@@ -1160,7 +1137,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``history`` instead. Sends ``FERRICSTORE.TELEMETRY FLOW_HISTORY``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             id: The Flow's id.
@@ -1206,7 +1183,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         knows the name and the input, and the description says which type of Flow, which
         state and which limits to use.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             definition: The description, as a dict or JSON text. ``name`` is required.
@@ -1248,7 +1225,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Read one description that ``invocation_definition_put`` stored.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.
@@ -1281,7 +1258,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Read every description, sorted by name.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             request_context: Facts about who asks, such as ``{"subject": "user-7"}``, sent
@@ -1320,7 +1297,7 @@ class _ClientManagementMixin(_ClientMixinBase):
         The payload is stored as JSON. A worker claims the Flow like any other, by the
         ``flow_type`` of the description.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.
@@ -1376,7 +1353,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Read which Flow a call made. Use ``get`` for the Flow's state.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             id: The ``id`` that ``invocation_create`` returned.
@@ -1414,7 +1391,7 @@ class _ClientManagementMixin(_ClientMixinBase):
     ) -> Any:
         """Read which partitions hold calls of one function, to claim or query them.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.

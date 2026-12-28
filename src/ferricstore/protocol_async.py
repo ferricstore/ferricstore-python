@@ -186,8 +186,7 @@ class AsyncProtocolAdapter(
         ``execute_batch`` does the same with a list you made yourself.
 
         Args:
-            transaction: Only ``False``. For all or nothing use ``FlowClient.transaction``, on a
-                FerricStore server.
+            transaction: Only ``False``. ferricstore2 has no transactions.
 
         Returns:
             An :class:`AsyncProtocolPipeline`.
@@ -361,9 +360,6 @@ class AsyncProtocolAdapter(
         Use it when a command is slower than you expect: the trace tells waiting for the
         connection, sending and waiting for the server apart.
 
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
-
         Args:
             *args: The command's name, then its arguments.
 
@@ -393,9 +389,6 @@ class AsyncProtocolAdapter(
         prepared: PreparedCommand,
     ) -> dict[str, Any]:
         """Send a command the SDK has already read, and learn where its time went.
-
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         The SDK reads a command once and then uses it several times, for example to route it
         and to send it. In a program ``execute_command`` is enough.
@@ -439,9 +432,6 @@ class AsyncProtocolAdapter(
     ) -> dict[str, Any]:
         """Send one command on a lane you choose, and learn where its time went.
 
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
-
         A lane is one of the queues that share a connection: the server works through one lane
         in order, and through different lanes at the same time.
         The SDK uses this to route commands itself. In a program ``execute_command`` is enough.
@@ -477,9 +467,6 @@ class AsyncProtocolAdapter(
         lane_id: int,
     ) -> dict[str, Any]:
         """Send a command the SDK has already read on a lane, and learn where its time went.
-
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         The SDK reads a command once and then uses it several times, for example to route it
         and to send it. In a program ``execute_command`` is enough.

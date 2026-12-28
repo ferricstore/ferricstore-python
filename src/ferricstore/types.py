@@ -403,7 +403,7 @@ class BudgetResult:
 class PubSubMessage:
     """A message that arrived on a channel you subscribed to.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         kind: ``"message"``, ``"pmessage"`` when it came through a pattern, or
@@ -1250,7 +1250,7 @@ class FencedItem:
 class RateLimitResult:
     """The answer of ``ratelimit_add``: go ahead, or wait.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         status: ``"allowed"`` or ``"denied"``.
@@ -1300,7 +1300,7 @@ class RateLimitResult:
 class KeyInfo:
     """What the server knows about one key. Returned by ``key_info``.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         type: ``"string"``, ``"hash"``, ``"list"``, ``"set"``, ``"zset"``, ``"stream"``
@@ -1361,7 +1361,7 @@ class KeyInfo:
 class FetchOrComputeResult:
     """The answer of ``fetch_or_compute``: a cached value, or the order to make it.
 
-    Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    Legacy command, kept for compatibility: ferricstore2 does not support it.
 
     Attributes:
         status: ``"hit"`` or ``"compute"``.

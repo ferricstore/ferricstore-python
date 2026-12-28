@@ -73,7 +73,7 @@ that is [not safe to run twice](#work-that-may-run-twice). It is advice, and nev
 | Code | It means | What to do |
 | --- | --- | --- |
 | FLOW001 | A Flow goes to a state without a handler, or to one that only the server may put it in, such as `completed`. | Correct the name, add the handler, or return `complete()`. When the state [waits](#states-that-wait), say so. |
-| FLOW002 | New Flows start in a state without a handler. Without `initial_state` that is `queued`. [Children](children.md) always start in `queued`. | Correct `initial_state`, or add the handler. |
+| FLOW002 | New Flows start in a state without a handler. It points at the workflow, or at the call that starts them, such as `client.create(..., state="chrage")` in another program. Without `initial_state` they start in `queued`, and [children](children.md) always do. | Correct the state, or add the handler. |
 | FLOW003 | The Flow goes round for ever: nothing on the way completes or fails it. An error when it never waits, and a warning when it does, because a subscription may be made like this. | Return `complete()` or `fail(...)` at some point. |
 | FLOW004 | A warning: no Flow comes to this state, or its handler never runs because it has a name such as `cancelled`, where only the server puts a Flow. | Go to it from another state, or change the name. Keep it as long as [older Flows](workflow.md#change-a-workflow-that-is-running) may be in it. |
 | FLOW005 | A warning: the name of the next state is computed, so it cannot be checked. | Write the names out, with an `if` for each. |
@@ -84,10 +84,11 @@ that is [not safe to run twice](#work-that-may-run-twice). It is advice, and nev
 | FLOW000 | A warning: a `# flow:` comment that does nothing. | Write it as shown below. |
 
 It follows `transition`, `ctx.step`, `ctx.advance`, `ctx.wait_for_children`, signals,
-`exhausted_to` of a retry policy, and functions of your own that a handler calls. Names of states
-may be constants, enums, or in a table such as `NEXT[answer]`. It knows workflows made with
-`client.workflow(...)` and with a class, sync and async, and handlers in other files, also those
-that a function such as `register(orders)` adds.
+`exhausted_to` of a retry policy, and functions of your own that a handler calls, also those in
+a table such as `RULES[kind]`. Names of states may be constants, enums, or in a table
+such as `NEXT[answer]`. It knows workflows made with `client.workflow(...)` and with a class,
+sync and async, and handlers in other files, also those that a function such as
+`register(orders)` adds.
 
 ## Work that may run twice
 
@@ -224,8 +225,8 @@ return transition("bill", run_at_ms=next_month)  # flow: ignore FLOW003 until it
 
 The comment names the rules, and counts for its line only. `# flow: ignore FLOW103 id is unique`
 says that a table protects itself. The last line of the output says how
-many messages were kept quiet. For FLOW002, FLOW003 and FLOW004 it belongs on the line of the
-workflow or of the handler, where the message points to.
+many messages were kept quiet. For FLOW002, FLOW003 and FLOW004 it belongs on the line that the
+message points to: the one of the workflow, of the handler, or of the call that starts the Flow.
 
 ## In CI
 

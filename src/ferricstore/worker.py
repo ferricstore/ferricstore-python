@@ -218,8 +218,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
             value_max_bytes: Leave out a named value larger than this many bytes;
-                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 and
-                FerricStore up to 0.12.26 send every value whole.
+                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 sends every
+                value whole.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
                 requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
@@ -243,8 +243,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 the worker moves on to the next ones.
             claim_prefetch: How many claims to have waiting at the server while handlers
                 run. Needs ``block_ms``.
-            protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
-                server only; with ferricstore2 use ``block_ms`` or a push subscription.
+            protocol_wake_hints: Kept for compatibility: ferricstore2 does not support it. Use
+                ``block_ms`` or a push subscription.
             scan_before_blocking: ``True`` asks each of ``partition_keys`` once before it
                 waits for all of them.
             complete_async_depth: Finish up to this many batches in the background, while

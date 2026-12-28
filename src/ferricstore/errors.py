@@ -299,8 +299,8 @@ class EffectAlreadyReservedError(FerricStoreError):
 class LockHeldError(FerricStoreError):
     """Another owner holds the lock.
 
-    Wait and try again, or leave the work to the owner. Locks need the FerricStore
-    (Elixir) server; ferricstore2 has only Flows.
+    Wait and try again, or leave the work to the owner. Locks are legacy: ferricstore2 does not
+    support them.
 
     Example:
         Let one machine build the nightly report::
@@ -319,8 +319,8 @@ class LockHeldError(FerricStoreError):
 class LockNotOwnedError(FerricStoreError):
     """You do not hold the lock you wanted to release or extend.
 
-    It ran out and may belong to somebody else by now. Stop the work it protected. Locks
-    need the FerricStore (Elixir) server; ferricstore2 has only Flows.
+    It ran out and may belong to somebody else by now. Stop the work it protected. Locks are
+    legacy: ferricstore2 does not support them.
 
     Example:
         Stop when the lock was lost on the way::

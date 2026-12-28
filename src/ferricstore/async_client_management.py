@@ -24,8 +24,6 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def capabilities(self) -> dict[str, Any]:
         """Ask the server what it can do, before you use something not every server has.
 
-        Works on both servers.
-
         Returns:
             A dict of names and booleans, such as ``namespace_management``. A name that
             is missing means the server does not have it.
@@ -48,7 +46,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
         Give every service its own user with only the rights it needs, so that a leaked
         password does not open everything. A new user may do nothing and is switched off.
         Once one user has a password, every new connection has to sign in: make a user for
-        yourself first. Works on both servers.
+        yourself first.
 
         Args:
             username: The user's name.
@@ -87,16 +85,14 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def acl_del_user(self, username: str) -> Any:
         """Remove a user. Connections it has open lose their rights.
 
-        Works on both servers.
-
         Args:
             username: The user's name.
 
         Returns:
-            ``1``. For a user that is not there ferricstore2 answers ``0``.
+            ``1``. ``0`` for a user that is not there.
 
         Raises:
-            FlowNotFoundError: On the FerricStore server: there is no such user.
+            FerricStoreError: It is the user ``default``, which cannot be removed.
 
         Example:
             >>> await client.acl_set_user("temp", ["on", ">a-long-secret"])
@@ -116,8 +112,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
 
         Returns:
             A dict with ``enabled``, ``passwords``, ``keys`` and what else the server says:
-            ``rules`` on ferricstore2, ``flags``, ``commands`` and ``channels`` on the
-            FerricStore server. ``None`` for a user that is not there.
+            ``rules``. ``None`` for a user that is not there.
 
         Example:
             >>> user = await client.acl_get_user("default")
@@ -131,8 +126,6 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def acl_list_users(self) -> Any:
         """Read all users and their rules, one text per user.
 
-        Works on both servers.
-
         Returns:
             A list of texts that start with ``user`` and the name.
 
@@ -145,7 +138,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def acl_save(self) -> Any:
         """Write the users to a file on the server, to copy them to another one.
 
-        Works on both servers. ferricstore2 keeps users without this.
+        ferricstore2 keeps users without this.
 
         Returns:
             ``"OK"``.
@@ -164,9 +157,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Register a namespace, a key prefix that belongs to one customer or team.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix, such as ``"tenant:acme:"``.
@@ -195,9 +186,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def get_namespace(self, prefix: str) -> Any:
         """Read one namespace and the facts kept with it.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix you registered.
@@ -217,9 +206,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def list_namespaces(self) -> Any:
         """Read every registered namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             The server's list.
@@ -237,9 +224,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def delete_namespace(self, prefix: str) -> Any:
         """Remove the registration of a namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``namespace_management:
-        True`` answers it. Others, the open-source release and ferricstore2 among them,
-        raise :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The prefix you registered.
@@ -264,9 +249,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Limit how much one namespace may use, so one customer cannot fill the server.
 
-        Only a FerricStore server whose ``capabilities()`` say ``quota_management: True`` answers
-        it. Others, the open-source release and ferricstore2 among them, raise
-        :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -294,9 +277,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def get_quota(self, namespace: str) -> Any:
         """Read the limits of one namespace.
 
-        Only a FerricStore server whose ``capabilities()`` say ``quota_management: True`` answers
-        it. Others, the open-source release and ferricstore2 among them, raise
-        :class:`FerricStoreError`.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -316,8 +297,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def quota_usage(self, namespace: str) -> Any:
         """Read how much of its limits one namespace uses.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
-        The open-source release answers too, but counts nothing: every number is ``None``.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             namespace: The namespace's prefix.
@@ -338,7 +318,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def cluster_info(self) -> dict[str, Any]:
         """Read the server's health and abilities in one call, for a status page.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``capabilities`` as ``capabilities()`` gives them, and ``health`` with
@@ -359,8 +339,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     async def namespace_usage(self, prefix: str) -> dict[str, Any]:
         """Read how much is stored under one prefix.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
-        The open-source release answers too, but counts nothing: every number is ``None``.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             prefix: The namespace's prefix.
@@ -405,7 +384,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``query`` instead. Sends the old ``FERRICSTORE.TELEMETRY FLOW_QUERY``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             attrs: Filters, such as ``{"type": "order"}``.
@@ -438,7 +417,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``query`` instead. The same as ``telemetry_flow_query``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             attrs: Filters, such as ``{"type": "order"}``.
@@ -472,7 +451,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> builtins.list[Any]:
         """Deprecated: use ``history`` instead. Sends ``FERRICSTORE.TELEMETRY FLOW_HISTORY``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             id: The Flow's id.
@@ -518,7 +497,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
         knows the name and the input, and the description says which type of Flow, which
         state and which limits to use.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             definition: The description, as a dict or JSON text. ``name`` is required.
@@ -560,7 +539,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Read one description that ``invocation_definition_put`` stored.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.
@@ -595,7 +574,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Read every description, sorted by name.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             request_context: Facts about who asks, such as ``{"subject": "user-7"}``, sent
@@ -634,7 +613,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
         The payload is stored as JSON. A worker claims the Flow like any other, by the
         ``flow_type`` of the description.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.
@@ -692,7 +671,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Read which Flow a call made. Use ``get`` for the Flow's state.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             id: The ``id`` that ``invocation_create`` returned.
@@ -734,7 +713,7 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
     ) -> Any:
         """Read which partitions hold calls of one function, to claim or query them.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             name: The function's name.

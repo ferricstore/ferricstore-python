@@ -1,3 +1,9 @@
+"""Keep a LangGraph thread with ``FerricStoreSaver``.
+
+Legacy: the saver needs key-value commands, which ferricstore2 does not support. For a graph that
+runs as a step of a workflow see ``langgraph_flow.py``.
+"""
+
 from __future__ import annotations
 
 from typing import TypedDict

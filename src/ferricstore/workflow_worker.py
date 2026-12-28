@@ -477,8 +477,7 @@ class WorkflowWorker:
 
         Called from the worker's own thread, as a signal handler may be, it only asks, and
         ``run`` returns once the running handler is done. Releasing needs ferricstore2 0.2.11
-        or newer. The FerricStore server refuses it, and there the Flows come back when their
-        lease runs out.
+        or newer.
 
         Args:
             timeout: How long running handlers may take, in seconds. ``None`` waits for them

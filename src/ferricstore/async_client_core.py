@@ -424,7 +424,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         To decide by what a key holds, watch it, read it, and call ``multi`` when you start to
         write, as in the second example.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: One of the keys you will use, so that the right connection is chosen.
@@ -466,7 +466,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         A message reaches whoever listens at that moment, and no one else. For work that
         must not be lost make a Flow instead.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A :class:`AsyncPubSubSession` with a connection of its own. Close it.
@@ -551,7 +551,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         something. The workers do all this for you with ``protocol_wake_hints=True``. On
         ferricstore2 use ``open_push_subscription``, which hands you the Flows themselves.
 
-        Needs the FerricStore (Elixir) server and a native connection.
+        Kept for compatibility: ferricstore2 does not support it.
 
         Args:
             type: The type of Flow.
@@ -568,7 +568,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Raises:
             RuntimeError: The connection cannot receive events, for example over HTTP.
-            FerricStoreError: The server does not have it: ferricstore2.
+            FerricStoreError: The server does not support it.
 
         Example:
             ::
@@ -625,7 +625,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         same key: read it, work out the new value, and write it with ``cas``. When the
         answer is ``False`` someone else was faster; read again and retry.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key to change.
@@ -664,7 +664,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         it for ever. For work that must not be lost or done twice, a Flow is the better
         choice: it keeps the work as well as the right to do it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -696,7 +696,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def unlock(self, key: str, owner: str) -> int:
         """Release a lock you hold, so the next program does not wait for it to end.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -721,7 +721,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def extend_lock(self, key: str, owner: str, ttl_ms: int) -> int:
         """Hold a lock longer, while the work it protects is still running.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The name of the lock.
@@ -755,9 +755,9 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Uses a sliding window: at most ``max`` in any ``window_ms``. A refused action is
         not counted. To limit how many Flows do something in a time, use a budget
-        (``budget_reserve``) instead: it works on both servers.
+        (``budget_reserve``) instead.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: What to count, such as ``"login:203.0.113.7"``.
@@ -788,7 +788,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         For finding out why something is slow or uses much memory.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key to look at.
@@ -818,7 +818,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         missing, one caller gets the job of making it. The others wait for that caller's
         answer, so the database behind the cache gets one query and not a thousand.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -865,7 +865,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Stores it and gives it to every caller that is waiting for it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -909,7 +909,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         The callers that are waiting get the error at once, and the next call gets the
         job again. Without this they wait until your time is over.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The cache key.
@@ -939,7 +939,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_health(self) -> Any:
         """Read whether every shard of the server works.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             One entry per shard (``"shard_0"``, ...) with ``role``, ``status``, ``keys``
@@ -957,7 +957,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_stats(self) -> Any:
         """Read how many keys each shard holds and how much memory they take.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``keys`` and ``memory_bytes`` for each shard, and ``total_keys`` and
@@ -978,7 +978,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         Keys in one slot can be used together in one command or transaction. Give keys
         the same text in braces to put them in one slot.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             key: The key.
@@ -996,7 +996,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_slots(self) -> Any:
         """Read which shard holds which slots.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A list of ``[first slot, last slot, shard]``.
@@ -1012,7 +1012,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_status(self) -> Any:
         """Read the state of the cluster: its nodes, and who leads each shard.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             A dict with ``mode``, ``role`` and ``node`` of the server that answered,
@@ -1028,8 +1028,6 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
     async def cluster_role(self) -> Any:
         """Read what the server that answers does in its cluster.
-
-        Works on both servers.
 
         Returns:
             ``b"voter"``: it takes part in every decision and can lead. ``b"replica"``: it
@@ -1047,7 +1045,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         After an upgrade the servers stay on the old level, so that you can still go back.
         ``cluster_features_raise`` ends that.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``supported`` (the highest level this release knows), ``active`` (the level in
@@ -1066,7 +1064,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         Do this once every server runs the new release and you do not want to go back: an
         older release cannot read what the new level writes.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             level: The new level, up to ``cluster_features()["supported"]``.
@@ -1090,7 +1088,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_join(self, node: str, *, replace: bool = False) -> bool:
         """Add a server to the cluster.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             node: The new server's node name. The servers must be connected already.
@@ -1118,7 +1116,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         Connect to that server directly: the command acts on whichever server gets it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Returns:
             ``True`` when it left.
@@ -1141,7 +1139,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         For moving work away from a server before you restart it.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             shard_index: The shard, from 0.
@@ -1165,7 +1163,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_promote(self, node: str) -> bool:
         """Make a replica a voter, so that it takes part in decisions and can lead.
 
-        Works on both servers, when they run as a cluster.
+        The server must run as a cluster.
 
         Args:
             node: The member's name.
@@ -1187,7 +1185,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def cluster_demote(self, node: str) -> bool:
         """Make a voter a replica: it keeps a copy and answers reads, but does not vote.
 
-        Works on both servers, when they run as a cluster.
+        The server must run as a cluster.
 
         Args:
             node: The member's name.
@@ -1212,7 +1210,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         longer window means fewer disk writes and slower answers. It is set for each
         prefix, the part of the key before the first ``:``.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: ``"GET"`` and maybe a prefix; ``"SET"``, a prefix, ``"window_ms"`` and a
@@ -1239,7 +1237,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         A low ``hot_read_pct`` means the values in use do not fit in the server's memory,
         or are larger than it keeps there (64 KB by default).
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: ``"TOP"`` and a number, for how many prefixes to count.
@@ -1262,7 +1260,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
 
         ``ferricstore_metrics_text`` gives the same in Prometheus's format.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -1282,7 +1280,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
     async def ferricstore_metrics_text(self, *args: Any) -> str:
         """Read the server's counters as Prometheus text, to pass on to your monitoring.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -1305,7 +1303,7 @@ class _AsyncClientCoreMixin(_AsyncClientMixinBase):
         The server does this by itself from time to time. Call it when the disk is nearly
         full and you have just deleted many large values.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 refuses it.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
 
         Args:
             *args: Not used: the server takes none.
@@ -1343,9 +1341,9 @@ class AsyncFlowClient(
     the end. For handlers that the SDK runs in a loop use :class:`AsyncQueueClient`
     (one state) or :class:`AsyncWorkflowClient` (several states).
 
-    It speaks to two servers. ferricstore2 has Flows only. The FerricStore (Elixir)
-    server has Flows and the key-value commands, such as ``set`` and ``hset``; every
-    command that needs it says so.
+    It works with ferricstore2, which has Flows only. The key-value commands, such as ``set``
+    and ``hset``, are kept for compatibility: ferricstore2 does not support them, and each of
+    them says so.
 
     Example:
         Hand over an e-mail to be sent, and send it somewhere else later:

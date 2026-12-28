@@ -490,7 +490,7 @@ def test_two_calls_of_a_state_need_two_keys(check: Checker) -> None:
     [
         (', partition_by=["shop"]', 'orders.start("order-1", attributes={"shop": "a"})'),
         ("", 'orders.start("order-1", partition_key="a")'),
-        ("", 'flows.flow.create("order-1", type="order", partition_key="a")'),
+        ("", 'flows.flow.create("order-1", type="order", state="charge", partition_key="a")'),
     ],
 )
 def test_ids_are_unique_only_in_their_partition(check: Checker, made: str, started: str) -> None:

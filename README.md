@@ -100,7 +100,7 @@ other services an idempotency key.
 | [Governance](docs/governance.md) | Approvals, budgets, limits, and calls that must not happen twice. |
 | [Queries](docs/queries.md) and [history](docs/history.md) | What failed today, and why. Go back and run it again. |
 | [Push](docs/push.md) | The server sends the work, for things a user waits for. |
-| [LangGraph and LangChain](docs/langgraph.md) | Workflow bridge (`LangGraphFlow`); legacy KV saver/store deprecated. |
+| [LangGraph and LangChain](docs/langgraph.md) | A graph as a step of a workflow, with retries and questions to a person. |
 | [Check a workflow](docs/check.md) | `python -m ferricstore.check .` finds states that lead nowhere before you run anything. |
 | [Key-value stores](docs/key-value.md) | Deprecated legacy KV API (not served by `ferricstore2`). |
 

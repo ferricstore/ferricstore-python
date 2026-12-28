@@ -2,9 +2,8 @@
 
 A Flow is one unit of work, such as an order to charge or a video to encode. The server keeps
 it, gives it to one worker at a time, and gives it to another when the first one dies.
-``FlowClient`` creates and claims Flows and, on the FerricStore (Elixir) server, holds
-key-value commands too. ``Queue`` and ``WorkflowClient`` build on it, so that you write only
-the handler. Every class has an ``async`` twin whose name starts with ``Async``.
+``FlowClient`` creates and claims Flows. ``Queue`` and ``WorkflowClient`` build on it, so that
+you write only the handler. Every class has an ``async`` twin whose name starts with ``Async``.
 
 Example:
     >>> from ferricstore import FlowClient

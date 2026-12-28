@@ -1002,8 +1002,7 @@ class _ClientMutationsMixin(_ClientMixinBase):
         Use it to compare: the same conversation from the same point with two prompts,
         three runs of each. The copies are set apart from real work: an ordinary claim
         never sees them, and they go away by themselves. Claim them with the type of the
-        original and ``fork=(group, arm)``. Needs FerricStore 0.12.25 or newer, or
-        ferricstore2.
+        original and ``fork=(group, arm)``.
 
         Args:
             id: The Flow to copy.
@@ -1040,8 +1039,6 @@ class _ClientMutationsMixin(_ClientMixinBase):
     def fork_get(self, group: str) -> dict[str, Any]:
         """Read an experiment made with ``fork``: every arm, its copies and their states.
 
-        Needs FerricStore 0.12.25 or newer, or ferricstore2.
-
         Args:
             group: The experiment's name.
 
@@ -1067,8 +1064,6 @@ class _ClientMutationsMixin(_ClientMixinBase):
 
     def fork_cancel(self, group: str, *, reason: str | None = None) -> dict[str, Any]:
         """Cancel every copy of an experiment that has not ended.
-
-        Needs FerricStore 0.12.25 or newer, or ferricstore2.
 
         Args:
             group: The experiment's name.

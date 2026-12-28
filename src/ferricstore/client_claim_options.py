@@ -121,7 +121,7 @@ def _append_fork_lane(
     partition_key: str | bytes | None,
     partition_keys: Sequence[str | bytes] | None,
 ) -> None:
-    """Claim one arm of a fork group, given as (group, arm) (FerricStore 0.12.25+)."""
+    """Claim one arm of a fork group, given as (group, arm)."""
     if fork is None:
         return
     if not (isinstance(fork, tuple) and len(fork) == 2 and all(isinstance(p, str) for p in fork)):

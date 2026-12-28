@@ -337,7 +337,7 @@ class FlowQueryIndexRegistry:
         catalog_version: Grows with each change of the list.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> status = client.query_indexes()
         >>> status.registry.catalog_version > 0
@@ -363,7 +363,7 @@ class FlowQueryIndexServices(Mapping[str, Any]):
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> status = client.query_indexes()
         >>> status.services["lifecycle_worker"]
@@ -425,7 +425,7 @@ class FlowQueryIndexField:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.fields[0].name, index.fields[0].direction
@@ -475,7 +475,7 @@ class FlowQueryIndexCoverage:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.coverage.complete_shards == index.coverage.total_shards
@@ -504,7 +504,7 @@ class FlowQueryIndexBuild:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.build.completed_shards == index.build.total_shards
@@ -541,7 +541,7 @@ class FlowQueryIndexValidation:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.validation.status, index.validation.mismatches
@@ -579,7 +579,7 @@ class FlowQueryIndexRetirement:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.retirement.status
@@ -614,7 +614,7 @@ class FlowQueryIndexStatistics:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.statistics.fresh_samples <= index.statistics.samples
@@ -657,7 +657,7 @@ class FlowQueryIndex:
         raw: The server's whole answer.
 
     Example:
-        Needs the FerricStore (Elixir) server:
+        Legacy, not supported by ferricstore2:
 
         >>> index = client.query_indexes().indexes[0]
         >>> index.queryable, index.fields[0].name
@@ -697,7 +697,7 @@ class FlowQueryIndexStatus:
         raw: The server's whole answer.
 
     Example:
-        Is any index still being built? For a FerricStore server::
+        Is any index still being built? Legacy: ferricstore2 does not support it::
 
             status = client.query_indexes()
             waiting = [index.id for index in status.indexes if not index.queryable]

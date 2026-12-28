@@ -1,8 +1,8 @@
 """The examples of the comments and the guides do on ferricstore2 what they say.
 
-Each example runs on a fresh ferricstore2 node with a temporary directory of its own. Legacy
-key-value examples that note they are not served by ferricstore2 are skipped when the server
-refuses them. This suite runs when ``FERRICSTORE_BINARY`` names the ferricstore2 program.
+Each example runs on a fresh ferricstore2 node with a temporary directory of its own. A legacy
+command that the server refuses is skipped when its comment says so. This suite runs when
+``FERRICSTORE_BINARY`` names the ferricstore2 program.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ _on_ferricstore2 = pytest.mark.skipif(
     not _BINARY, reason="set FERRICSTORE_BINARY to the ferricstore2 program"
 )
 
-_NAMES_ITS_SERVER = re.compile(r"[Nn]eeds?\s+(?:the\s+)?(?:FerricStore|ferricstore2|a\s+server)")
+_SAYS_IT_IS_REFUSED = re.compile(r"ferricstore2\s+does\s+not\s+support\s+(?:it|them|these|this)\b")
 
 _SESSIONS: dict[str, list[Example]] = {}
 for _example in comment_examples():
@@ -50,9 +50,9 @@ def _run(example: Example, url: str, *, http_url: str = "", pause: float = 0) ->
     try:
         return run_session(example, url, http_url=http_url, pause=pause)
     except NotOnThisServerError as refusal:
-        if _NAMES_ITS_SERVER.search(example.comments):
+        if _SAYS_IT_IS_REFUSED.search(example.comments):
             return None
-        return f"{example.where}\n  say which server this needs: {refusal}"
+        return f"{example.where}\n  say that ferricstore2 does not support it: {refusal}"
 
 
 @_on_ferricstore2

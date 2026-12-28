@@ -1,4 +1,4 @@
-"""FLOW.FORK commands (FerricStore 0.12.25+).
+"""FLOW.FORK commands.
 
 A fork copies a Flow as it stood at one of its history events into isolated
 runs of a fork group's arm. Forks have the type ``<type>#fork:<group>:<arm>``

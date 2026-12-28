@@ -1,46 +1,38 @@
-<!-- examples run on: legacy -->
 # LangGraph and LangChain
 
-> **Deprecated legacy storage backend — not served by Rust `ferricstore2`.**
-> `FerricStoreSaver`, `AsyncFerricStoreSaver`, `FerricStoreStore`, and `AsyncFerricStoreStore`
-> rely on deprecated key-value commands that Rust `ferricstore2` (and an
-> [embedded node](embedded.md)) does not serve. The workflow bridge classes (`LangGraphFlow`,
-> `AsyncLangGraphFlow`) work with `ferricstore2` when paired with your own LangGraph
-> checkpointer.
-
-A LangGraph agent forgets everything when its process ends. With the legacy storage helpers on
-this page, a key-value backend keeps its threads and memory, and `LangGraphFlow` runs an agent
-as a step of a workflow that waits, retries, and asks a person.
+A LangGraph agent stops when its process ends, and nobody starts it again. `LangGraphFlow` runs
+it as a step of a [workflow](workflow.md): the server keeps the work, gives it to another worker
+when one dies, tries again after an error, and lets it wait hours for a person.
 
 | You want | Use |
 | --- | --- |
-| A conversation that goes on after a restart | [`FerricStoreSaver`](#keep-a-conversation), LangGraph's "checkpointer" |
-| Facts that all conversations of a user share | [`FerricStoreStore`](#remember-facts-about-a-user), LangGraph's "store" |
 | The agent as a step of a larger job, with retries | [`LangGraphFlow`](#run-a-graph-as-a-step-of-a-workflow) |
 | A question to a person in the middle of a graph | [`interrupt_state`](#ask-a-person-and-go-on) |
+| Mails and payments of a node made once, budgets | [`LangGraphFlowContext`](#use-the-flow-inside-a-node) |
+| The steps that a graph has done, kept for the next attempt | [a checkpointer of LangGraph](#where-the-steps-of-a-graph-are-kept) |
 
-Your nodes, tools and model calls run in your program. The server only keeps the state.
+Your nodes, tools and model calls run in your program.
 
 ```bash
 pip install "ferricstore[langgraph]"
 ```
 
 For LangChain's `create_agent` install `ferricstore[langchain]`. The extras need LangGraph 1.2
-or newer.
+or newer. An agent of `create_agent` is a LangGraph graph, so all of this page counts for it too.
 
-## Keep a conversation
+## Run a graph as a step of a workflow
 
-Give the saver to `compile`. From then on LangGraph stores the state after every step, under
-the `thread_id` that you choose:
+`LangGraphFlow` makes a compiled graph the handler of a state:
 
 ```python
 import operator
 from typing import Annotated, TypedDict
 
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
-from ferricstore import FlowClient
-from ferricstore.langgraph import FerricStoreSaver
+from ferricstore import JsonCodec, WorkflowClient, complete, transition
+from ferricstore.langgraph import LangGraphFlow
 
 
 class Chat(TypedDict):
@@ -55,131 +47,9 @@ builder = StateGraph(Chat)
 builder.add_node("answer", answer)
 builder.add_edge(START, "answer")
 builder.add_edge("answer", END)
-
-client = FlowClient.from_url("ferric://127.0.0.1:6388")
-chat = builder.compile(checkpointer=FerricStoreSaver(client))
-
-ann = {"configurable": {"thread_id": "chat-ann"}}
-chat.invoke({"messages": ["hello"]}, ann)
-print(chat.invoke({"messages": ["are you there?"]}, ann)["messages"])
-```
-
-```text
-['hello', 'reply 1', 'are you there?', 'reply 3']
-```
-
-The second call knew the first one, and it could have run on another machine. Use a new
-`thread_id` for each conversation, and never one for two users.
-
-When a conversation is over, remove it. Checkpoints stay until you do:
-
-```python
-FerricStoreSaver(client).delete_thread("chat-ann")
-print(chat.get_state(ann).values)
-```
-
-```text
-{}
-```
-
-### In asyncio programs
-
-Use the async client and saver with `ainvoke`:
-
-```python
-from ferricstore import AsyncFlowClient
-from ferricstore.langgraph import AsyncFerricStoreSaver
-
-
-async def main():
-    client = AsyncFlowClient.from_url("ferric://127.0.0.1:6388")
-    chat = builder.compile(checkpointer=AsyncFerricStoreSaver(client))
-    ben = {"configurable": {"thread_id": "chat-ben"}}
-    print((await chat.ainvoke({"messages": ["hi"]}, ben))["messages"])
-    await client.close()
-
-
-await main()
-```
-
-```text
-['hi', 'reply 1']
-```
-
-`AsyncFerricStoreSaver` refuses the sync methods `invoke`, `get` and `put`. The sync saver works
-with `ainvoke` too, from a thread.
-
-## Remember facts about a user
-
-The store is for what should outlive a conversation: a name, a preference, a past order. The
-first argument is the *namespace*, the place where the facts of one user are:
-
-```python
-from ferricstore.langgraph import FerricStoreStore
-
-memory = FerricStoreStore(client)
-about_ann = ("users", "ann")
-
-memory.put(about_ann, "food", {"likes": "pizza", "sure": 0.9})
-memory.put(about_ann, "music", {"likes": "jazz", "sure": 0.4})
-
-print(memory.get(about_ann, "food").value)
-print([fact.key for fact in memory.search(about_ann, filter={"sure": {"$gte": 0.8}})])
-```
-
-```text
-{'likes': 'pizza', 'sure': 0.9}
-['food']
-```
-
-Give it to the graph with `builder.compile(checkpointer=..., store=memory)`. Put the user's
-id, and the tenant's, into the namespace: then nobody reads the facts of somebody else.
-
-What it does not do yet: search by meaning (`query=` and `index=` are ignored) and forget by
-itself (`ttl=` raises `NotImplementedError`). `AsyncFerricStoreStore` has the same calls with
-`await`: `aget`, `aput`, `asearch`, `adelete`.
-
-## LangChain agents
-
-An agent of `create_agent` is a LangGraph graph, so it takes the same two:
-
-<!-- not run: needs a model and its key -->
-```python
-from langchain.agents import create_agent
-from langchain.tools import ToolRuntime, tool
-
-
-@tool
-def remember_name(user_id: str, name: str, runtime: ToolRuntime) -> str:
-    """Remember the user's name."""
-    if runtime.store is not None:
-        runtime.store.put(("users", user_id), "name", {"name": name})
-    return "saved"
-
-
-agent = create_agent(
-    model="openai:gpt-5.4",
-    tools=[remember_name],
-    checkpointer=FerricStoreSaver(client),
-    store=memory,
-)
-agent.invoke(
-    {"messages": [{"role": "user", "content": "My name is Ann."}]},
-    {"configurable": {"thread_id": "chat-ann"}},
-)
-```
-
-## Run a graph as a step of a workflow
-
-A graph by itself does not start again when its process dies. A workflow does. `LangGraphFlow`
-makes a compiled graph the handler of a state:
-
-```python
-from ferricstore import JsonCodec, WorkflowClient, complete, transition
-from ferricstore.langgraph import LangGraphFlow
+graph = builder.compile(checkpointer=InMemorySaver())  # for a test: see below
 
 flows = WorkflowClient.from_url("ferric://127.0.0.1:6388", codec=JsonCodec())
-graph = builder.compile(checkpointer=FerricStoreSaver(flows.flow))
 
 replies = flows.workflow(type="reply", initial_state="think")
 think = LangGraphFlow(graph, on_complete=lambda run, ctx: transition("send"))
@@ -242,9 +112,7 @@ asking.add_node("ask", ask)
 asking.add_edge(START, "ask")
 asking.add_edge("ask", END)
 
-decide = LangGraphFlow(
-    asking.compile(checkpointer=FerricStoreSaver(flows.flow)), interrupt_state="waiting"
-)
+decide = LangGraphFlow(asking.compile(checkpointer=InMemorySaver()), interrupt_state="waiting")
 refunds = flows.workflow(type="refund", initial_state="decide")
 
 
@@ -316,7 +184,7 @@ builder.add_edge(START, "notify")
 builder.add_edge("notify", END)
 
 notices = flows.workflow(type="notice", initial_state="notify")
-tell = LangGraphFlow(builder.compile(checkpointer=FerricStoreSaver(flows.flow)))
+tell = LangGraphFlow(builder.compile(checkpointer=InMemorySaver()))
 notices.state("notify")(lambda ctx: tell(ctx))
 
 notices.start("notice-1", payload={"euro": 5, "approved": False})
@@ -331,18 +199,35 @@ one mail for notice-1
 
 The context belongs to the handler that runs now. Do not keep it in the graph's state.
 
+## Where the steps of a graph are kept
+
+After every step LangGraph stores the state of the graph with a *checkpointer*. The next attempt
+reads it and goes on from there, so the checkpointer has to keep it where every worker finds it:
+
+| Checkpointer | Keeps it | For |
+| --- | --- | --- |
+| `InMemorySaver`, comes with LangGraph | in the memory of this process | tests, and the examples on this page |
+| `SqliteSaver`, from `langgraph-checkpoint-sqlite` | in a file | a small program on one machine |
+| `PostgresSaver`, from `langgraph-checkpoint-postgres` | in PostgreSQL | workers on several machines |
+
+With `InMemorySaver` an agent whose process died begins again, and one that waits for an answer
+cannot go on in another process. The server keeps the Flow in all three cases: its state, its
+attempts, and the payload that the graph began with.
+
 ## What to know
 
 - **Checkpoints hold everything your agent saw:** prompts, answers, results of tools. Treat them
   as [sensitive data](security.md#sensitive-data).
 - **A checkpoint does not make a tool safe to repeat.** A node that dies after it sent a mail
   runs again. Use an effect, or an idempotency key.
-- **Several applications on one server** need a prefix each:
-  `FerricStoreSaver(client, key_prefix="support:checkpoints")`. It is `langgraph:checkpoint`
-  otherwise, and `langgraph:store` for the store.
-- **Only whole threads can be deleted.** Copying a thread, deleting single runs and thinning out
-  old checkpoints are not there yet.
-- Writes to one thread wait for each other, across all processes. Reads do not wait.
 
-There are programs to run in [`examples/`](../examples): `langgraph_checkpoint.py` and
-`langgraph_flow.py`.
+[`examples/langgraph_flow.py`](../examples/langgraph_flow.py) is a whole program.
+
+## The checkpointer and store of this package
+
+`FerricStoreSaver`, `FerricStoreStore` and their `Async` twins are **legacy**. They keep their data
+with key-value commands, which `ferricstore2` does not have, also not an
+[embedded node](embedded.md): the first call ends with `is not supported by this server`. They
+stay in the package for programs that import them. Take a
+[checkpointer of LangGraph](#where-the-steps-of-a-graph-are-kept) in their place, and one of its
+stores for facts that several conversations share.

@@ -272,8 +272,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
             value_max_bytes: Leave out a named value larger than this many bytes;
-                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 and
-                FerricStore up to 0.12.26 send every value whole.
+                ``value_omitted`` of the job names it. ferricstore2 up to 0.2.13 sends every
+                value whole.
             block_ms: When nothing is due, let the server hold the claim up to this many
                 milliseconds and answer as soon as there is work. Less delay and fewer
                 requests than ``idle_sleep_s`` alone. ``0`` waits indefinitely at the server,
@@ -282,8 +282,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             idle_sleep_s: How long to wait after a claim that found nothing, in seconds.
             max_idle_sleep_s: Let that wait double each time up to this many seconds, so an
                 idle worker asks less often. The same as ``idle_sleep_s`` when left out.
-            protocol_wake_hints: ``True`` lets the server say when there is work. FerricStore
-                server only; with ferricstore2 use ``block_ms`` or a push subscription.
+            protocol_wake_hints: Kept for compatibility: ferricstore2 does not support it. Use
+                ``block_ms`` or a push subscription.
             fuse_complete_claim: ``True`` finishes a batch and claims the next one in one
                 request. It needs ``claim_payload=False`` and no ``claim_values``; a batch in
                 which a handler failed is finished on its own.

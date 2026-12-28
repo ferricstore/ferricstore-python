@@ -21,8 +21,8 @@ class SyncTopologyMsetMixin:
     def submit_mset_same_value(self, keys: Sequence[Any], value: Any) -> Future[Any]:
         """Write the same value to many keys without waiting for the answer.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
-        The value is sent once, whatever the number of keys. Use it to reset many counters.
+        Legacy command, kept for compatibility: ferricstore2 does not support it. The value is
+        sent once, whatever the number of keys. Use it to reset many counters.
 
         Args:
             keys: The keys. They must be on one shard: give them the same part in braces, such
@@ -61,8 +61,8 @@ class SyncTopologyMsetMixin:
     def submit_mset_payload(self, payload: bytes) -> Future[Any]:
         """Send the bytes of an ``MSET`` that was built before, without waiting.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
-        For programs that send the same bytes often, such as a benchmark.
+        Legacy command, kept for compatibility: ferricstore2 does not support it. For programs
+        that send the same bytes often, such as a benchmark.
 
         Args:
             payload: The body of the command, from ``build_protocol_command``.

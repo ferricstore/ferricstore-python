@@ -409,8 +409,7 @@ class TopologyProtocolAdapterPool(
         ``execute_batch`` does the same with a list you made yourself.
 
         Args:
-            transaction: Only ``False``. For all or nothing use ``FlowClient.transaction``, on a
-                FerricStore server.
+            transaction: Only ``False``. ferricstore2 has no transactions.
 
         Returns:
             A :class:`ProtocolPipeline`.
@@ -633,9 +632,6 @@ class TopologyProtocolAdapterPool(
 
         Use it when a command is slower than you expect: the trace tells waiting for the
         connection, sending and waiting for the server apart.
-
-        Needs ferricstore2, or a FerricStore server
-        with ``FERRICSTORE_NATIVE_TRACE_ENABLED=true``.
 
         Args:
             *args: The command's name, then its arguments.
@@ -980,7 +976,7 @@ class TopologyProtocolAdapterPool(
     def submit_mget(self, keys: Sequence[Any]) -> Future[Any]:
         """Read many keys without waiting for the answer.
 
-        Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+        Legacy command, kept for compatibility: ferricstore2 does not support it.
         ``FlowClient.mget`` waits and runs the values through the codec.
 
         Args:
@@ -1143,8 +1139,8 @@ class TopologyProtocolAdapterPool(
         """Ask the server to say when Flows are ready, and read that with ``wait_event``.
 
         An event is only a hint: claim afterwards. ``FlowClient.subscribe_flow_wake`` is the same.
-        Needs the FerricStore (Elixir) server; with ferricstore2 use ``block_ms`` on a claim, or
-        a push subscription.
+        Kept for compatibility: ferricstore2 does not support it. Use ``block_ms`` on a claim,
+        or a push subscription.
 
         One adapter has one such request: a new call replaces the old one. After a lost
         connection it is made again by itself.
