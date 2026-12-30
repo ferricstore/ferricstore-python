@@ -7,8 +7,8 @@ anchored to ``time.monotonic``.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import importlib
 import inspect
 import logging
 import math
@@ -16,7 +16,7 @@ import random
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ferricstore.errors import (
     FerricStoreError,
@@ -30,6 +30,15 @@ from ferricstore.temporary_login import (
     LoginExpiringEvent,
     TemporaryLoginRenewal,
 )
+
+if TYPE_CHECKING:
+    import asyncio
+
+
+def _asyncio() -> Any:
+    """Load ``asyncio`` lazily so sync client imports never pull it into ``sys.modules``."""
+    return importlib.import_module("asyncio")
+
 
 logger = logging.getLogger(__name__)
 
@@ -688,13 +697,14 @@ class AsyncLoginKeeper:
         if self._task is not None and not self._task.done():
             return
 
+        aio = _asyncio()
         try:
-            loop = asyncio.get_running_loop()
+            loop = aio.get_running_loop()
         except RuntimeError:
             return
         self._stopped = False
         self._triggered = False
-        self._wake = asyncio.Event()
+        self._wake = aio.Event()
         self._task = loop.create_task(self._run(), name="ferricstore-worker-login")
 
     def observe_claimed_jobs(self, jobs: Sequence[Any], *, lease_ms: int) -> None:
@@ -728,7 +738,7 @@ class AsyncLoginKeeper:
         task = self._task
         if task is not None and not task.done():
             try:
-                current = asyncio.current_task()
+                current = _asyncio().current_task()
             except RuntimeError:
                 current = None
             if task is not current:
@@ -744,12 +754,13 @@ class AsyncLoginKeeper:
         if task is None:
             return
 
-        current = asyncio.current_task()
+        aio = _asyncio()
+        current = aio.current_task()
         if task is current:
             return
         if not task.done():
             task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await aio.gather(task, return_exceptions=True)
 
     async def close(self) -> None:
         """Stop the renewal task permanently and await its cleanup."""
@@ -757,6 +768,7 @@ class AsyncLoginKeeper:
         await self.stop_and_wait()
 
     async def _run(self) -> None:
+        aio = _asyncio()
         username = self._username
         if not should_probe_login(username):
             return
@@ -766,12 +778,12 @@ class AsyncLoginKeeper:
             if renewal is None:
                 return
             await self._active_loop(assert_username, renewal)
-        except asyncio.CancelledError:
+        except aio.CancelledError:
             return
         finally:
             self._active = False
             self._next_wake_mono = None
-            current = asyncio.current_task()
+            current = aio.current_task()
             if self._task is current:
                 self._task = None
 
@@ -854,6 +866,7 @@ class AsyncLoginKeeper:
                 return
 
     async def _wait_until_scheduled(self, target_mono: float) -> None:
+        aio = _asyncio()
         self._next_wake_mono = target_mono
         wake = self._wake
         while not (self._closed or self._stopped):
@@ -864,13 +877,14 @@ class AsyncLoginKeeper:
             if remaining_s <= 0:
                 return
             if wake is None:
-                await asyncio.sleep(remaining_s)
+                await aio.sleep(remaining_s)
                 return
             wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=remaining_s)
+            with contextlib.suppress(aio.TimeoutError):
+                await aio.wait_for(wake.wait(), timeout=remaining_s)
 
     async def _wait_ms(self, delay_ms: int) -> None:
+        aio = _asyncio()
         deadline = time.monotonic() + max(delay_ms, 0) / 1000.0
         wake = self._wake
         while not (self._closed or self._stopped):
@@ -878,11 +892,11 @@ class AsyncLoginKeeper:
             if remaining_s <= 0:
                 return
             if wake is None:
-                await asyncio.sleep(remaining_s)
+                await aio.sleep(remaining_s)
                 return
             wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=remaining_s)
+            with contextlib.suppress(aio.TimeoutError):
+                await aio.wait_for(wake.wait(), timeout=remaining_s)
 
     async def _trigger_drain(self, renewal: TemporaryLoginRenewal, *, reason: str) -> None:
         if self._triggered:
