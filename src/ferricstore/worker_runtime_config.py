@@ -19,6 +19,10 @@ from ferricstore.config_validation import (
     validate_positive_int,
     validate_string_sequence,
 )
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    _validate_optional_login_expiring_callback,
+)
 from ferricstore.types import ExceptionPolicy, normalize_exception_policy
 from ferricstore.worker_core import validate_worker_idle_timing
 
@@ -54,6 +58,7 @@ class QueueWorkerRuntimeConfig:
     fuse_complete_claim: bool
     auto_partitions: bool
     close_client: bool | None
+    on_login_expiring: LoginExpiringCallback | None = None
 
     @classmethod
     def build(
@@ -90,6 +95,7 @@ class QueueWorkerRuntimeConfig:
         fuse_complete_claim: bool = False,
         auto_partitions: bool = False,
         close_client: bool | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> QueueWorkerRuntimeConfig:
         if state is not None and states is not None:
             raise ValueError("state and states are mutually exclusive")
@@ -178,6 +184,7 @@ class QueueWorkerRuntimeConfig:
         )
         auto_partitions = validate_bool(auto_partitions, name="auto_partitions")
         close_client = validate_optional_bool(close_client, name="close_client")
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
         return cls(
             states=resolved_states,
             partition_keys=resolved_partition_keys,
@@ -206,4 +213,5 @@ class QueueWorkerRuntimeConfig:
             fuse_complete_claim=fuse_complete_claim,
             auto_partitions=auto_partitions,
             close_client=close_client,
+            on_login_expiring=on_login_expiring,
         )

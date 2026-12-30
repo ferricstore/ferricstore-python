@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,6 +69,7 @@ class NegotiatedProtocolCapabilities:
     compact_stream_xadd: bool
     claim_preference: bool
     max_frame_bytes: int | None = None
+    server_now_ms: int | None = None
 
 
 def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
@@ -130,6 +132,8 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
                 )
 
     auth_required = _map_get(value, "auth_required") is True
+    raw_server_now = _map_get(value, "server_now_ms")
+    server_now_ms = raw_server_now if type(raw_server_now) is int and raw_server_now > 0 else None
     return NegotiatedProtocolCapabilities(
         max_response_bytes=max_response_bytes,
         compact_response_codecs=by_opcode,
@@ -141,6 +145,7 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         compact_stream_xadd=compact_stream_xadd,
         claim_preference=_map_get(capabilities, "claim_preference") is True,
         max_frame_bytes=server_max_frame_bytes,
+        server_now_ms=server_now_ms,
     )
 
 
@@ -169,6 +174,12 @@ def apply_hello_negotiation(adapter: Any, value: Any) -> NegotiatedProtocolCapab
     adapter._compact_pubsub_publish = negotiated.compact_pubsub_publish
     adapter._compact_stream_xadd = negotiated.compact_stream_xadd
     adapter._claim_preference = negotiated.claim_preference
+    if negotiated.server_now_ms is not None:
+        adapter._server_clock_sample = (
+            negotiated.server_now_ms,
+            int(time.monotonic() * 1000),
+            0,
+        )
     _reconfigure_frame_assembler(adapter)
     return negotiated
 
@@ -189,6 +200,7 @@ def reset_hello_negotiation(adapter: Any) -> None:
     adapter._compact_pubsub_publish = False
     adapter._compact_stream_xadd = False
     adapter._claim_preference = False
+    adapter._server_clock_sample = None
     assembler = getattr(adapter, "_response_frame_assembler", None)
     if assembler is not None:
         assembler.clear()

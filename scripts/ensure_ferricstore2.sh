@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.15"
+VERSION="0.2.17"
 
 if [[ -n "${FERRICSTORE_BINARY:-}" ]]; then
   if [[ ! -x "$FERRICSTORE_BINARY" ]]; then
@@ -37,16 +37,16 @@ platform="${os_part}-${arch_part}"
 
 case "$platform" in
   linux-x64)
-    expected_sha256="37864f9cf8dec43e931d04624c9edc54a7e101d4903fa6eb7cfab01432f4b28d"
+    expected_sha256="44d339b9c078e80094b7c913dd74d457ba94ef4b19f0607218b28d474d3351b0"
     ;;
   linux-arm64)
-    expected_sha256="73c6ad5743bb9d234676bb400e32ca4fb057ee30ae1a4fdafb022389b0da961e"
+    expected_sha256="ff10e8c7c29c35ff45ce2760dbe4ab33f70991533d6970c02f02119c80bce3fb"
     ;;
   darwin-arm64)
-    expected_sha256="7caf21a2be2e09e9835d9aafe0f8ec8573987328b1c97f9ad93987b098742f6f"
+    expected_sha256="9aa4dda45d706ce1f0cf7cc487d08b529b9eb5017b1b521f6f2a144377789746"
     ;;
   darwin-x64)
-    expected_sha256="2576d1b453067dd47c78660c6e69a24f8ba109789d875fabe064433bf86aa061"
+    expected_sha256="82923f77740c5f6aa7a13191b7559825867390bcb6ce4857880547914438bf72"
     ;;
   *)
     echo "No pinned ferricstore2 v${VERSION} release for platform: $platform" >&2

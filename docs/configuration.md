@@ -93,6 +93,7 @@ async workflow.
 | `claim_values` | none | Named values to load. | yes | at the state | yes | yes |
 | `exception_policy` | `"retry"` | See above. | yes | yes | yes | yes |
 | `reclaim_expired` | the server's, `True` | Also take Flows whose worker died. | yes | yes | no | no |
+| `on_login_expiring` | `None` | Callback invoked with `LoginExpiringEvent` when a self-renewing temporary login reaches `max_seconds` or is revoked/expired and the worker drains. | yes | yes | yes | yes |
 
 These are for workers that must do many thousand Flows a second. Measure before and after:
 

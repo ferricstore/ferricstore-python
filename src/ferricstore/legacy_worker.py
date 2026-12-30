@@ -13,7 +13,12 @@ from ferricstore.config_validation import (
     validate_string_sequence,
     validate_thread_wait_seconds,
 )
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    _validate_optional_login_expiring_callback,
+)
 from ferricstore.worker_core import validate_worker_idle_timing
+from ferricstore.worker_login import LoginKeeper
 from ferricstore.workflow_runtime import Workflow
 
 
@@ -37,6 +42,8 @@ class Worker:
         priority: The one priority it takes. All, highest first, when left out.
         reclaim_expired: Whether it takes Flows whose lease ran out.
         reclaim_ratio: How much of a claim goes to those first, in percent.
+        on_login_expiring: Optional callback invoked when a self-renewing temporary login
+            can no longer be renewed.
 
     Example:
         >>> from ferricstore import Worker, WorkflowClient
@@ -65,6 +72,7 @@ class Worker:
         priority: int | None = None,
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> None:
         """Make a worker for a workflow. Nothing is claimed yet.
 
@@ -86,6 +94,9 @@ class Worker:
             reclaim_expired: Whether to take Flows whose lease ran out as well. The server
                 does unless you say ``False``.
             reclaim_ratio: How much of a claim goes to those first, in percent.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker stops.
         """
         limit = validate_positive_int(limit, name="limit")
         resolved_states = (
@@ -116,6 +127,7 @@ class Worker:
             idle_sleep_s,
             max_idle_sleep_s,
         )
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
 
         self.workflow = workflow
         self.worker = worker
@@ -129,6 +141,7 @@ class Worker:
         self.priority = priority
         self.reclaim_expired = reclaim_expired
         self.reclaim_ratio = reclaim_ratio
+        self.on_login_expiring = on_login_expiring
         self._running = False
         self._stop_event = threading.Event()
 
@@ -145,17 +158,26 @@ class Worker:
         self._stop_event.clear()
         self._running = True
         idle_sleep_s = self.idle_sleep_s
-        while self._running:
-            processed = self.run_once()
-            if processed == 0:
-                if self._stop_event.wait(idle_sleep_s):
-                    break
-                idle_sleep_s = min(
-                    max(self.max_idle_sleep_s, self.idle_sleep_s),
-                    max(idle_sleep_s * 2, self.idle_sleep_s),
-                )
-            else:
-                idle_sleep_s = self.idle_sleep_s
+        keeper = LoginKeeper(
+            getattr(self.workflow, "client", None),
+            on_drain=lambda _event: self.stop(),
+            on_login_expiring=self.on_login_expiring,
+        )
+        keeper.start()
+        try:
+            while self._running:
+                processed = self.run_once()
+                if processed == 0:
+                    if self._stop_event.wait(idle_sleep_s):
+                        break
+                    idle_sleep_s = min(
+                        max(self.max_idle_sleep_s, self.idle_sleep_s),
+                        max(idle_sleep_s * 2, self.idle_sleep_s),
+                    )
+                else:
+                    idle_sleep_s = self.idle_sleep_s
+        finally:
+            keeper.close()
 
     def stop(self) -> None:
         """Let ``run_forever`` return after the batch it is working on.

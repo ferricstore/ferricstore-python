@@ -21,6 +21,7 @@ from ferricstore.client_helpers import (
 from ferricstore.errors import FerricStoreError
 from ferricstore.omitted_payloads import fill_omitted_payloads, omitted_payload_read
 from ferricstore.protocol_push_async import AsyncFlowPushSubscription
+from ferricstore.temporary_login import LoginExpiringCallback
 from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
@@ -48,6 +49,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         priority: int | None = None,
         include_state: bool = False,
         include_attributes: bool = False,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> AsyncFlowPushSubscription:
         """Let the server send due Flows to you as soon as there are any.
 
@@ -82,6 +84,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 milliseconds.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the subscription closes.
 
         Returns:
             The subscription. The Flows it sends have no payload: read it with ``get`` and
@@ -138,6 +143,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 prefer_window_ms=prefer_window_ms,
                 priority=priority,
                 decoder=partial(ClaimedFlow.from_compact_rows, type=type),
+                on_login_expiring=on_login_expiring,
             ),
         )
 

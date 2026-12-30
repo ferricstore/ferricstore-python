@@ -198,6 +198,24 @@ class AsyncProtocolAdapterPool:
         return events
 
     @property
+    def username(self) -> str | None:
+        """The configured username shared by the connections in this pool, if any."""
+        for adapter in self.adapters:
+            user = getattr(adapter, "username", None)
+            if isinstance(user, str) and user:
+                return user
+        return None
+
+    @property
+    def _server_clock_sample(self) -> tuple[int, int, int] | None:
+        newest: tuple[int, int, int] | None = None
+        for adapter in self.adapters:
+            sample = getattr(adapter, "_server_clock_sample", None)
+            if sample is not None and (newest is None or sample[1] > newest[1]):
+                newest = sample
+        return newest
+
+    @property
     def backpressure_scope(self) -> Any:
         """What names the server and user, so that clients of the same one slow down together."""
         scopes = tuple(

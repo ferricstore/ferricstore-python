@@ -40,7 +40,7 @@ pip install ferricstore
 Python 3.10 or newer. Then start a server on your machine:
 
 ```sh
-VERSION=0.2.15 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
+VERSION=0.2.17 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
 curl -L https://github.com/ferricstore/ferricstore2/releases/download/v$VERSION/ferricstore2-v$VERSION-$PLATFORM.tar.gz | tar -xz
 ./ferricstore2-v$VERSION-$PLATFORM/ferricstore2 --data-dir ./flows
 ```
@@ -100,6 +100,7 @@ other services an idempotency key.
 | [Governance](docs/governance.md) | Approvals, budgets, limits, and calls that must not happen twice. |
 | [Queries](docs/queries.md) and [history](docs/history.md) | What failed today, and why. Go back and run it again. |
 | [Push](docs/push.md) | The server sends the work, for things a user waits for. |
+| [Security](docs/security.md) | ACL users, temporary logins, and automatic worker self-renewal. |
 | [LangGraph and LangChain](docs/langgraph.md) | A graph as a step of a workflow, with retries and questions to a person. |
 | [Check a workflow](docs/check.md) | `python -m ferricstore.check .` finds states that lead nowhere before you run anything. |
 | [Key-value stores](docs/key-value.md) | Deprecated legacy KV API (not served by `ferricstore2`). |
@@ -110,7 +111,7 @@ other services an idempotency key.
 ## Server
 
 Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
-(`v0.2.15`), a single workflow-only binary for queues, workflows, schedules, governance,
+(`v0.2.17`), a single workflow-only binary for queues, workflows, schedules, governance,
 queries, and push delivery.
 
 Clients connect with `ferric://`, `ferrics://` (TLS), or `https://` (HTTP/1.1 JSON or

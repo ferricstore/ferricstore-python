@@ -27,6 +27,11 @@ from ferricstore.config_validation import (
 from ferricstore.lifecycle_core import (
     SyncCloseTaskRegistry,
 )
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    LoginExpiringEvent,
+    _validate_optional_login_expiring_callback,
+)
 from ferricstore.types import ClaimedFlow, FlowRecord
 from ferricstore.worker_core import (
     CloseDeadline,
@@ -47,6 +52,7 @@ from ferricstore.worker_drain import (
 )
 from ferricstore.worker_execution import wait_for_worker
 from ferricstore.worker_lease import LeaseKeeper, keeps_leases
+from ferricstore.worker_login import LoginKeeper
 from ferricstore.worker_recovery import ServerPauses, Settlement, concerns_one_batch
 from ferricstore.workflow_execution import apply_taken_batch, handle_held_batch, settled_result
 from ferricstore.workflow_routing import (
@@ -106,6 +112,7 @@ class WorkflowWorker:
         idle_sleep_s: float = 0.1,
         max_idle_sleep_s: float | None = None,
         apply_async_depth: int = 0,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> None:
         """Make a worker. ``workflow.worker(...)`` takes the same settings except ``workflow``.
 
@@ -144,6 +151,9 @@ class WorkflowWorker:
                 idle worker asks less often. The same as ``idle_sleep_s`` when left out.
             apply_async_depth: Handle up to this many batches in the background while the
                 next ones are claimed. ``0`` handles one batch after the other.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker begins draining.
 
         Raises:
             ValueError: The workflow has no states or not this one, both names of a pair were
@@ -189,6 +199,7 @@ class WorkflowWorker:
             idle_sleep_s,
             max_idle_sleep_s,
         )
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
 
         self.workflow = workflow
         self.worker = worker or f"{workflow.type}:workflow-worker:{uuid.uuid4().hex}"
@@ -237,6 +248,12 @@ class WorkflowWorker:
         self._drain = WorkerDrain()
         if keeps_leases(workflow.client, lease_renewal):
             self._drain.keeper = LeaseKeeper(workflow.client, self._drain, workflow.lease_ms)
+        self.on_login_expiring = on_login_expiring
+        self._login_keeper: LoginKeeper | None = LoginKeeper(
+            workflow.client,
+            on_drain=self._drain_for_expiring_login,
+            on_login_expiring=self.on_login_expiring,
+        )
         self._totals = WorkflowWorkerResult()
         self._apply_executor = (
             ThreadPoolExecutor(max_workers=apply_async_depth) if apply_async_depth > 0 else None
@@ -415,6 +432,8 @@ class WorkflowWorker:
         self._run_gate.synchronized(enter_loop)
         idle_sleep_s = self.idle_sleep_s
         pauses = ServerPauses(self.worker)
+        if self._login_keeper is not None:
+            self._login_keeper.start()
         try:
             while self._running and not self._stop_event.is_set():
                 try:
@@ -435,6 +454,8 @@ class WorkflowWorker:
                 else:
                     idle_sleep_s = self.idle_sleep_s
         finally:
+            if self._login_keeper is not None:
+                self._login_keeper.stop()
 
             def finish_loop() -> None:
                 self._running = False
@@ -442,6 +463,10 @@ class WorkflowWorker:
                     self._active_thread = None
 
             self._run_gate.synchronized(finish_loop)
+
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        self._drain.begin("login_expiring")
+        self.stop()
 
     def stop(self) -> None:
         """Ask the worker to end after the batch it is handling. It does not wait.
@@ -603,6 +628,13 @@ class WorkflowWorker:
                 else max(0.0, deadline.expires_at - time.monotonic())
             )
             self._drain.keeper.close(timeout=keeper_timeout)
+        if self._login_keeper is not None:
+            keeper_timeout = (
+                0.25
+                if deadline.expires_at is None
+                else max(0.0, deadline.expires_at - time.monotonic())
+            )
+            self._login_keeper.close(timeout=keeper_timeout)
         if self._apply_executor is not None:
             try:
                 deadline.check(timeout_message)
@@ -708,10 +740,15 @@ class WorkflowWorker:
             ),
             self.batch_size,
         )
+        if jobs and self._login_keeper is not None:
+            self._login_keeper.observe_claimed_jobs(
+                jobs, lease_ms=self.workflow.lease_ms(state_name)
+            )
         return self._merge_results(result, self._handle_claimed(jobs, state_name))
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
+        lease_ms = self.workflow.lease_ms(self.states[0])
         jobs = claim_within_limit(
             lambda limit: self.workflow.claim_client.claim_flows(
                 self.workflow.type,
@@ -719,7 +756,7 @@ class WorkflowWorker:
                 worker=self.worker,
                 partition_key=partition_key,
                 partition_keys=partition_keys,
-                lease_ms=self.workflow.lease_ms(self.states[0]),
+                lease_ms=lease_ms,
                 limit=limit,
                 priority=self.priority,
                 reclaim_expired=self.reclaim_expired,
@@ -732,6 +769,8 @@ class WorkflowWorker:
             ),
             self.batch_size,
         )
+        if jobs and self._login_keeper is not None:
+            self._login_keeper.observe_claimed_jobs(jobs, lease_ms=lease_ms)
         stamp_jobs(jobs, self.workflow.type, None)
         return self._handle_claimed(jobs, None)
 

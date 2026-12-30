@@ -16,7 +16,7 @@ pip install -e ".[dev]"
 
 ## Start ferricstore2
 
-Download (or reuse) the pinned `ferricstore2 v0.2.15` binary and start a local node:
+Download (or reuse) the pinned `ferricstore2 v0.2.17` binary and start a local node:
 
 ```bash
 FERRICSTORE_BINARY="$(scripts/ensure_ferricstore2.sh)"
@@ -70,13 +70,13 @@ FERRICSTORE_BINARY="$(scripts/ensure_ferricstore2.sh)" \
   pytest tests/integration/test_documentation_examples_integration.py
 ```
 
-Run the native TCP integration suite against the pinned `ferricstore2 v0.2.15` binary:
+Run the native TCP integration suite against the pinned `ferricstore2 v0.2.17` binary:
 
 ```bash
 scripts/run_native_integration.sh
 ```
 
-The runner downloads (or reuses cached) `ferricstore2 v0.2.15`, verifies its SHA-256
+The runner downloads (or reuses cached) `ferricstore2 v0.2.17`, verifies its SHA-256
 checksum, starts a fresh server with a temporary data directory, runs the integration tests
 (including the documentation examples), and stops the server afterward. Pass a test path or
 normal pytest selectors to narrow a run:

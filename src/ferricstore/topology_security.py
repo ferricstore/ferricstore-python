@@ -198,10 +198,38 @@ def _normalized_hosts(hosts: Sequence[str]) -> set[str]:
     return {host.lower() for host in hosts if host}
 
 
+def sanitize_url_for_scope(url: str) -> str:
+    """Return a URL string with any password removed so scopes and logs never leak secrets."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    userinfo = f"{parsed.username}@" if parsed.username is not None else ""
+    return f"{parsed.scheme}://{userinfo}{host}{port}{parsed.path}"
+
+
+def configured_seed_username(
+    urls: Sequence[str],
+    adapter_kwargs: Mapping[str, Any],
+) -> str | None:
+    """Return the configured username from explicit adapter kwargs or seed URLs."""
+    explicit = adapter_kwargs.get("username")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    for url in urls:
+        parsed = urlparse(url)
+        if parsed.username is not None:
+            return unquote(parsed.username)
+    return None
+
+
 __all__ = [
     "EndpointPolicy",
     "EndpointValidator",
     "TopologyEndpointTrust",
+    "configured_seed_username",
+    "sanitize_url_for_scope",
     "seed_urls_by_endpoint",
     "validate_seed_credential_consistency",
     "validate_topology_configuration",

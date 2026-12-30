@@ -51,6 +51,11 @@ from ferricstore.lifecycle_core import (
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.producer_commands import create_items
 from ferricstore.retry_policy import RetryPolicy
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    LoginExpiringEvent,
+    _validate_optional_login_expiring_callback,
+)
 from ferricstore.types import (
     CreateItem,
     FlowStatePolicyLike,
@@ -66,6 +71,7 @@ from ferricstore.worker_core import (
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S
 from ferricstore.worker_lease import AsyncLeaseKeeper
+from ferricstore.worker_login import AsyncLoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 
@@ -121,6 +127,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         on_error: AsyncErrorMode | None = None,
         prefer_partitions: PreferredPartitions | None = None,
         prefer_window_ms: int | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -178,6 +185,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
                 Needs ferricstore2 0.2.12 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker begins draining.
         """
         workers = validate_positive_int(workers, name="workers")
         _validate_auto_partition_workers(workers)
@@ -229,6 +239,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             else None
         )
         ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             workers=workers,
             concurrency=concurrency,
@@ -286,6 +297,12 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self.on_error = resolved_on_error
         self.prefer_partitions = prefer_partitions
         self.prefer_window_ms = prefer_window_ms
+        self.on_login_expiring = on_login_expiring
+        self._login_keeper = AsyncLoginKeeper(
+            self.client,
+            on_drain=self._drain_for_expiring_login,
+            on_login_expiring=self.on_login_expiring,
+        )
         try:
             self._wake_coordinator = (
                 AsyncFlowWakeCoordinator(
@@ -407,6 +424,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         old_workers = self._workers
         self._workers = [self._build_worker(index) for index in range(self.workers)]
         self._tasks = [worker.start(handler) for worker in self._workers]
+        self._login_keeper.start()
         for old_worker in old_workers:
             old_worker._drain.reset()
             keeper = old_worker._drain.keeper
@@ -439,6 +457,13 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             self.stop()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+        finally:
+            await self._login_keeper.stop_and_wait()
+
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        for worker in self._workers:
+            worker._drain.begin("login_expiring")
+        self.stop()
 
     def stop(self) -> None:
         """Ask the claim loops to end. Handlers that run may finish; await ``join`` for that.
@@ -584,6 +609,7 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         # attempted, so transports can now be retired without racing work.
         self._workers.clear()
         self._tasks.clear()
+        await self._login_keeper.close()
         return worker_error, worker_traceback
 
     async def _close_wake(
@@ -685,6 +711,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             wake_coordinator=self._wake_coordinator,
             prefer_partitions=self.prefer_partitions,
             prefer_window_ms=self.prefer_window_ms,
+            on_login_expiring=self.on_login_expiring,
+            _login_keeper=self._login_keeper,
         )
 
 

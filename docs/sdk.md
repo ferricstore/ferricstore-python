@@ -119,7 +119,7 @@ print("ferricstore", ferricstore.__version__)
 ferricstore ...
 ```
 
-This SDK targets Rust `ferricstore2` (`v0.2.15`). Calls that need a newer server release say
+This SDK targets Rust `ferricstore2` (`v0.2.17`). Calls that need a newer server release say
 so in their comments. A server that does not know a call refuses it with an error; nothing
 else happens.
 

@@ -8,6 +8,7 @@ from typing import Any, cast
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_push import SyncFlowPushSubscription, push_return_mode
+from ferricstore.temporary_login import LoginExpiringCallback
 from ferricstore.types import ClaimedFlow
 
 
@@ -21,6 +22,7 @@ class _ClientPushMixin(_ClientMixinBase):
         max_batch: int = 32,
         include_state: bool = False,
         include_attributes: bool = False,
+        on_login_expiring: LoginExpiringCallback | None = None,
         **options: Any,
     ) -> SyncFlowPushSubscription:
         """Let the server send due Flows to you as soon as there are any.
@@ -40,6 +42,9 @@ class _ClientPushMixin(_ClientMixinBase):
                 from.
             include_attributes: ``True`` asks for the attributes too. ferricstore2 up to
                 0.2.13 sends them empty: read them with ``get``.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the subscription closes.
             **options: ``state`` (every state when left out; Flows whose lease ran out come
                 from any state all the same), ``lease_ms`` (30,000),
                 ``partition_key`` or ``partition_keys`` (only Flows created without a
@@ -88,6 +93,7 @@ class _ClientPushMixin(_ClientMixinBase):
                 max_batch=max_batch,
                 return_mode=return_mode,
                 decoder=partial(ClaimedFlow.from_compact_rows, type=type),
+                on_login_expiring=on_login_expiring,
                 **options,
             ),
         )

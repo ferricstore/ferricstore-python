@@ -43,6 +43,12 @@ from ferricstore.protocol_framing import send_frames as _send_frames
 from ferricstore.protocol_negotiation import validate_request_frame_size
 from ferricstore.protocol_pipeline_codec import _command_wait_s
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    LoginExpiringEvent,
+    _validate_optional_login_expiring_callback,
+)
+from ferricstore.worker_login import LoginKeeper
 
 
 def adapter_supports_flow_push(adapter: Any) -> bool:
@@ -322,6 +328,7 @@ def sync_open_push_subscription(
     prefer_partitions: Sequence[str | bytes] | None = None,
     prefer_window_ms: int | None = None,
     decoder: Callable[[list[list[Any]]], Any] | None = None,
+    on_login_expiring: LoginExpiringCallback | None = None,
 ) -> SyncFlowPushSubscription:
     """Open a push subscription on a connection.
 
@@ -350,6 +357,9 @@ def sync_open_push_subscription(
             milliseconds.
         decoder: Turns the server's rows into what ``recv`` returns. The rows themselves when
             left out.
+        on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+            when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+            or is revoked/expired and the subscription closes.
 
     Returns:
         A subscription, with ``recv``, ``grant_credits`` and ``close``.
@@ -367,6 +377,7 @@ def sync_open_push_subscription(
         >>> jobs.close()
         >>> adapter.close()
     """
+    on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
     claim_payload = build_push_claim_payload(
         flow_type=flow_type,
         worker=worker,
@@ -409,7 +420,15 @@ def sync_open_push_subscription(
         with lock:
             subs.pop(sub_id, None)
         raise
-    return SyncFlowPushSubscription(adapter, sub_id, lane_id, inbox, decoder=decoder)
+    return SyncFlowPushSubscription(
+        adapter,
+        sub_id,
+        lane_id,
+        inbox,
+        decoder=decoder,
+        lease_ms=lease_ms,
+        on_login_expiring=on_login_expiring,
+    )
 
 
 class SyncFlowPushSubscription:
@@ -441,6 +460,8 @@ class SyncFlowPushSubscription:
         inbox: queue.Queue[tuple[str, Any]],
         *,
         decoder: Callable[[list[list[Any]]], Any] | None = None,
+        lease_ms: int = 30_000,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> None:
         """Take over an accepted subscription. ``open_push_subscription`` does this.
 
@@ -451,13 +472,28 @@ class SyncFlowPushSubscription:
             inbox: Where the connection puts what the server sends.
             decoder: Turns the server's rows into what ``recv`` returns. The rows as they came when
                 left out.
+            lease_ms: Lease duration in milliseconds used to calibrate server clock on delivery.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the subscription closes.
         """
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
         self._adapter = adapter
         self.subscription_id = subscription_id
         self._lane_id = lane_id
         self._inbox = inbox
         self._decoder = decoder
+        self._lease_ms = lease_ms
         self._closed = False
+        self._login_keeper = LoginKeeper(
+            adapter,
+            on_drain=self._drain_for_expiring_login,
+            on_login_expiring=on_login_expiring,
+        )
+        self._login_keeper.start()
+
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        self.close()
 
     @property
     def closed(self) -> bool:
@@ -490,7 +526,10 @@ class SyncFlowPushSubscription:
         except queue.Empty:
             return None
         if kind == "jobs":
-            return self._decoder(payload) if self._decoder is not None else payload
+            jobs = self._decoder(payload) if self._decoder is not None else payload
+            if isinstance(jobs, Sequence):
+                self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self._lease_ms)
+            return jobs
         self._closed = True
         if isinstance(payload, BaseException):
             raise payload
@@ -555,6 +594,7 @@ class SyncFlowPushSubscription:
             True
         """
         if self._closed:
+            self._login_keeper.close()
             return
         self._closed = True
         sync_unregister_push_subscription(self._adapter, self.subscription_id)
@@ -567,6 +607,7 @@ class SyncFlowPushSubscription:
                 _FLAG_CUSTOM_PAYLOAD,
             )
             self._adapter._response_value(response)
+        self._login_keeper.close()
 
     def __enter__(self) -> SyncFlowPushSubscription:
         """Give the subscription, so that ``with`` closes it at the end."""

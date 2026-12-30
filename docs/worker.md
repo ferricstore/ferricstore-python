@@ -307,6 +307,60 @@ Handing back requires `ferricstore2` 0.2.11 or newer.
 | `stop()` | finish | are done as well |
 | `close()` | finish within 5 seconds, or it raises `CloseTimeoutError` | are done as well |
 
+## Temporary logins and automatic self-renewal
+
+Needs `ferricstore2` 0.2.17 or newer.
+
+When a worker (`QueueFlowWorker`, `AsyncQueueFlowWorker`, `WorkflowWorker`, `AsyncWorkflow`,
+or a push subscription) connects using a temporary login issued with `max_seconds`, the SDK
+automatically keeps the login alive with zero extra configuration:
+
+- Static/default users (`username=None`, `""`, or `"default"`) perform no probe and send zero
+  extra commands.
+- Non-default logins send an initial `ACL RENEW <username> TTL 604800` probe on worker start.
+  Static users and non-renewable logins (issued without `max_seconds`) silently disable renewal
+  with no errors or retries.
+- Renewable logins schedule background renewals centered at half of the remaining lifetime
+  with random jitter (±20% of half-time), clamped to any remaining headroom before
+  `max_expires_at_ms`.
+- **Clock-skew safety**: the SDK never relies blindly on local wall time. Reaching
+  `max_expires_at_ms` is checked purely against server timestamps
+  (`expires_at_ms >= max_expires_at_ms`). Remaining time is tracked on `time.monotonic()`
+  calibrated from server timing hints, HTTP `Date` headers (with a conservative 1 s margin),
+  and Flow claim lease deadlines, with a bounded fallback if local wall time is skewed before
+  calibration.
+- **Graceful drain at `MAX` or revocation**: when `expires_at_ms >= max_expires_at_ms` or an
+  active login is revoked/expired, the worker immediately stops claiming new Flows, lets active
+  handlers finish cleanly, invokes `on_login_expiring(event)` (with a `LoginExpiringEvent`
+  containing `username`, `expires_at_ms`, `max_expires_at_ms`, and `reason` — never the
+  password), and exits cleanly.
+
+<!-- not run: waits until the temporary login reaches max_seconds -->
+```python
+from ferricstore import LoginExpiringEvent, QueueClient
+
+
+def on_expiring(event: LoginExpiringEvent) -> None:
+    print(f"Draining worker for {event.username}: {event.reason}")
+
+
+worker_client = QueueClient.from_url(
+    "ferrics://db.example.com:6388",
+    username=login.username,
+    password=login.password,
+)
+worker = worker_client.queue(type="email").worker(
+    partition_key="shop-7",
+    on_login_expiring=on_expiring,
+)
+worker.run(send_email)
+worker.close()
+worker_client.close()
+```
+
+You can also set `on_login_expiring` once on `WorkerConfig` to apply it across every worker
+created by a client.
+
 ## The older `Worker` class
 
 `Worker` runs the handlers of one [workflow](workflow.md) in a small loop.

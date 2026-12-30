@@ -76,6 +76,8 @@ from ferricstore.topology_lifecycle import (
 from ferricstore.topology_security import (
     TopologyEndpointTrust,
     TopologyRuntimeConfig,
+    configured_seed_username,
+    sanitize_url_for_scope,
     seed_urls_by_endpoint,
     validate_seed_credential_consistency,
     validate_topology_configuration,
@@ -247,9 +249,33 @@ class TopologyProtocolAdapterPool(
         return events
 
     @property
+    def username(self) -> str | None:
+        """The configured username shared across this topology pool's endpoints, if any."""
+        configured = configured_seed_username(self.seed_urls, getattr(self, "_adapter_kwargs", {}))
+        if configured is not None:
+            return configured
+        for adapter in list(getattr(self, "_adapters", {}).values()):
+            user = getattr(adapter, "username", None)
+            if isinstance(user, str) and user:
+                return user
+        return None
+
+    @property
+    def _server_clock_sample(self) -> tuple[int, int, int] | None:
+        newest: tuple[int, int, int] | None = None
+        for adapter in list(getattr(self, "_adapters", {}).values()):
+            sample = getattr(adapter, "_server_clock_sample", None)
+            if sample is not None and (newest is None or sample[1] > newest[1]):
+                newest = sample
+        return newest
+
+    @property
     def backpressure_scope(self) -> Any:
         """What names the server and user, so that clients of the same one slow down together."""
-        return ("topology-protocol", tuple(sorted(self.seed_urls)))
+        return (
+            "topology-protocol",
+            tuple(sorted(sanitize_url_for_scope(url) for url in self.seed_urls)),
+        )
 
     def wait_event(self, timeout: float | None = None) -> Any | None:
         """Wait for the next message the server sent by itself, such as a wake-up for ready Flows.

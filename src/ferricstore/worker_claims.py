@@ -16,9 +16,11 @@ from ferricstore.claim_limits import claim_within_limit, limit_is_full
 from ferricstore.claim_preference import ClaimPreference
 from ferricstore.client_core import FlowClient
 from ferricstore.errors import GovernanceError
+from ferricstore.temporary_login import LoginExpiringEvent
 from ferricstore.worker_completion import FlowJob, _HandledBatch
 from ferricstore.worker_core import CloseDeadline, SyncWorkerRunGate
 from ferricstore.worker_drain import HeldJobs, WorkerDrain
+from ferricstore.worker_login import LoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 
 #: A function that handles one claimed Flow.
@@ -81,11 +83,15 @@ class SyncWorkerClaimMixin:
         _completion_executor: ThreadPoolExecutor | None
         _drain: WorkerDrain
         _executor: ThreadPoolExecutor | None
+        _login_keeper: LoginKeeper | None
         _partition_cursor: int
         _pending_claims: list[_PendingClaim]
         _pending_completions: deque[Future[QueueFlowWorkerResult]]
         _run_gate: SyncWorkerRunGate
         _stop_event: threading.Event
+
+        def stop(self) -> None:
+            """Stop claiming new work."""
 
         def _drain_pending_completions(
             self,
@@ -153,6 +159,10 @@ class SyncWorkerClaimMixin:
             self._pending_claims.append(pending)
             pending.future.add_done_callback(partial(self._hold_claimed_ahead, pending))
 
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        self._drain.begin("login_expiring")
+        self.stop()
+
     def _claimed_ahead(
         self,
         partition_key: str | bytes | None,
@@ -160,7 +170,10 @@ class SyncWorkerClaimMixin:
         ahead: Future[list[FlowJob]],
     ) -> list[FlowJob]:
         try:
-            return ahead.result()
+            jobs = ahead.result()
+            if jobs and self._login_keeper is not None:
+                self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
+            return jobs
         except GovernanceError as error:
             if limit_is_full(error) and self._stop_event.is_set():
                 return []
@@ -355,7 +368,10 @@ class SyncWorkerClaimMixin:
                 ),
             )
 
-        return claim_within_limit(claim, limit, ahead=ahead)
+        jobs = claim_within_limit(claim, limit, ahead=ahead)
+        if jobs and self._login_keeper is not None:
+            self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
+        return jobs
 
     def _should_scan_owned_partitions_before_blocking(self) -> bool:
         return (

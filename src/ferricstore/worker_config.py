@@ -19,6 +19,10 @@ from ferricstore.config_validation import (
     validate_positive_int,
     validate_string_sequence,
 )
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    _validate_optional_login_expiring_callback,
+)
 
 _SERVER_SHARD_LIMIT = 1024
 
@@ -196,6 +200,9 @@ class WorkerConfig:
             nothing, in seconds.
         partial_claim_cooldown_s: How long not to ask a partition again after it had
             less than a full batch, in seconds.
+        on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+            when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+            or is revoked/expired and the worker begins draining.
 
     Example:
         Twenty e-mails at a time, each held for a minute::
@@ -238,6 +245,7 @@ class WorkerConfig:
     empty_claim_cooldown_s: float | None = None
     partial_claim_cooldown_s: float | None = None
     lease_renewal: bool | None = None
+    on_login_expiring: LoginExpiringCallback | None = None
 
     def __post_init__(self) -> None:
         """Refuse values that could not work, before anything is sent."""
@@ -269,6 +277,7 @@ class WorkerConfig:
                 name="server_shards",
                 maximum=_SERVER_SHARD_LIMIT,
             )
+        _validate_optional_login_expiring_callback(self.on_login_expiring)
 
     def to_kwargs(self, allowed: set[str] | frozenset[str] | None = None) -> dict[str, Any]:
         """Turn the settings that are set into arguments for a worker.
