@@ -18,6 +18,16 @@ from ferricstore.client_helpers import (
     _normalize_admin_response,
     _parse_acl_user,
 )
+from ferricstore.temporary_login import (
+    IssuedTemporaryLogin,
+    TemporaryLogin,
+    TemporaryLoginRenewal,
+    _build_issue_temporary_login_args,
+    _build_list_temporary_logins_args,
+    _build_renew_temporary_login_args,
+    _build_revoke_temporary_logins_args,
+    _translate_temporary_login_error,
+)
 
 
 class _AsyncClientManagementMixin(_AsyncClientMixinBase):
@@ -148,6 +158,218 @@ class _AsyncClientManagementMixin(_AsyncClientMixinBase):
             'OK'
         """
         return _normalize_admin_response(await self.executor.execute_command("ACL", "SAVE"))
+
+    async def issue_temporary_login(
+        self,
+        *,
+        ttl_seconds: int,
+        rules: Sequence[str],
+        max_seconds: int | None = None,
+        name: str | None = None,
+        types: Sequence[str] = (),
+    ) -> TemporaryLogin:
+        """Issue a short-lived temporary login for a worker or job (``ACL ISSUE``).
+
+        The server generates a random username and password, scopes the login to ``rules``
+        (and optional Flow ``types``), and expires it automatically after ``ttl_seconds``.
+        Pass ``max_seconds`` to let the temporary login renew itself up to that hard cap;
+        workers using such a login renew automatically without extra configuration.
+
+        Needs ``ferricstore2`` 0.2.17 or newer.
+
+        Args:
+            ttl_seconds: Initial lifetime in seconds, from 1 to 604,800 (7 days).
+            rules: Non-empty sequence of ACL rules for the login, such as
+                ``("~acme:*", "+@worker")``.
+            max_seconds: Hard total lifetime cap in seconds, from ``ttl_seconds`` to
+                604,800. Leave out for a non-renewable login.
+            name: Optional prefix for the generated username (1 to 64 ASCII characters
+                matching ``[A-Za-z0-9._-]+``).
+            types: Optional Flow type names the login may operate on (each non-empty, up
+                to 128 UTF-8 bytes).
+
+        Returns:
+            A :class:`TemporaryLogin` holding the generated username, one-time password,
+            and server-clock deadlines.
+
+        Raises:
+            ValueError: Any argument is out of range or malformed. Nothing is sent.
+            FerricStoreError: The server refused the command, does not support temporary
+                logins yet (older than 0.2.17), or needs ``CLUSTER.UPGRADE FINALIZE``.
+
+        Example:
+            >>> login = await client.issue_temporary_login(
+            ...     ttl_seconds=60,
+            ...     max_seconds=300,
+            ...     name="mailer",
+            ...     types=("mail",),
+            ...     rules=("~acme:*", "+@worker"),
+            ... )
+            >>> login.username.startswith("mailer.") and login.can_self_renew
+            True
+            >>> await client.revoke_temporary_logins(login.username)
+            1
+        """
+        args = _build_issue_temporary_login_args(
+            ttl_seconds=ttl_seconds,
+            rules=rules,
+            max_seconds=max_seconds,
+            name=name,
+            types=types,
+        )
+        try:
+            response = await self.executor.execute_command(*args)
+        except Exception as exc:
+            translated = _translate_temporary_login_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return TemporaryLogin.from_resp(response)
+
+    async def renew_temporary_login(
+        self,
+        username: str,
+        *,
+        ttl_seconds: int,
+    ) -> TemporaryLoginRenewal:
+        """Extend the lifetime of an active temporary login (``ACL RENEW``).
+
+        May be called by the issuer or, when issued with ``max_seconds``, by the temporary
+        login itself (clamped by the server to its initial TTL and ``max_expires_at_ms``).
+
+        Needs ``ferricstore2`` 0.2.17 or newer.
+
+        Args:
+            username: Temporary login username to extend.
+            ttl_seconds: Requested TTL in seconds, from 1 to 604,800 (7 days).
+
+        Returns:
+            A :class:`TemporaryLoginRenewal` with the updated server-clock deadlines.
+
+        Raises:
+            ValueError: ``username`` is empty or ``ttl_seconds`` is out of range.
+            FerricStoreError: The login does not exist, was revoked, cannot be renewed, or
+                the server does not support temporary logins.
+
+        Example:
+            >>> login = await client.issue_temporary_login(
+            ...     ttl_seconds=30, max_seconds=120, rules=("~acme:*", "+@worker")
+            ... )
+            >>> renewal = await client.renew_temporary_login(login.username, ttl_seconds=60)
+            >>> renewal.expires_at_ms >= login.expires_at_ms
+            True
+            >>> await client.revoke_temporary_logins(login.username)
+            1
+        """
+        args = _build_renew_temporary_login_args(username, ttl_seconds=ttl_seconds)
+        try:
+            response = await self.executor.execute_command(*args)
+        except Exception as exc:
+            translated = _translate_temporary_login_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return TemporaryLoginRenewal.from_resp(response)
+
+    async def revoke_temporary_logins(
+        self,
+        usernames: Sequence[str] | str | None = None,
+        *,
+        all_logins: bool = False,
+        issued_by: str | None = None,
+    ) -> int:
+        """Revoke one or more active temporary logins immediately (``ACL REVOKE``).
+
+        Active connections authenticated with a revoked login are terminated by the server.
+        Provide exactly one target mode: specific ``usernames``, ``all_logins=True``, or
+        ``issued_by`` (optionally with ``all_logins=True``).
+
+        Needs ``ferricstore2`` 0.2.17 or newer.
+
+        Args:
+            usernames: One temporary login username or a non-empty sequence of usernames.
+                Cannot be combined with ``all_logins`` or ``issued_by``.
+            all_logins: ``True`` revokes every temporary login issued by the caller (or by
+                ``issued_by`` when given).
+            issued_by: Revoke every temporary login issued by this static account
+                (``ACL REVOKE ALL BY <issuer>``).
+
+        Returns:
+            Number of temporary logins revoked.
+
+        Raises:
+            ValueError: Target arguments are missing, empty, or ambiguous.
+            FerricStoreError: The server refused the command or does not support temporary
+                logins.
+
+        Example:
+            >>> login = await client.issue_temporary_login(
+            ...     ttl_seconds=60, rules=("~acme:*", "+@worker")
+            ... )
+            >>> await client.revoke_temporary_logins(login.username)
+            1
+        """
+        args = _build_revoke_temporary_logins_args(
+            usernames, all_logins=all_logins, issued_by=issued_by
+        )
+        try:
+            response = await self.executor.execute_command(*args)
+        except Exception as exc:
+            translated = _translate_temporary_login_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return int(response)
+
+    async def list_temporary_logins(
+        self,
+        *,
+        all_logins: bool = False,
+        issued_by: str | None = None,
+    ) -> builtins.list[IssuedTemporaryLogin]:
+        """List live temporary logins visible to the caller (``ACL ISSUED``).
+
+        With no arguments, lists logins issued by the current user. Pass ``all_logins=True``
+        or ``issued_by`` to inspect logins across issuers (requires admin permission).
+
+        Needs ``ferricstore2`` 0.2.17 or newer.
+
+        Args:
+            all_logins: ``True`` lists every live temporary login across all issuers
+                (``ACL ISSUED ALL``). Mutually exclusive with ``issued_by``.
+            issued_by: List live temporary logins issued by this static account
+                (``ACL ISSUED BY <issuer>``). Mutually exclusive with ``all_logins=True``.
+
+        Returns:
+            List of :class:`IssuedTemporaryLogin` records.
+
+        Raises:
+            ValueError: ``all_logins=True`` and ``issued_by`` were both given, or
+                ``issued_by`` is empty.
+            FerricStoreError: The server refused the command or does not support temporary
+                logins.
+
+        Example:
+            >>> login = await client.issue_temporary_login(
+            ...     ttl_seconds=60, rules=("~acme:*", "+@worker")
+            ... )
+            >>> any(
+            ...     item.username == login.username
+            ...     for item in await client.list_temporary_logins()
+            ... )
+            True
+            >>> await client.revoke_temporary_logins(login.username)
+            1
+        """
+        args = _build_list_temporary_logins_args(all_logins=all_logins, issued_by=issued_by)
+        try:
+            response = await self.executor.execute_command(*args)
+        except Exception as exc:
+            translated = _translate_temporary_login_error(exc)
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return IssuedTemporaryLogin.list_from_resp(response)
 
     async def ensure_namespace(
         self,

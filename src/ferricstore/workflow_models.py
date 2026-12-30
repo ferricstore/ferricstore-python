@@ -72,6 +72,7 @@ WORKFLOW_WORKER_CONFIG_KEYS = frozenset(
         "idle_sleep_s",
         "max_idle_sleep_s",
         "apply_async_depth",
+        "on_login_expiring",
     }
 )
 

@@ -262,6 +262,15 @@ class HttpAdapter:
         return cls(url, **kwargs)
 
     @property
+    def username(self) -> str | None:
+        """The HTTP Basic authentication username configured for this adapter, if any."""
+        return self._transport.username
+
+    @property
+    def _server_clock_sample(self) -> tuple[int, int, int] | None:
+        return self._transport._last_server_clock_sample
+
+    @property
     def backpressure_scope(self) -> tuple[str, str]:
         """What names the server, so that clients of the same one slow down together."""
         return ("http", self._transport.base_url)
@@ -680,6 +689,15 @@ class AsyncHttpAdapter:
             >>> await adapter.close()
         """
         return cls(url, **kwargs)
+
+    @property
+    def username(self) -> str | None:
+        """The HTTP Basic authentication username configured for this adapter, if any."""
+        return self._sync.username
+
+    @property
+    def _server_clock_sample(self) -> tuple[int, int, int] | None:
+        return self._sync._server_clock_sample
 
     @property
     def backpressure_scope(self) -> tuple[str, str]:

@@ -36,6 +36,7 @@ from ferricstore.lifecycle_core import (
     AsyncCloseTaskRegistry,
     await_cancellation_safe,
 )
+from ferricstore.temporary_login import LoginExpiringCallback, LoginExpiringEvent
 from ferricstore.types import (
     ClaimedFlow,
     ExceptionPolicy,
@@ -57,6 +58,7 @@ from ferricstore.worker_drain import (
     drain_async_worker,
 )
 from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
+from ferricstore.worker_login import AsyncLoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
 from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
@@ -106,6 +108,7 @@ ASYNC_QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "protocol_wake_hints",
         "fuse_complete_claim",
         "exception_policy",
+        "on_login_expiring",
     }
 )
 
@@ -156,6 +159,7 @@ ASYNC_WORKFLOW_CONFIG_KEYS = frozenset(
         "claim_values",
         "claim_payload",
         "value_max_bytes",
+        "on_login_expiring",
     }
 )
 
@@ -244,6 +248,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         command_connections: int | None = None,
         claim_connections: int | None = None,
         wake_coordinator: AsyncFlowWakeCoordinator | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
+        _login_keeper: AsyncLoginKeeper | None = None,
     ) -> None:
         """Prepare a worker. Nothing runs before ``run``, ``start`` or ``run_once``.
 
@@ -311,6 +317,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 ``claim_client`` is an address.
             wake_coordinator: Shares one wake-up subscription among workers.
                 ``AsyncQueueFlow`` sets it.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker begins draining.
         """
         server_shards = _validate_server_shards(server_shards)
         runtime_config = QueueWorkerRuntimeConfig.build(
@@ -342,11 +351,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             fuse_complete_claim=fuse_complete_claim,
             auto_partitions=auto_partitions,
             close_client=close_client,
+            on_login_expiring=on_login_expiring,
         )
-        if runtime_config.partition_keys is not None:
-            resolved_partition_keys = runtime_config.partition_keys
-        else:
-            resolved_partition_keys = None
 
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             workers=runtime_config.workers,
@@ -392,11 +398,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.on_error = runtime_config.on_error
         self.complete_independent = runtime_config.complete_independent
         self.partition_key = partition_key
-        self.partition_keys = resolved_partition_keys
-        self._claim_preference = runtime_config.claim_preference
-        self.claim_partition_batch_size = runtime_config.claim_partition_batch_size or 1
         try:
-            self._initialize_runtime_state(wake_coordinator)
+            self._initialize_runtime_state(wake_coordinator, runtime_config, _login_keeper)
         except BaseException:
             rollback_async_resources(clients.owned_resources())
             raise
@@ -404,7 +407,13 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
     def _initialize_runtime_state(
         self,
         wake_coordinator: AsyncFlowWakeCoordinator | None,
+        runtime_config: QueueWorkerRuntimeConfig,
+        login_keeper: AsyncLoginKeeper | None,
     ) -> None:
+        self.partition_keys = runtime_config.partition_keys
+        self._claim_preference = runtime_config.claim_preference
+        self.claim_partition_batch_size = runtime_config.claim_partition_batch_size or 1
+        self.on_login_expiring = runtime_config.on_login_expiring
         self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._partition_cursor = 0
         self._running = False
@@ -417,6 +426,16 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             self._drain.keeper = AsyncLeaseKeeper(
                 self.client, self._drain, lambda _state: self.lease_ms
             )
+        if login_keeper is not None:
+            self._login_keeper = login_keeper
+            self._owns_login_keeper = False
+        else:
+            self._login_keeper = AsyncLoginKeeper(
+                self.client,
+                on_drain=self._drain_for_expiring_login,
+                on_login_expiring=self.on_login_expiring,
+            )
+            self._owns_login_keeper = True
         self._totals = QueueFlowWorkerResult()
         self._prefetched_jobs: list[AsyncFlowJob] = []
         self._refusal: Exception | None = None
@@ -615,6 +634,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self._active_task = asyncio.current_task()
         idle = WorkerIdleScheduler(self.idle_sleep_s, self.max_idle_sleep_s)
         pauses = ServerPauses(self.worker)
+        if self._owns_login_keeper:
+            self._login_keeper.start()
         try:
             self._phase = "subscribe"
             await self._subscribe_protocol_wake_hints()
@@ -650,6 +671,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             if not self._stop_event.is_set():
                 raise
         finally:
+            if self._owns_login_keeper:
+                await self._login_keeper.stop_and_wait()
             if self._prefetched_jobs:
                 prefetched = self._prefetched_jobs
                 self._prefetched_jobs = []
@@ -667,6 +690,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         refusal, self._refusal = self._refusal, None
         if refusal is not None:
             raise refusal
+
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        self._drain.begin("login_expiring")
+        self.stop()
 
     def stop(self) -> None:
         """Ask the worker to end. Handlers that run may finish.
@@ -795,6 +822,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         await self._invocations.wait_for_idle(deadline, timeout_message)
         if isinstance(self._drain.keeper, AsyncLeaseKeeper):
             await self._drain.keeper.close()
+        if self._owns_login_keeper:
+            await self._login_keeper.close()
         error: BaseException | None = None
         for task in tasks:
             task_error = task_terminal_error(task)
@@ -1023,6 +1052,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 if is_local_failure(error):
                     claimed = getattr(error, "claimed", None)
                     if claimed:
+                        self._login_keeper.observe_claimed_jobs(claimed, lease_ms=self.lease_ms)
                         self._prefetched_jobs = self._drain.hold(claimed)
                     return await self._finish_batch(handled)
                 full = limit_is_full(error)
@@ -1030,6 +1060,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 if claimed is None:
                     raise
                 refusal = None if full else error
+            if claimed:
+                self._login_keeper.observe_claimed_jobs(claimed, lease_ms=self.lease_ms)
             self._prefetched_jobs = self._drain.hold(claimed)
             return self._completed_before_claims(len(handled.jobs), refusal)
 
@@ -1106,7 +1138,10 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 ),
             )
 
-        return await async_claim_within_limit(claim, limit)
+        jobs = await async_claim_within_limit(claim, limit)
+        if jobs:
+            self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
+        return jobs
 
     async def _run_handlers(
         self,

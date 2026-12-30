@@ -89,6 +89,51 @@ Begin with `+@flow` and the right partitions, and take away what you do not want
 
 `acl_list_users()` shows who there is, and `acl_del_user(name)` removes one.
 
+## Temporary logins
+
+Needs `ferricstore2` 0.2.17 or newer.
+
+When autoscalers, serverless jobs, or ephemeral worker pools start up, issuing a static ACL
+user for each worker leaves long-lived passwords behind. Instead, let a controller issue a
+short-lived **temporary login** scoped to specific Flow types, partitions, and commands.
+
+```python
+login = admin.issue_temporary_login(
+    ttl_seconds=60,
+    max_seconds=3600,
+    name="mailer",
+    types=("email",),
+    rules=("~shop-*", "+@worker"),
+)
+print(login.can_self_renew, "[REDACTED]" in repr(login))
+
+listed = admin.list_temporary_logins()
+print(any(item.username == login.username for item in listed))
+
+renewed = admin.renew_temporary_login(login.username, ttl_seconds=120)
+print(renewed.expires_at_ms >= login.expires_at_ms)
+
+print(admin.revoke_temporary_logins(login.username))
+```
+
+```text
+True True
+True
+True
+1
+```
+
+- **Password redaction**: `TemporaryLogin.__repr__` and `__str__` always mask `password` as
+  `"[REDACTED]"` so credentials never leak into logs or tracebacks.
+- **Least privilege**: scope each login with `types=(...)` and partition/command `rules=(...)`.
+  A temporary login cannot escalate privileges or run `ACL WHOAMI`.
+- **Automatic worker self-renewal**: when issued with `max_seconds`, workers connecting with
+  `login.username` and `login.password` automatically renew the login in the background and
+  drain cleanly when `max_expires_at_ms` is reached. See
+  [Queue Workers](worker.md#temporary-logins-and-automatic-self-renewal).
+- **Cluster support**: any member of a cluster accepts `issue_temporary_login`,
+  `renew_temporary_login`, `list_temporary_logins`, and `revoke_temporary_logins`.
+
 ## Over HTTP
 
 `username` and `password` are sent as HTTP Basic authentication, and only to an `https://`

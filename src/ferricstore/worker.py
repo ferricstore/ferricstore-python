@@ -28,6 +28,7 @@ from ferricstore.lifecycle_core import (
     try_set_future_exception,
     try_set_future_result,
 )
+from ferricstore.temporary_login import LoginExpiringCallback
 from ferricstore.types import (
     ClaimedFlow,
     ExceptionPolicy,
@@ -60,6 +61,7 @@ from ferricstore.worker_core import (
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S, WorkerDrain
 from ferricstore.worker_execution import close_queue_worker, drain_claim_plan, drain_queue_worker
 from ferricstore.worker_lease import LeaseKeeper, keeps_leases
+from ferricstore.worker_login import LoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult as QueueFlowWorkerResult
 from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
@@ -97,6 +99,7 @@ QUEUE_WORKER_CONFIG_KEYS = frozenset(
         "fuse_complete_claim",
         "empty_claim_cooldown_s",
         "partial_claim_cooldown_s",
+        "on_login_expiring",
     }
 )
 
@@ -190,6 +193,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         claim_connections: int | None = None,
         empty_claim_cooldown_s: float | None = None,
         partial_claim_cooldown_s: float | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
     ) -> None:
         """Prepare a worker. Nothing runs before ``run``, ``start`` or ``run_once``.
 
@@ -263,6 +267,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             empty_claim_cooldown_s: How long not to ask a partition again after it had
                 nothing, in seconds. At most a millisecond when left out.
             partial_claim_cooldown_s: The same after it had less than a full batch.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker begins draining.
         """
         runtime_config = QueueWorkerRuntimeConfig.build(
             state=state,
@@ -294,6 +301,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             protocol_wake_hints=protocol_wake_hints,
             scan_before_blocking=scan_before_blocking,
             fuse_complete_claim=fuse_complete_claim,
+            on_login_expiring=on_login_expiring,
         )
         claim_drain_batches = validate_positive_int(claim_drain_batches, name="claim_drain_batches")
         claim_prefetch = validate_nonnegative_int(claim_prefetch, name="claim_prefetch")
@@ -363,10 +371,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             self.complete_independent = runtime_config.complete_independent
             self._initialize_runtime_state(
                 rollback=rollback,
-                concurrency=runtime_config.concurrency,
                 complete_async_depth=complete_async_depth,
                 completion_clients=resolved_completion_clients,
-                fuse_complete_claim=runtime_config.fuse_complete_claim,
                 runtime_config=runtime_config,
             )
             self._wake_client = self.claim_client
@@ -379,13 +385,12 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self,
         *,
         rollback: contextlib.ExitStack,
-        concurrency: int,
         complete_async_depth: int,
         completion_clients: list[FlowClient] | None,
-        fuse_complete_claim: bool,
         runtime_config: QueueWorkerRuntimeConfig,
     ) -> None:
         self.claim_payload = runtime_config.claim_payload
+        self.on_login_expiring = runtime_config.on_login_expiring
         self._claim_preference = runtime_config.claim_preference
         self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._running = False
@@ -401,7 +406,13 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._drain = WorkerDrain()
         if keeps_leases(self.client, self.lease_renewal):
             self._drain.keeper = LeaseKeeper(self.client, self._drain, lambda _state: self.lease_ms)
+        self._login_keeper: LoginKeeper | None = LoginKeeper(
+            self.client,
+            on_drain=self._drain_for_expiring_login,
+            on_login_expiring=self.on_login_expiring,
+        )
         self._totals = QueueFlowWorkerResult()
+        concurrency = runtime_config.concurrency
         self._executor = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
         if self._executor is not None:
             rollback.callback(_shutdown_executor_safely, self._executor)
@@ -415,7 +426,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._completion_clients = completion_clients or [self.client]
         self._completion_client_index = 0
         self._complete_async_depth = complete_async_depth
-        self.fuse_complete_claim = bool(fuse_complete_claim)
+        self.fuse_complete_claim = bool(runtime_config.fuse_complete_claim)
         self._pending_completions: deque[Future[QueueFlowWorkerResult]] = deque()
         self._pending_claims: list[_PendingClaim] = []
         self._partition_cursor = 0
@@ -661,6 +672,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._run_gate.synchronized(enter_loop)
         idle = WorkerIdleScheduler(self.idle_sleep_s, self.max_idle_sleep_s)
         pauses = ServerPauses(self.worker)
+        if self._login_keeper is not None:
+            self._login_keeper.start()
         try:
             while self._running and not self._stop_event.is_set():
                 try:
@@ -683,6 +696,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 else:
                     idle.after_batch(result.claimed)
         finally:
+            if self._login_keeper is not None:
+                self._login_keeper.stop()
             try:
                 drained = self._drain_pending_claims_for_shutdown()
                 self._totals = self._merge_results(self._totals, drained)

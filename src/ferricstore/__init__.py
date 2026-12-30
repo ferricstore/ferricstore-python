@@ -161,11 +161,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "HttpAdapter": ("ferricstore.http_adapter", "HttpAdapter"),
     "HttpError": ("ferricstore.errors", "HttpError"),
     "InvalidCommandError": ("ferricstore.errors", "InvalidCommandError"),
+    "IssuedTemporaryLogin": ("ferricstore.temporary_login", "IssuedTemporaryLogin"),
     "JobMutation": ("ferricstore.mutation_core", "JobMutation"),
     "JsonCodec": ("ferricstore.codecs", "JsonCodec"),
     "KeyInfo": ("ferricstore.types", "KeyInfo"),
     "LockHeldError": ("ferricstore.errors", "LockHeldError"),
     "LockNotOwnedError": ("ferricstore.errors", "LockNotOwnedError"),
+    "LoginExpiringEvent": ("ferricstore.temporary_login", "LoginExpiringEvent"),
     "MINIMUM_SERVER_VERSION": (
         "ferricstore.protocol_negotiation",
         "MINIMUM_SERVER_VERSION",
@@ -206,6 +208,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ferricstore.errors",
         "StalePolicyGenerationError",
     ),
+    "TemporaryLogin": ("ferricstore.temporary_login", "TemporaryLogin"),
+    "TemporaryLoginRenewal": ("ferricstore.temporary_login", "TemporaryLoginRenewal"),
     "TopologyProtocolAdapterPool": (
         "ferricstore.protocol_sync_topology",
         "TopologyProtocolAdapterPool",
@@ -349,6 +353,12 @@ if TYPE_CHECKING:
     from ferricstore.queue_api import Queue, QueueClient
     from ferricstore.retry_policy import RetryPolicy
     from ferricstore.schedule_types import ScheduleFireDueResult, ScheduleFireResult, ScheduleRecord
+    from ferricstore.temporary_login import (
+        IssuedTemporaryLogin,
+        LoginExpiringEvent,
+        TemporaryLogin,
+        TemporaryLoginRenewal,
+    )
     from ferricstore.types import (
         ApprovalResult,
         BudgetPolicy,
@@ -492,11 +502,13 @@ __all__ = [
     "HttpAdapter",
     "HttpError",
     "InvalidCommandError",
+    "IssuedTemporaryLogin",
     "JobMutation",
     "JsonCodec",
     "KeyInfo",
     "LockHeldError",
     "LockNotOwnedError",
+    "LoginExpiringEvent",
     "MutationKind",
     "OverloadedError",
     "PartitionKey",
@@ -525,6 +537,8 @@ __all__ = [
     "ScheduleRecord",
     "StaleLeaseError",
     "StalePolicyGenerationError",
+    "TemporaryLogin",
+    "TemporaryLoginRenewal",
     "TopologyProtocolAdapterPool",
     "TransactionAbortedError",
     "TransactionSession",

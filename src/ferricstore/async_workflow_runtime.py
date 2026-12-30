@@ -57,6 +57,11 @@ from ferricstore.mutation_core import JobMutation
 from ferricstore.policy_args import merge_state_policies
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
+from ferricstore.temporary_login import (
+    LoginExpiringCallback,
+    LoginExpiringEvent,
+    _validate_optional_login_expiring_callback,
+)
 from ferricstore.types import (
     BudgetPolicy,
     ClaimedFlow,
@@ -83,6 +88,7 @@ from ferricstore.worker_drain import (
     drain_async_worker,
 )
 from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
+from ferricstore.worker_login import AsyncLoginKeeper
 from ferricstore.worker_recovery import ServerPauses, Settlement
 from ferricstore.workflow_core import pop_workflow_partition_key
 from ferricstore.workflow_mutations import build_job_mutation
@@ -174,6 +180,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
+        on_login_expiring: LoginExpiringCallback | None = None,
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -233,6 +240,9 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             value_max_bytes: Leave out a named value larger than this many bytes;
                 ``ctx.value`` then gives a dict with its ``value_size``. ferricstore2 up to
                 0.2.13 sends every value whole.
+            on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
+                when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
+                or is revoked/expired and the worker begins draining.
 
         Raises:
             ValueError: ``initial_state`` is not one of ``states``, both names of a pair were
@@ -260,6 +270,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         )
         claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
         idle_sleep_s, _max_idle_sleep_s = validate_worker_idle_timing(idle_sleep_s, None)
+        on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
         if exception_policy is not None and on_error is not None:
             raise ValueError("exception_policy and on_error are mutually exclusive")
         resolved_on_error = normalize_exception_policy(
@@ -367,6 +378,12 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             self._drain.keeper = AsyncLeaseKeeper(
                 self.client, self._drain, lambda _state: self.lease_ms
             )
+        self.on_login_expiring = on_login_expiring
+        self._login_keeper = AsyncLoginKeeper(
+            self.client,
+            on_drain=self._drain_for_expiring_login,
+            on_login_expiring=self.on_login_expiring,
+        )
         self._totals = AsyncWorkflowWorkerResult()
         self._close_started = False
         self._closed = False
@@ -739,6 +756,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             )
 
         jobs = await async_claim_within_limit(claim, self.batch_size)
+        if jobs:
+            self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
         return await self._handle_claimed(jobs, state_name)
 
     async def _run_once_any_state(self, worker_index: int) -> AsyncWorkflowWorkerResult:
@@ -763,6 +782,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             ),
             self.batch_size,
         )
+        if jobs:
+            self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
         return await self._handle_claimed(cast(list[AsyncFlowJob], jobs), None)
 
     async def _handle_claimed(
@@ -852,6 +873,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         self._drain.reset()
         self._running = True
         self._tasks = [asyncio.create_task(self._run_loop(index)) for index in range(self.workers)]
+        self._login_keeper.start()
         return self._tasks
 
     def start(
@@ -924,7 +946,13 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
                 self.stop()
                 await asyncio.gather(*self._tasks, return_exceptions=True)
                 raise
+            finally:
+                await self._login_keeper.stop_and_wait()
         return self._totals
+
+    def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
+        self._drain.begin("login_expiring")
+        self.stop()
 
     def stop(self) -> None:
         """Ask the claim loops to end. It does not wait: ``join`` does.
@@ -1061,6 +1089,7 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
         await self._invocations.wait_for_idle(deadline, timeout_message)
         if isinstance(self._drain.keeper, AsyncLeaseKeeper):
             await self._drain.keeper.close()
+        await self._login_keeper.close()
         worker_error, worker_traceback = self._consume_worker_tasks()
         cleanup_error = await self._close_owned_resources(deadline, timeout_message)
 
@@ -1148,6 +1177,8 @@ class AsyncWorkflow(_AsyncWorkflowProducerMixin):
             if task is not None:
                 self._task_phases.pop(task, None)
             self._running = False
+            if not self._task_phases:
+                self._login_keeper.stop()
 
     async def _wait_idle(self, timeout_s: float) -> None:
         self._set_current_phase("idle")

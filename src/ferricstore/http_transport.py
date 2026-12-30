@@ -8,6 +8,8 @@ import socket
 import ssl
 from collections.abc import Mapping
 from contextvars import ContextVar
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from time import monotonic
 from typing import Any, NoReturn, cast
@@ -439,6 +441,10 @@ class JsonHttpTransport:
             username,
             password,
         )
+        self.username: str | None = (
+            username if username is not None else ("default" if password is not None else None)
+        )
+        self._last_server_clock_sample: tuple[int, int, int] | None = None
         if http2 and _opener is not None:
             raise ValueError("http2 cannot be combined with a custom urllib opener")
         self._http2_backend: _Http2Backend | None
@@ -603,6 +609,24 @@ class JsonHttpTransport:
                 safe_to_retry=False,
             )
 
+    def _observe_response_date(self, headers: Any) -> None:
+        if headers is None:
+            return
+        raw_date = headers.get("Date")
+        if not isinstance(raw_date, str) or not raw_date:
+            return
+        try:
+            parsed = parsedate_to_datetime(raw_date)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        self._last_server_clock_sample = (
+            int(parsed.timestamp() * 1000),
+            int(monotonic() * 1000),
+            1_000,
+        )
+
     def _request_raw(
         self,
         method: str,
@@ -615,7 +639,7 @@ class JsonHttpTransport:
         url = self.base_url + http_validation.validate_path(path)
         if self._http2_backend is not None:
             try:
-                return self._http2_backend.request(
+                status, response_headers, raw = self._http2_backend.request(
                     method,
                     url,
                     headers=headers,
@@ -626,10 +650,9 @@ class JsonHttpTransport:
             except _Http2BackendError as exc:
                 reason = TimeoutError(str(exc.reason)) if exc.timed_out else exc.reason
                 raise _http_transport_error(method, reason) from exc
-
-        if self._pool is not None and not self._use_opener_for(url):
+        elif self._pool is not None and not self._use_opener_for(url):
             try:
-                return self._request_http1_direct(
+                status, response_headers, raw = self._request_http1_direct(
                     method,
                     url,
                     data=data,
@@ -639,14 +662,16 @@ class JsonHttpTransport:
             except (URLError, OSError, TimeoutError) as exc:
                 reason = getattr(exc, "reason", exc)
                 raise _http_transport_error(method, reason) from exc
-
-        return self._request_with_opener(
-            method,
-            url,
-            data=data,
-            headers=headers,
-            deadline=deadline,
-        )
+        else:
+            status, response_headers, raw = self._request_with_opener(
+                method,
+                url,
+                data=data,
+                headers=headers,
+                deadline=deadline,
+            )
+        self._observe_response_date(response_headers)
+        return status, response_headers, raw
 
     def _request_http1_direct(
         self,

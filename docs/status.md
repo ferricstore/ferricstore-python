@@ -10,8 +10,8 @@ Current version:
 ```
 
 Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
-(`v0.2.15`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
-HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.15`. Native
+(`v0.2.17`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
+HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.17`. Native
 wire protocol v1 is unchanged.
 
 Rust `ferricstore2` is workflow-only and serves Flows, schedules, governance, queries, ACLs,
