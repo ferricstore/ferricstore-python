@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import importlib
 from typing import Any
 
 import pytest
 
-import ferricstore
 from ferricstore import (
     AsyncFlowClient,
     AsyncHttpAdapter,
@@ -47,14 +47,15 @@ class _AsyncRecordingExecutor(_RecordingExecutor):
 
 
 def test_temporary_login_types_are_exported_and_immutable() -> None:
+    ferricstore_pkg = importlib.import_module("ferricstore")
     for name in (
         "TemporaryLogin",
         "TemporaryLoginRenewal",
         "IssuedTemporaryLogin",
         "LoginExpiringEvent",
     ):
-        assert name in ferricstore.__all__
-        assert hasattr(ferricstore, name)
+        assert name in ferricstore_pkg.__all__
+        assert hasattr(ferricstore_pkg, name)
 
     login = TemporaryLogin(
         username="mailer.abc",

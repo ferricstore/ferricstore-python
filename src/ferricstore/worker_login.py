@@ -7,6 +7,7 @@ anchored to ``time.monotonic``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -15,7 +16,7 @@ import random
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 from ferricstore.errors import (
     FerricStoreError,
@@ -29,9 +30,6 @@ from ferricstore.temporary_login import (
     LoginExpiringEvent,
     TemporaryLoginRenewal,
 )
-
-if TYPE_CHECKING:
-    import asyncio
 
 logger = logging.getLogger(__name__)
 
@@ -307,10 +305,10 @@ def compute_retry_backoff_ms(
 ) -> int:
     """Compute capped exponential retry backoff (1s -> 2s -> 4s -> 8s -> 16s -> 30s)."""
     step = max(1, attempt)
-    delay = min(max_ms, base_ms * (2 ** (step - 1)))
+    delay = min(max_ms, base_ms * (1 << min(step - 1, 30)))
     if remaining_ms is not None:
         delay = max(_MIN_DELAY_MS, min(delay, remaining_ms // 2))
-    return delay
+    return int(delay)
 
 
 def _is_probe_permanent_refusal(exc: Exception) -> bool:
@@ -689,7 +687,6 @@ class AsyncLoginKeeper:
             return
         if self._task is not None and not self._task.done():
             return
-        import asyncio
 
         try:
             loop = asyncio.get_running_loop()
@@ -730,8 +727,6 @@ class AsyncLoginKeeper:
             self._wake.set()
         task = self._task
         if task is not None and not task.done():
-            import asyncio
-
             try:
                 current = asyncio.current_task()
             except RuntimeError:
@@ -748,7 +743,6 @@ class AsyncLoginKeeper:
         self._task = None
         if task is None:
             return
-        import asyncio
 
         current = asyncio.current_task()
         if task is current:
@@ -763,8 +757,6 @@ class AsyncLoginKeeper:
         await self.stop_and_wait()
 
     async def _run(self) -> None:
-        import asyncio
-
         username = self._username
         if not should_probe_login(username):
             return
@@ -862,8 +854,6 @@ class AsyncLoginKeeper:
                 return
 
     async def _wait_until_scheduled(self, target_mono: float) -> None:
-        import asyncio
-
         self._next_wake_mono = target_mono
         wake = self._wake
         while not (self._closed or self._stopped):
@@ -881,8 +871,6 @@ class AsyncLoginKeeper:
                 await asyncio.wait_for(wake.wait(), timeout=remaining_s)
 
     async def _wait_ms(self, delay_ms: int) -> None:
-        import asyncio
-
         deadline = time.monotonic() + max(delay_ms, 0) / 1000.0
         wake = self._wake
         while not (self._closed or self._stopped):
