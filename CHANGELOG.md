@@ -6,6 +6,20 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+## 0.23.0 - 2026-12-31
+
+- Added temporary logins API (`issue_temporary_login`, `renew_temporary_login`,
+  `list_temporary_logins`, and `revoke_temporary_logins`) on sync and async `FlowClient`,
+  along with typed models `TemporaryLogin` (with password redaction in `repr`/`str`),
+  `IssuedTemporaryLogin`, `TemporaryLoginRenewal`, and `LoginExpiringEvent` (requires
+  `ferricstore2` `0.2.17` or newer). See [Security](docs/security.md#temporary-logins).
+- Added zero-config automatic worker self-renewal for renewable temporary logins across
+  sync and async queue workers, workflow workers, and push subscriptions: non-default logins
+  are probed on start, renewed in the background on monotonic timers calibrated against
+  server timestamps (clock-skew safe), and drained cleanly when `max_expires_at_ms` is
+  reached or the login is revoked/expired, invoking an optional `on_login_expiring` callback
+  (per worker or via `WorkerConfig`). See
+  [Queue Workers](docs/worker.md#temporary-logins-and-automatic-self-renewal).
 - **Fixed: `with ctx.effect(...)` could make an outside call twice.** Its block ran on each run
   of the handler, whatever the note of the effect said. A payment in it was made again when
   the handler failed after it, or when the worker stopped in between. After an error in the
@@ -40,6 +54,11 @@ The project is currently public alpha. APIs may change before `1.0`.
   supported by this server".
 - The guide to [queries](docs/queries.md) says what decides the order of Flows with the same
   time, and its example no longer depends on it.
+- Migrated CI, publish workflows, integration test runners (`scripts/ensure_ferricstore2.sh`,
+  `scripts/run_native_integration.sh`, `scripts/run_http_integration.sh`), and documentation
+  to target Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2) (`v0.2.17`)
+  directly over native TCP (`ferric://`, `ferrics://`) and authenticated TLS HTTP/1.1 (JSON
+  and MessagePack), removing Docker Compose and legacy server compatibility harnesses.
 
 ## 0.22.0 - 2026-12-27
 

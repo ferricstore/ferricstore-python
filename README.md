@@ -110,7 +110,7 @@ other services an idempotency key.
 
 ## Server
 
-Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
+Python SDK `0.23.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
 (`v0.2.17`), a single workflow-only binary for queues, workflows, schedules, governance,
 queries, and push delivery.
 
@@ -119,7 +119,7 @@ MessagePack): see [Connect to a server](docs/transports.md).
 
 ## Status
 
-Public alpha `0.22.0`. The API may change before `1.0`; the
+Public alpha `0.23.0`. The API may change before `1.0`; the
 [changelog](https://github.com/ferricstore/ferricstore-python/blob/main/CHANGELOG.md) says
 what did. [Project status](docs/status.md) says what is stable enough to try, and
 [Production](docs/production.md) what to set before you rely on it.
