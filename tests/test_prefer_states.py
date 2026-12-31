@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import struct
 from typing import Any
 
@@ -167,17 +168,22 @@ def test_prefer_states_validation_rules() -> None:
 
 
 def test_reclaim_does_not_accept_prefer_states() -> None:
+    unsupported_kwargs: dict[str, Any] = {"prefer_states": ["urgent"]}
+
     sync_client = FlowClient(_RecordingExecutor())
+    assert "prefer_states" not in inspect.signature(sync_client.reclaim).parameters
     with pytest.raises(TypeError):
-        sync_client.reclaim("orders", worker="w1", prefer_states=["urgent"])  # type: ignore[call-arg]
+        sync_client.reclaim("orders", worker="w1", **unsupported_kwargs)
 
     async_client = AsyncFlowClient(_AsyncRecordingExecutor())
+    assert "prefer_states" not in inspect.signature(async_client.reclaim).parameters
     with pytest.raises(TypeError):
-        async_client.reclaim("orders", worker="w1", prefer_states=["urgent"])  # type: ignore[call-arg]
+        async_client.reclaim("orders", worker="w1", **unsupported_kwargs)
 
     wf = WorkflowClient(sync_client).workflow(type="orders", initial_state="urgent")
+    assert "prefer_states" not in inspect.signature(wf.reclaim).parameters
     with pytest.raises(TypeError):
-        wf.reclaim(worker="w1", prefer_states=["urgent"])  # type: ignore[call-arg]
+        wf.reclaim(worker="w1", **unsupported_kwargs)
 
 
 def _hello_map(**caps: Any) -> dict[str, Any]:
@@ -495,11 +501,11 @@ def test_high_level_workers_send_prefer_states_including_multi_state_workflows()
 
     @orders.state("urgent", claim_payload=True)
     def handle_urgent(_ctx: Any) -> Any:
-        return complete("u")
+        return complete(result="u")
 
     @orders.state("normal", claim_payload=True)
     def handle_normal(_ctx: Any) -> Any:
-        return complete("n")
+        return complete(result="n")
 
     wf_worker = orders.worker(prefer_states=["urgent"], prefer_window_ms=15_000)
     assert wf_worker._should_claim_any_state() is True
@@ -552,11 +558,11 @@ def test_high_level_workers_send_prefer_states_including_multi_state_workflows()
 
         @aorders.state("urgent")
         async def ahandle_urgent(_ctx: Any) -> Any:
-            return complete("u")
+            return complete(result="u")
 
         @aorders.state("normal")
         async def ahandle_normal(_ctx: Any) -> Any:
-            return complete("n")
+            return complete(result="n")
 
         assert aorders._should_claim_any_state() is True
         await aorders.run_once()

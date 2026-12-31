@@ -398,6 +398,7 @@ class AsyncWorkerPoolKeeper:
                     await aio.wait_for(stop_event.wait(), timeout=interval_s)
                     return
                 except aio.TimeoutError:
+                    # Heartbeat interval elapsed without a stop signal; send next beat.
                     pass
                 if stop_event.is_set():
                     return
