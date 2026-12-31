@@ -204,6 +204,9 @@ class _SyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._compact_pipeline = True
         self._compact_pubsub_publish = self._compact_stream_xadd = False
         self._claim_preference = False
+        self._claim_state_preference = False
+        self._worker_heartbeat = False
+        self._flow_archive = False
         self._pending_transport_bindings: dict[
             int, tuple[int, socket.socket | ssl.SSLSocket | None]
         ] = {}

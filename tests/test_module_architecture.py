@@ -1345,6 +1345,7 @@ def test_flow_client_characterization_signatures_survive_decomposition() -> None
         "block_ms: 'int | None' = None, reclaim_expired: 'bool | None' = None, "
         "reclaim_ratio: 'int | None' = None, "
         "prefer_partitions: 'Sequence[str | bytes] | None' = None, "
+        "prefer_states: 'Sequence[str] | None' = None, "
         "prefer_window_ms: 'int | None' = None, include_record: 'bool | None' = None, "
         "job_only: 'bool | None' = None, payload: 'bool | None' = None, "
         "payload_max_bytes: 'int | None' = None, "

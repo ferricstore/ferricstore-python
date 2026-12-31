@@ -16,6 +16,7 @@ from ferricstore.backpressure import (
 from ferricstore.batch_core import (
     SyncFanoutExecutor,
 )
+from ferricstore.client_archive import _ClientArchiveMixin
 from ferricstore.client_autobatch import AutobatchFlowClient
 from ferricstore.client_claims import _ClientClaimsMixin
 from ferricstore.client_effects import _ClientEffectsMixin
@@ -37,6 +38,7 @@ from ferricstore.client_sessions import (
 from ferricstore.client_state import _ClientMixinBase
 from ferricstore.client_support import _ClientSupportMixin
 from ferricstore.client_values import _ClientValuesMixin
+from ferricstore.client_workers import _ClientWorkersMixin
 from ferricstore.codecs import Codec, RawCodec
 from ferricstore.command_core import normalize_command_name
 from ferricstore.commands import DataCommandsMixin
@@ -622,6 +624,8 @@ class FlowClient(
     _ClientSchedulesMixin,
     _ClientEffectsMixin,
     _ClientGovernanceMixin,
+    _ClientWorkersMixin,
+    _ClientArchiveMixin,
     _ClientSupportMixin,
     DataCommandsMixin,
     SyncFlowClientMarker,

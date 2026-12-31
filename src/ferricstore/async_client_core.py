@@ -9,6 +9,7 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from ferricstore.adapters import AsyncCommandExecutor
+from ferricstore.async_client_archive import _AsyncClientArchiveMixin
 from ferricstore.async_client_claims import _AsyncClientClaimsMixin
 from ferricstore.async_client_effects import _AsyncClientEffectsMixin
 from ferricstore.async_client_governance import _AsyncClientGovernanceMixin
@@ -26,6 +27,7 @@ from ferricstore.async_client_sessions import (
 )
 from ferricstore.async_client_state import _AsyncClientMixinBase
 from ferricstore.async_client_support import _AsyncClientSupportMixin
+from ferricstore.async_client_workers import _AsyncClientWorkersMixin
 from ferricstore.async_commands import AsyncDataCommandsMixin
 from ferricstore.backpressure import (
     BackpressureController,
@@ -1331,6 +1333,8 @@ class AsyncFlowClient(
     _AsyncClientSchedulesMixin,
     _AsyncClientEffectsMixin,
     _AsyncClientGovernanceMixin,
+    _AsyncClientWorkersMixin,
+    _AsyncClientArchiveMixin,
     _AsyncClientSupportMixin,
     AsyncDataCommandsMixin,
 ):

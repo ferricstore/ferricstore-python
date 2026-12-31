@@ -217,6 +217,9 @@ class _AsyncProtocolStateMixin(ProtocolTLSContextMixin):
         self._compact_pipeline = True
         self._compact_pubsub_publish = self._compact_stream_xadd = False
         self._claim_preference = False
+        self._claim_state_preference = False
+        self._worker_heartbeat = False
+        self._flow_archive = False
         self._events: deque[Any] = deque()
         self._events_cv = asyncio.Condition()
         self._event_error: BaseException | None = None

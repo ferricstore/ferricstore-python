@@ -6,6 +6,25 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
+- Added **Preferred States** (`ferricstore2` `0.2.18`+, ADR-066): `prefer_states` on sync and
+  async `claim_due`, `claim_flows`, `complete_flows_and_claim_flows`, `open_push_subscription`,
+  queue workers, and workflow workers (automatically enabling multi-state workflow claiming),
+  compact binary claim/push encoding (`PREFERS_STATES` bit `0x40`), combined preference
+  footprint validation (`<= 64`), and fail-fast capability gating on `claim_state_preference`.
+- Added **Worker Heartbeat & Pool Rendezvous** (`ferricstore2` `0.2.18`+, ADR-067): typed sync
+  and async client methods `worker_heartbeat`, `worker_leave`, and `list_workers` with models
+  `WorkerHeartbeatResult`, `WorkerPoolList`, `PoolWorkerInfo`, and `WorkerPoolConfig`; leader
+  routing and `worker_heartbeat` capability gating; opt-in `worker_pool` support across queue
+  workers, workflow workers, and push subscriptions (with subscribe-new-before-unsubscribe-old
+  resubscription and finish/release-before-leave shutdown).
+- Added **S3 Flow Archive** (`ferricstore2` `0.2.18`+, ADR-068): type-level `archive` policy
+  support (preserving existing settings when omitted, `archive=None` to clear, and
+  `PolicySnapshot.archive`), typed sync and async methods `archive_status`, `archive_get`,
+  `archive_list`, `iter_archive_list` / `aiter_archive_list`, `archive_restore`, and
+  `archive_erase` (default 60s timeout, non-retryable), typed archive models, and `flow_archive`
+  capability gating. See [Archive](docs/archive.md).
+- Updated `scripts/ensure_ferricstore2.sh` to pin `ferricstore2` `0.2.18`.
+
 ## 0.23.0 - 2026-12-31
 
 - Added temporary logins API (`issue_temporary_login`, `renew_temporary_login`,

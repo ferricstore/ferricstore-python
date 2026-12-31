@@ -12,7 +12,7 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from ferricstore.claim_limits import limit_is_full
-from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
+from ferricstore.claim_preference import PreferredPartitions, PreferredStates, own_partition_scope
 from ferricstore.client_core import FlowClient
 from ferricstore.client_ownership import resolve_sync_client_pair
 from ferricstore.config_validation import (
@@ -60,9 +60,11 @@ from ferricstore.worker_core import (
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S, WorkerDrain
 from ferricstore.worker_execution import close_queue_worker, drain_claim_plan, drain_queue_worker
+from ferricstore.worker_heartbeat import WorkerPoolConfig
 from ferricstore.worker_lease import LeaseKeeper, keeps_leases
 from ferricstore.worker_login import LoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult as QueueFlowWorkerResult
+from ferricstore.worker_pool_runtime import SyncWorkerPoolKeeper, build_sync_pool_preference
 from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
 from ferricstore.worker_settle import completed_or_lost
@@ -120,6 +122,22 @@ def _is_protocol_url(value: str) -> bool:
     return urlparse(value).scheme.lower() in _PROTOCOL_URL_SCHEMES
 
 
+def _has_worker_progress(result: QueueFlowWorkerResult) -> bool:
+    return (
+        result.claimed > 0
+        or result.completed > 0
+        or result.retried > 0
+        or result.failed > 0
+        or result.released > 0
+        or result.lost > 0
+    )
+
+
+def _ensure_sync_pool_ready(keeper: SyncWorkerPoolKeeper | None) -> None:
+    if keeper is not None and not keeper.initialized:
+        keeper.heartbeat_once()
+
+
 class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
     """Claims Flows of one type, runs your handler for each, and finishes them.
 
@@ -167,7 +185,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
+        prefer_states: PreferredStates | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -217,8 +237,13 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             reclaim_ratio: How much of a claim goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
+            worker_pool: Opt-in :class:`WorkerPoolConfig` for server-coordinated preferred
+                partition rendezvous (ADR-067). Off by default; cannot be combined with
+                ``prefer_partitions``. Needs ferricstore2 0.2.18 or newer.
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
             value_max_bytes: Leave out a named value larger than this many bytes;
@@ -293,7 +318,9 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
+            worker_pool=worker_pool,
             claim_values=claim_values,
             claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
@@ -356,19 +383,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             self.claim_scan_block_ms = claim_scan_block_ms
             self.partition_key = partition_key
             self.partition_keys = runtime_config.partition_keys
-            self.claim_partition_batch_size = (
-                runtime_config.claim_partition_batch_size
-                if runtime_config.claim_partition_batch_size is not None
-                else len(self.partition_keys or []) or 1
-            )
             self.claim_drain_batches = claim_drain_batches
             self.claim_prefetch = claim_prefetch
-            self.protocol_wake_hints = runtime_config.protocol_wake_hints
-            self.scan_before_blocking = runtime_config.scan_before_blocking
-            self.idle_sleep_s = runtime_config.idle_sleep_s
-            self.max_idle_sleep_s = runtime_config.max_idle_sleep_s
-            self.on_error = runtime_config.on_error
-            self.complete_independent = runtime_config.complete_independent
             self._initialize_runtime_state(
                 rollback=rollback,
                 complete_async_depth=complete_async_depth,
@@ -389,9 +405,25 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         completion_clients: list[FlowClient] | None,
         runtime_config: QueueWorkerRuntimeConfig,
     ) -> None:
+        self.claim_partition_batch_size = (
+            runtime_config.claim_partition_batch_size
+            if runtime_config.claim_partition_batch_size is not None
+            else len(self.partition_keys or []) or 1
+        )
+        self.protocol_wake_hints = runtime_config.protocol_wake_hints
+        self.scan_before_blocking = runtime_config.scan_before_blocking
+        self.idle_sleep_s = runtime_config.idle_sleep_s
+        self.max_idle_sleep_s = runtime_config.max_idle_sleep_s
+        self.on_error = runtime_config.on_error
+        self.complete_independent = runtime_config.complete_independent
         self.claim_payload = runtime_config.claim_payload
         self.on_login_expiring = runtime_config.on_login_expiring
-        self._claim_preference = runtime_config.claim_preference
+        self._pool_keeper, self._claim_preference = build_sync_pool_preference(
+            self.client,
+            runtime_config.worker_pool,
+            default_worker=self.worker,
+            base_preference=runtime_config.claim_preference,
+        )
         self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
         self._running = False
         self._stop_event = threading.Event()
@@ -412,8 +444,11 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             on_login_expiring=self.on_login_expiring,
         )
         self._totals = QueueFlowWorkerResult()
-        concurrency = runtime_config.concurrency
-        self._executor = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
+        self._executor = (
+            ThreadPoolExecutor(max_workers=runtime_config.concurrency)
+            if runtime_config.concurrency > 1
+            else None
+        )
         if self._executor is not None:
             rollback.callback(_shutdown_executor_safely, self._executor)
         self._completion_executor = (
@@ -431,14 +466,14 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         self._pending_claims: list[_PendingClaim] = []
         self._partition_cursor = 0
         self._claim_cooldown_until: dict[str | bytes, float] = {}
-        default_claim_cooldown_s = min(self.idle_sleep_s, 0.001)
+        default_cooldown = min(self.idle_sleep_s, 0.001)
         self.empty_claim_cooldown_s = (
-            default_claim_cooldown_s
+            default_cooldown
             if runtime_config.empty_claim_cooldown_s is None
             else runtime_config.empty_claim_cooldown_s
         )
         self.partial_claim_cooldown_s = (
-            default_claim_cooldown_s
+            default_cooldown
             if runtime_config.partial_claim_cooldown_s is None
             else runtime_config.partial_claim_cooldown_s
         )
@@ -675,6 +710,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         if self._login_keeper is not None:
             self._login_keeper.start()
         try:
+            if self._pool_keeper is not None:
+                self._pool_keeper.start()
             while self._running and not self._stop_event.is_set():
                 try:
                     result = (
@@ -702,6 +739,8 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
                 drained = self._drain_pending_claims_for_shutdown()
                 self._totals = self._merge_results(self._totals, drained)
             finally:
+                if self._pool_keeper is not None:
+                    self._pool_keeper.stop_and_leave()
 
                 def finish_loop() -> None:
                     self._running = False
@@ -992,6 +1031,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         """
         self._invocations.begin("queue worker is closing")
         try:
+            _ensure_sync_pool_ready(self._pool_keeper)
             keys = list(validate_partition_key_sequence(partition_keys))
             if not keys:
                 return self._drain_pending_completions(block=False)
@@ -1021,6 +1061,7 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         *,
         batch_handler: bool,
     ) -> QueueFlowWorkerResult:
+        _ensure_sync_pool_ready(self._pool_keeper)
         if self._can_prefetch_claims():
             return self._run_prefetched_once(handler, batch_handler=batch_handler)
 
@@ -1092,14 +1133,14 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
         result = self._drain_pending_completions(block=False)
         self._fill_pending_claims(handler, batch_handler=batch_handler)
         pending = self._take_pending_claim(block=False)
-        if pending is None and self._has_progress(result):
+        if pending is None and _has_worker_progress(result):
             return result
         if pending is None and self._pending_completions:
             result = self._merge_results(
                 result,
                 self._drain_pending_completions(block=True, limit=1),
             )
-            if self._has_progress(result):
+            if _has_worker_progress(result):
                 return result
         if pending is None:
             pending = self._take_pending_claim(block=True)
@@ -1131,17 +1172,6 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             )
         self._fill_pending_claims(handler, batch_handler=batch_handler)
         return result
-
-    @staticmethod
-    def _has_progress(result: QueueFlowWorkerResult) -> bool:
-        return (
-            result.claimed > 0
-            or result.completed > 0
-            or result.retried > 0
-            or result.failed > 0
-            or result.released > 0
-            or result.lost > 0
-        )
 
     def _drain_claim_plan(
         self,
@@ -1178,49 +1208,46 @@ class QueueFlowWorker(SyncWorkerClaimMixin, SyncWorkerCompletionMixin):
             and not self._has_pending_refusal()
         )
 
-    def _should_fuse_complete_claim(
+    def _can_fuse_claim(
         self,
         handled: _HandledBatch,
         remaining_credit: int,
         drain_count: int,
+        *,
+        async_mode: bool,
     ) -> bool:
+        has_executor = self._completion_executor is not None
+        if has_executor is not async_mode:
+            return False
+        target = self.claim_client if async_mode else self.client
+        method = (
+            "submit_complete_flows_and_claim_flows"
+            if async_mode
+            else "complete_flows_and_claim_flows"
+        )
         return (
             self._can_claim_more()
             and remaining_credit > 0
             and drain_count < self.claim_drain_batches
-            and self._completion_executor is None
             and can_fuse_complete_claim(
                 enabled=self.fuse_complete_claim,
                 has_jobs=bool(handled.jobs),
                 has_mixed_results=handled.mixed_results is not None,
                 has_failures=bool(handled.failures or handled.released),
                 claims_values=bool(self.claim_values) or self.claim_payload,
-                supported=callable(getattr(self.client, "complete_flows_and_claim_flows", None)),
+                supported=callable(getattr(target, method, None)),
             )
         )
 
-    def _should_async_fuse_complete_claim(
-        self,
-        handled: _HandledBatch,
-        remaining_credit: int,
-        drain_count: int,
+    def _should_fuse_complete_claim(
+        self, handled: _HandledBatch, remaining_credit: int, drain_count: int
     ) -> bool:
-        return (
-            self._can_claim_more()
-            and remaining_credit > 0
-            and drain_count < self.claim_drain_batches
-            and self._completion_executor is not None
-            and can_fuse_complete_claim(
-                enabled=self.fuse_complete_claim,
-                has_jobs=bool(handled.jobs),
-                has_mixed_results=handled.mixed_results is not None,
-                has_failures=bool(handled.failures or handled.released),
-                claims_values=bool(self.claim_values) or self.claim_payload,
-                supported=callable(
-                    getattr(self.claim_client, "submit_complete_flows_and_claim_flows", None)
-                ),
-            )
-        )
+        return self._can_fuse_claim(handled, remaining_credit, drain_count, async_mode=False)
+
+    def _should_async_fuse_complete_claim(
+        self, handled: _HandledBatch, remaining_credit: int, drain_count: int
+    ) -> bool:
+        return self._can_fuse_claim(handled, remaining_credit, drain_count, async_mode=True)
 
     def _submit_async_complete_and_claim(
         self,

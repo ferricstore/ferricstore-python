@@ -5,11 +5,17 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from ferricstore.command_grammar import command_token
-from ferricstore.command_waits import WAITING_COMMANDS, server_wait_s, timeout_with_wait
+from ferricstore.command_waits import (
+    WAITING_COMMANDS,
+    current_command_timeout_override,
+    server_wait_s,
+    timeout_with_wait,
+)
 from ferricstore.errors import InvalidCommandError
+from ferricstore.protocol_constants import _USE_ADAPTER_TIMEOUT
 
 HTTP_UNSUPPORTED_COMMANDS = frozenset(
     {
@@ -119,6 +125,9 @@ def effective_timeout(
     commands: Sequence[Sequence[Any]],
     base_timeout: float | None,
 ) -> float | None:
+    override = current_command_timeout_override()
+    if override is not _USE_ADAPTER_TIMEOUT:
+        base_timeout = cast(float | None, override)
     wait_s = 0.0
     for command in commands:
         values = effective_command_values(command_values(command, 0), 0)

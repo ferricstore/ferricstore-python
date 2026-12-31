@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
+from ferricstore.claim_preference import (
+    ClaimPreference,
+    PreferredPartitions,
+    PreferredStates,
+)
 from ferricstore.config_validation import (
     validate_bool,
     validate_bounded_nonnegative_int,
@@ -25,6 +29,8 @@ from ferricstore.temporary_login import (
 )
 from ferricstore.types import ExceptionPolicy, normalize_exception_policy
 from ferricstore.worker_core import validate_worker_idle_timing
+from ferricstore.worker_heartbeat import WorkerPoolConfig
+from ferricstore.worker_pool_runtime import validate_worker_pool_option
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +64,7 @@ class QueueWorkerRuntimeConfig:
     fuse_complete_claim: bool
     auto_partitions: bool
     close_client: bool | None
+    worker_pool: WorkerPoolConfig | None = None
     on_login_expiring: LoginExpiringCallback | None = None
 
     @classmethod
@@ -85,7 +92,9 @@ class QueueWorkerRuntimeConfig:
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
+        prefer_states: PreferredStates | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -118,7 +127,22 @@ class QueueWorkerRuntimeConfig:
             claim_partition_batch_size,
             name="claim_partition_batch_size",
         )
-        claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        resolved_worker_pool = validate_worker_pool_option(
+            worker_pool,
+            prefer_partitions=prefer_partitions,
+        )
+        claim_preference = ClaimPreference.build(
+            (
+                resolved_worker_pool.partition_keys
+                if resolved_worker_pool is not None
+                else prefer_partitions
+            ),
+            prefer_window_ms,
+            prefer_states,
+            state=state,
+            states=resolved_states,
+            cap_partitions=resolved_worker_pool is not None,
+        )
         claim_partition_batch_size = claim_preference.page_size(
             claim_partition_batch_size,
             resolved_partition_keys,
@@ -213,5 +237,6 @@ class QueueWorkerRuntimeConfig:
             fuse_complete_claim=fuse_complete_claim,
             auto_partitions=auto_partitions,
             close_client=close_client,
+            worker_pool=resolved_worker_pool,
             on_login_expiring=on_login_expiring,
         )

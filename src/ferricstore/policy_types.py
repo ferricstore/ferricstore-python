@@ -16,6 +16,7 @@ from ferricstore.model_core import (
     _str,
     _str_key_map,
 )
+from ferricstore.policy_args import _ARCHIVE_UNSET, _ArchiveUnset
 from ferricstore.types import FlowStateMode
 
 
@@ -37,6 +38,8 @@ class PolicySnapshot(_MappingResult):
         max_releases: How often in a row a Flow may be released.
         retry: The retry rules: ``max_retries``, ``backoff`` and ``exhausted_to``.
         retention: How long ended Flows and their history are kept.
+        archive: Archive class name for finished Flows when their retention ends, or
+            ``None`` when Flows of this type are not archived (ferricstore2 0.2.18+).
         indexed_attributes: The attributes that ``attributes`` and ``stats`` can count.
         indexed_state_meta: One state fact to keep with the policy. ``search`` needs none.
         governance: The rules for effects, when there are any.
@@ -59,6 +62,7 @@ class PolicySnapshot(_MappingResult):
     max_releases: int | None = None
     retry: dict[str, Any] | None = None
     retention: dict[str, Any] | None = None
+    archive: str | None = None
     indexed_attributes: tuple[str, ...] = ()
     indexed_state_meta: str | None = None
     governance: dict[str, Any] | None = None
@@ -136,6 +140,7 @@ class PolicySnapshot(_MappingResult):
             max_releases=_policy_max_releases(raw.get("max_releases"), value),
             retry=_optional_map(raw.get("retry"), value, "retry"),
             retention=_optional_map(raw.get("retention"), value, "retention"),
+            archive=_optional_str(raw.get("archive")),
             indexed_attributes=indexed_attributes,
             indexed_state_meta=_optional_str(raw.get("indexed_state_meta")),
             governance=_optional_map(raw.get("governance"), value, "governance"),
@@ -177,6 +182,7 @@ def build_install_policy_kwargs(
     indexed_state_meta: str | None = None,
     max_active_ms: int | float | str | None = None,
     max_releases: int | None = None,
+    archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
     replace: bool = False,
     expected_generation: int | None = None,
 ) -> dict[str, Any]:
@@ -193,6 +199,8 @@ def build_install_policy_kwargs(
     }
     if include_states:
         kwargs["states"] = states
+    if not isinstance(archive, _ArchiveUnset):
+        kwargs["archive"] = archive
     optional = {
         "retention_ttl_ms": retention_ttl_ms,
         "history_max_events": history_max_events,

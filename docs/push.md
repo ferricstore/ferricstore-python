@@ -93,6 +93,12 @@ out is given to somebody else, and your `complete` is then refused with `StaleLe
   another worker of the type claim them.
 - **Partitions:** without `partition_key` you get the Flows that were created without a
   partition. `"ANY"` gives you all.
+- **Preferred states and worker pools (`ferricstore2` 0.2.18+):** pass `prefer_states` to prefer
+  specific states on multi-state push subscriptions, or pass `worker_pool=WorkerPoolConfig(...)`
+  to coordinate preferred partitions automatically via `FLOW.WORKER_HEARTBEAT`. When the
+  effective preferences change (or when you call `resubscribe(...)`), the SDK opens the new
+  push subscription first and unsubscribes the old one second, keeping already-pushed leased
+  Flows in the inbox so none are dropped.
 - **To get the state as well**, pass `include_state=True`, and `include_attributes=True` for
   the attributes. These come empty from ferricstore2 up to 0.2.13; `client.get` has them.
 - One connection carries up to 64 subscriptions. `AsyncFlowClient.open_push_subscription`

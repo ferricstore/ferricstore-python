@@ -22,6 +22,7 @@ from ferricstore.config_validation import (
     normalize_optional_max_active_ms,
     validate_string_sequence,
 )
+from ferricstore.errors import FerricStoreError
 from ferricstore.governance_validation import (
     validate_approval_decision,
     validate_approval_list,
@@ -40,7 +41,12 @@ from ferricstore.governance_validation import (
     validate_nonempty_string,
     validate_retention_cleanup,
 )
-from ferricstore.policy_args import install_policy_args
+from ferricstore.policy_args import (
+    _ARCHIVE_UNSET,
+    _ArchiveUnset,
+    install_policy_args,
+    translate_policy_archive_error,
+)
 from ferricstore.policy_types import PolicySnapshot
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -236,6 +242,7 @@ class _AsyncClientGovernanceMixin(_AsyncClientMixinBase):
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -264,6 +271,10 @@ class _AsyncClientGovernanceMixin(_AsyncClientMixinBase):
                 created, or ``"infinity"``.
             max_releases: How many times a Flow may be handed back with ``release`` before
                 a release counts as a retry. The server uses 100.
+            archive: Archive class name (1..32 lowercase ASCII letters, digits, or ``-``)
+                for finished Flows when retention ends, or ``None`` to clear archiving.
+                Omit to leave the existing archive setting unchanged. Type-level only;
+                needs ferricstore2 0.2.18 or newer.
             replace: ``True`` puts everything you do not name back to its default.
             expected_generation: Change it only when its ``generation`` is still this, so
                 two deploys cannot overwrite each other. 0: only when there is none.
@@ -302,10 +313,20 @@ class _AsyncClientGovernanceMixin(_AsyncClientMixinBase):
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )
-        return PolicySnapshot.from_resp(await self.executor.execute_command(*args))
+        try:
+            response = await self.executor.execute_command(*args)
+        except FerricStoreError as exc:
+            translated = translate_policy_archive_error(
+                exc, archive_sent=not isinstance(archive, _ArchiveUnset)
+            )
+            if translated is not exc:
+                raise translated from exc
+            raise
+        return PolicySnapshot.from_resp(response)
 
     async def policy_get(self, type: str, *, state: str | None = None) -> PolicySnapshot:
         """Read the policy of a type, defaults included: what a new Flow of it gets.

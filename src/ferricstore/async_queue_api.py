@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, cast
@@ -30,7 +31,7 @@ from ferricstore.async_queue_runtime import (
     _close_async_resource,
 )
 from ferricstore.async_wake import AsyncFlowWakeCoordinator
-from ferricstore.claim_preference import ClaimPreference, PreferredPartitions
+from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, PreferredStates
 from ferricstore.client_core import FlowClient
 from ferricstore.config_validation import (
     validate_bool,
@@ -48,6 +49,7 @@ from ferricstore.lifecycle_core import (
     close_resources_async,
     raise_primary_with_cleanup,
 )
+from ferricstore.policy_args import _ARCHIVE_UNSET, _ArchiveUnset
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.producer_commands import create_items
 from ferricstore.retry_policy import RetryPolicy
@@ -70,9 +72,11 @@ from ferricstore.worker_core import (
     validate_worker_idle_timing,
 )
 from ferricstore.worker_drain import DEFAULT_DRAIN_TIMEOUT_S
+from ferricstore.worker_heartbeat import WorkerPoolConfig
 from ferricstore.worker_lease import AsyncLeaseKeeper
 from ferricstore.worker_login import AsyncLoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_pool_runtime import AsyncWorkerPoolKeeper, validate_worker_pool_option
 
 
 class AsyncQueueFlow(_AsyncQueueProducerMixin):
@@ -126,7 +130,9 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         exception_policy: AsyncErrorMode | None = None,
         on_error: AsyncErrorMode | None = None,
         prefer_partitions: PreferredPartitions | None = None,
+        prefer_states: PreferredStates | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         on_login_expiring: LoginExpiringCallback | None = None,
         _producer_url: str | None = None,
         _producer_url_kwargs: Mapping[str, Any] | None = None,
@@ -183,8 +189,13 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             on_error: The older name of ``exception_policy``. Give only one of the two.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
+            worker_pool: Opt-in :class:`WorkerPoolConfig` for server-coordinated preferred
+                partition rendezvous (ADR-067). Off by default; cannot be combined with
+                ``prefer_partitions``. Needs ferricstore2 0.2.18 or newer.
             on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
                 when a self-renewing temporary login reaches its ``max_seconds`` lifetime cap
                 or is revoked/expired and the worker begins draining.
@@ -238,7 +249,21 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             if claim_values is not None
             else None
         )
-        ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        resolved_worker_pool = validate_worker_pool_option(
+            worker_pool,
+            prefer_partitions=prefer_partitions,
+        )
+        ClaimPreference.build(
+            (
+                resolved_worker_pool.partition_keys
+                if resolved_worker_pool is not None
+                else prefer_partitions
+            ),
+            prefer_window_ms,
+            prefer_states,
+            state=state,
+            cap_partitions=resolved_worker_pool is not None,
+        )
         on_login_expiring = _validate_optional_login_expiring_callback(on_login_expiring)
         command_pool_size, claim_pool_size = resolve_worker_connection_counts(
             workers=workers,
@@ -296,7 +321,18 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         )
         self.on_error = resolved_on_error
         self.prefer_partitions = prefer_partitions
+        self.prefer_states = prefer_states
         self.prefer_window_ms = prefer_window_ms
+        self.worker_pool = resolved_worker_pool
+        self._pool_keeper: AsyncWorkerPoolKeeper | None = (
+            AsyncWorkerPoolKeeper(
+                self.client,
+                resolved_worker_pool,
+                default_worker=f"{self.type}:async-queue:{uuid.uuid4().hex}",
+            )
+            if resolved_worker_pool is not None
+            else None
+        )
         self.on_login_expiring = on_login_expiring
         self._login_keeper = AsyncLoginKeeper(
             self.client,
@@ -459,6 +495,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             raise
         finally:
             await self._login_keeper.stop_and_wait()
+            if self._pool_keeper is not None:
+                await self._pool_keeper.stop_and_leave()
 
     def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
         for worker in self._workers:
@@ -512,6 +550,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             return_exceptions=True,
         )
         self._clear_done_workers()
+        if self._pool_keeper is not None:
+            await self._pool_keeper.stop_and_leave()
         for result in results:
             if isinstance(result, BaseException):
                 raise result
@@ -610,6 +650,8 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
         self._workers.clear()
         self._tasks.clear()
         await self._login_keeper.close()
+        if self._pool_keeper is not None:
+            await self._pool_keeper.stop_and_leave()
         return worker_error, worker_traceback
 
     async def _close_wake(
@@ -710,9 +752,12 @@ class AsyncQueueFlow(_AsyncQueueProducerMixin):
             close_client=False,
             wake_coordinator=self._wake_coordinator,
             prefer_partitions=self.prefer_partitions,
+            prefer_states=self.prefer_states,
             prefer_window_ms=self.prefer_window_ms,
+            worker_pool=self.worker_pool,
             on_login_expiring=self.on_login_expiring,
             _login_keeper=self._login_keeper,
+            _pool_keeper=self._pool_keeper,
         )
 
 
@@ -914,6 +959,7 @@ class AsyncQueue:
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -937,6 +983,9 @@ class AsyncQueue:
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
                 ferricstore2.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             replace: ``True`` puts everything you leave out back to the default.
             expected_generation: Change it only when the policy still has this
                 ``generation``.
@@ -969,6 +1018,7 @@ class AsyncQueue:
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )
@@ -1206,6 +1256,7 @@ class AsyncQueueClient:
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -1229,6 +1280,9 @@ class AsyncQueueClient:
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
                 ferricstore2.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             replace: ``True`` puts everything you leave out back to the default.
             expected_generation: Change it only when the policy still has this
                 ``generation``.
@@ -1258,6 +1312,7 @@ class AsyncQueueClient:
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )

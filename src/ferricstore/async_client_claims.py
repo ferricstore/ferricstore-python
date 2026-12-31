@@ -14,6 +14,7 @@ from ferricstore.client_claim_options import (
     _claim_return_mode_unsupported,
     _reclaim_command_args,
     _resolve_include_record,
+    _translate_prefer_states_refusal,
 )
 from ferricstore.client_helpers import (
     _extend_lease_command_args,
@@ -26,6 +27,7 @@ from ferricstore.types import (
     ClaimedFlow,
     FlowRecord,
 )
+from ferricstore.worker_heartbeat import WorkerPoolConfig
 
 
 class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
@@ -45,7 +47,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         reclaim_expired: bool = False,
         reclaim_ratio: int = 25,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         priority: int | None = None,
         include_state: bool = False,
         include_attributes: bool = False,
@@ -80,8 +84,14 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             reclaim_ratio: How much of a batch goes to those first, in percent.
             prefer_partitions: Partitions to send from first, best first. Needs ferricstore2
                 0.2.12 or newer.
+            prefer_states: States to send from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds.
+            worker_pool: Opt-in :class:`WorkerPoolConfig` for automatic partition
+                rendezvous and transparent resubscription when assigned partitions change.
+                Cannot be combined with ``prefer_partitions``. Needs ferricstore2 0.2.18
+                or newer.
             priority: Only Flows of this priority: 0, 1 or 2. All, highest first, when
                 left out.
             on_login_expiring: Optional callback invoked with a :class:`LoginExpiringEvent`
@@ -125,6 +135,10 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             return_mode = "JOBS_COMPACT_ATTRS"
         else:
             return_mode = "JOBS_COMPACT"
+        extra_options: dict[str, Any] = {}
+        if worker_pool is not None:
+            extra_options["worker_pool"] = worker_pool
+            extra_options["_heartbeat_client"] = self
         return cast(
             AsyncFlowPushSubscription,
             await opener(
@@ -140,10 +154,12 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
                 prefer_partitions=prefer_partitions,
+                prefer_states=prefer_states,
                 prefer_window_ms=prefer_window_ms,
                 priority=priority,
                 decoder=partial(ClaimedFlow.from_compact_rows, type=type),
                 on_login_expiring=on_login_expiring,
+                **extra_options,
             ),
         )
 
@@ -164,6 +180,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_record: bool | None = None,
         job_only: bool | None = None,
@@ -215,6 +232,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_record: ``False`` returns the small :class:`ClaimedFlow` rows of
@@ -279,6 +299,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=include_record,
             payload=payload,
@@ -316,7 +337,16 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         except FerricStoreError as exc:
             compat_args = _claim_return_compat_args(args)
             if compat_args is not None and _claim_return_mode_unsupported(exc):
-                return await self.executor.execute_command(*compat_args)
+                try:
+                    return await self.executor.execute_command(*compat_args)
+                except FerricStoreError as compat_exc:
+                    translated = _translate_prefer_states_refusal(compat_exc, compat_args)
+                    if translated is not compat_exc:
+                        raise translated from compat_exc
+                    raise
+            translated = _translate_prefer_states_refusal(exc, args)
+            if translated is not exc:
+                raise translated from exc
             raise
 
     async def claim_flows(
@@ -336,6 +366,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -374,6 +405,9 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -424,6 +458,7 @@ class _AsyncClientClaimsMixin(_AsyncClientMixinBase):
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
                 prefer_partitions=prefer_partitions,
+                prefer_states=prefer_states,
                 prefer_window_ms=prefer_window_ms,
                 include_record=False,
                 include_state=include_state,

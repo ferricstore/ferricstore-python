@@ -50,8 +50,9 @@ class _ClientPushMixin(_ClientMixinBase):
                 ``partition_key`` or ``partition_keys`` (only Flows created without a
                 partition when left out, ``"ANY"`` for all), ``priority``,
                 ``reclaim_expired`` (``False``: Flows whose lease ran out are not sent),
-                ``reclaim_ratio`` (25), and with ferricstore2 0.2.12 or newer
-                ``prefer_partitions`` and ``prefer_window_ms``.
+                ``reclaim_ratio`` (25), ``prefer_partitions`` and ``prefer_window_ms``
+                (ferricstore2 0.2.12 or newer), and ``prefer_states`` and ``worker_pool``
+                (ferricstore2 0.2.18 or newer).
 
         Returns:
             The subscription. The Flows it sends have no payload: read it with ``get`` and
@@ -84,6 +85,8 @@ class _ClientPushMixin(_ClientMixinBase):
         return_mode = push_return_mode(
             include_state=include_state, include_attributes=include_attributes
         )
+        if options.get("worker_pool") is not None:
+            options.setdefault("_heartbeat_client", self)
         return cast(
             SyncFlowPushSubscription,
             opener(

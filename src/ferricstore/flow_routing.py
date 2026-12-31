@@ -32,7 +32,16 @@ _FLOW_ROUTE_SELECTOR_BYTES = {
 }
 _FLOW_ROUTE_SELECTOR_MAX_BYTES = max(map(len, _FLOW_ROUTE_SELECTOR_BYTES))
 
-_FLOW_GLOBAL_COMMANDS = frozenset({"FLOW.POLICY.GET", "FLOW.POLICY.SET"})
+_FLOW_GLOBAL_COMMANDS = frozenset(
+    {
+        "FLOW.ARCHIVE.STATUS",
+        "FLOW.POLICY.GET",
+        "FLOW.POLICY.SET",
+        "FLOW.WORKERS",
+        "FLOW.WORKER_HEARTBEAT",
+        "FLOW.WORKER_LEAVE",
+    }
+)
 
 _FLOW_GLOBAL_DEFAULT_PARTITION_COMMANDS: frozenset[str] = frozenset()
 
@@ -50,6 +59,8 @@ _FLOW_POSITIONAL_PARTITION_COMMANDS = frozenset(
 
 _FLOW_STATE_ID_COMMANDS = frozenset(
     {
+        "FLOW.ARCHIVE.ERASE",
+        "FLOW.ARCHIVE.RESTORE",
         "FLOW.CANCEL",
         "FLOW.COMPLETE",
         "FLOW.CREATE",
@@ -115,6 +126,8 @@ _FLOW_GOVERNANCE_SCOPE_COMMANDS = frozenset(
 
 _FLOW_OPTION_STARTS = {
     "FLOW.APPROVAL.LIST": 0,
+    "FLOW.ARCHIVE.ERASE": 1,
+    "FLOW.ARCHIVE.RESTORE": 1,
     "FLOW.ATTRIBUTE_VALUES": 2,
     "FLOW.ATTRIBUTES": 1,
     "FLOW.BUDGET.LIST": 0,
@@ -209,12 +222,12 @@ def flow_command_route_keys(name: str, args: Sequence[Any]) -> tuple[Any, ...]:
     logical partitions are not physical routing keys.
     """
     values = tuple(args)
+    if name in _FLOW_GLOBAL_COMMANDS:
+        return (_FLOW_GLOBAL_ROUTE_KEY,)
     if not values:
         return ()
     if name in _FLOW_SCHEDULE_COMMANDS:
         return ()
-    if name in _FLOW_GLOBAL_COMMANDS:
-        return (_FLOW_GLOBAL_ROUTE_KEY,)
     if name == "FLOW.QUERY":
         routing_key = flow_query_command_routing_key(values)
         return () if routing_key is None else (routing_key,)

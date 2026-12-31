@@ -29,7 +29,7 @@ from ferricstore.async_worker_completion import (
 )
 from ferricstore.batch_core import run_async_fanout
 from ferricstore.claim_limits import async_claim_within_limit, limit_is_full
-from ferricstore.claim_preference import PreferredPartitions, own_partition_scope
+from ferricstore.claim_preference import PreferredPartitions, PreferredStates, own_partition_scope
 from ferricstore.client_markers import SyncFlowClientMarker
 from ferricstore.lifecycle_core import (
     AsyncCloseCoordinator,
@@ -57,9 +57,14 @@ from ferricstore.worker_drain import (
     WorkerDrain,
     drain_async_worker,
 )
+from ferricstore.worker_heartbeat import WorkerPoolConfig
 from ferricstore.worker_lease import AsyncLeaseKeeper, keeps_leases
 from ferricstore.worker_login import AsyncLoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_pool_runtime import (
+    AsyncWorkerPoolKeeper,
+    resolve_async_pool_preference,
+)
 from ferricstore.worker_recovery import ServerPauses, is_local_failure
 from ferricstore.worker_runtime_config import QueueWorkerRuntimeConfig
 from ferricstore.worker_settle import completed_or_lost
@@ -224,7 +229,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
+        prefer_states: PreferredStates | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         claim_values: Sequence[str] | None = None,
         claim_payload: bool = False,
         value_max_bytes: int | None = None,
@@ -250,6 +257,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         wake_coordinator: AsyncFlowWakeCoordinator | None = None,
         on_login_expiring: LoginExpiringCallback | None = None,
         _login_keeper: AsyncLoginKeeper | None = None,
+        _pool_keeper: AsyncWorkerPoolKeeper | None = None,
     ) -> None:
         """Prepare a worker. Nothing runs before ``run``, ``start`` or ``run_once``.
 
@@ -273,8 +281,13 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             reclaim_ratio: How much of a claim goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
+            worker_pool: Opt-in :class:`WorkerPoolConfig` for server-coordinated preferred
+                partition rendezvous (ADR-067). Off by default; cannot be combined with
+                ``prefer_partitions``. Needs ferricstore2 0.2.18 or newer.
             claim_values: Names of the named values to load with each Flow.
             claim_payload: ``True`` loads the payloads. ``queue.worker()`` does so by itself.
             value_max_bytes: Leave out a named value larger than this many bytes;
@@ -342,7 +355,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
+            worker_pool=worker_pool,
             claim_values=claim_values,
             claim_payload=claim_payload,
             value_max_bytes=value_max_bytes,
@@ -399,7 +414,9 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         self.complete_independent = runtime_config.complete_independent
         self.partition_key = partition_key
         try:
-            self._initialize_runtime_state(wake_coordinator, runtime_config, _login_keeper)
+            self._initialize_runtime_state(
+                wake_coordinator, runtime_config, _login_keeper, _pool_keeper
+            )
         except BaseException:
             rollback_async_resources(clients.owned_resources())
             raise
@@ -409,9 +426,20 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         wake_coordinator: AsyncFlowWakeCoordinator | None,
         runtime_config: QueueWorkerRuntimeConfig,
         login_keeper: AsyncLoginKeeper | None,
+        pool_keeper: AsyncWorkerPoolKeeper | None,
     ) -> None:
         self.partition_keys = runtime_config.partition_keys
-        self._claim_preference = runtime_config.claim_preference
+        (
+            self._pool_keeper,
+            self._owns_pool_keeper,
+            self._claim_preference,
+        ) = resolve_async_pool_preference(
+            self.client,
+            runtime_config.worker_pool,
+            default_worker=self.worker,
+            base_preference=runtime_config.claim_preference,
+            existing_keeper=pool_keeper,
+        )
         self.claim_partition_batch_size = runtime_config.claim_partition_batch_size or 1
         self.on_login_expiring = runtime_config.on_login_expiring
         self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
@@ -637,6 +665,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         if self._owns_login_keeper:
             self._login_keeper.start()
         try:
+            if self._pool_keeper is not None:
+                await self._pool_keeper.ensure_started()
             self._phase = "subscribe"
             await self._subscribe_protocol_wake_hints()
             while self._running or self._prefetched_jobs:
@@ -678,6 +708,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                 self._prefetched_jobs = []
                 if isinstance(prefetched, HeldJobs):
                     prefetched.settle()
+            if self._owns_pool_keeper and self._pool_keeper is not None:
+                await self._pool_keeper.stop_and_leave()
             self._running = False
             self._phase = "stopped"
             self._active_task = None
@@ -764,6 +796,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         progress = await drain_async_worker(self, tasks, deadline)
         released = self._totals.released + progress.released
         self._totals = replace(self._totals, released=released)
+        if self._owns_pool_keeper and self._pool_keeper is not None:
+            await self._pool_keeper.stop_and_leave()
         progress.raise_if_failed()
         return self._totals
 
@@ -824,6 +858,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             await self._drain.keeper.close()
         if self._owns_login_keeper:
             await self._login_keeper.close()
+        if self._owns_pool_keeper and self._pool_keeper is not None:
+            await self._pool_keeper.stop_and_leave()
         error: BaseException | None = None
         for task in tasks:
             task_error = task_terminal_error(task)
@@ -991,6 +1027,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             self._prefetched_jobs = []
             return jobs, 0
         self._raise_refusal()
+        if self._pool_keeper is not None and not self._pool_keeper.initialized:
+            await self._pool_keeper.heartbeat_once()
 
         partition_key, partition_keys = self._next_claim_partition()
         jobs = await self._claim_flows(
@@ -1033,20 +1071,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     result=handled.first_result,
                     independent=self.complete_independent,
                     type=self.type,
-                    state=self.state,
-                    states=self.states,
-                    worker=self.worker,
-                    partition_key=partition_key,
-                    partition_keys=partition_keys,
-                    lease_ms=self.lease_ms,
                     limit=self.batch_size,
-                    priority=self.priority,
-                    block_ms=self.block_ms,
-                    reclaim_expired=self.reclaim_expired,
-                    reclaim_ratio=self.reclaim_ratio,
-                    **self._claim_preference.options_for_scope(
-                        self._own_partitions, partition_key, partition_keys
-                    ),
+                    **self._claim_kwargs(partition_key, partition_keys),
                 )
             except Exception as error:
                 if is_local_failure(error):
@@ -1084,6 +1110,27 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             finished = QueueFlowWorkerResult()
         return replace(finished, claim_calls=1)
 
+    def _claim_kwargs(
+        self,
+        partition_key: str | bytes | None,
+        partition_keys: list[str | bytes] | None,
+    ) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "states": self.states,
+            "worker": self.worker,
+            "partition_key": partition_key,
+            "partition_keys": partition_keys,
+            "lease_ms": self.lease_ms,
+            "priority": self.priority,
+            "reclaim_expired": self.reclaim_expired,
+            "reclaim_ratio": self.reclaim_ratio,
+            "block_ms": self.block_ms,
+            **self._claim_preference.options_for_scope(
+                self._own_partitions, partition_key, partition_keys
+            ),
+        }
+
     async def _claim_flows(
         self,
         *,
@@ -1091,9 +1138,7 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         partition_keys: list[str | bytes] | None,
         limit: int,
     ) -> list[AsyncFlowJob]:
-        preference = self._claim_preference.options_for_scope(
-            self._own_partitions, partition_key, partition_keys
-        )
+        base_kwargs = self._claim_kwargs(partition_key, partition_keys)
 
         async def claim(limit: int) -> list[AsyncFlowJob]:
             if self.claim_values or self.claim_payload:
@@ -1101,41 +1146,16 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
                     list[AsyncFlowJob],
                     await self.claim_client.claim_due(
                         self.type,
-                        state=self.state,
-                        states=self.states,
-                        worker=self.worker,
-                        partition_key=partition_key,
-                        partition_keys=partition_keys,
-                        lease_ms=self.lease_ms,
                         limit=limit,
-                        priority=self.priority,
-                        reclaim_expired=self.reclaim_expired,
-                        reclaim_ratio=self.reclaim_ratio,
-                        **preference,
-                        block_ms=self.block_ms,
                         payload=self.claim_payload,
                         values=self.claim_values,
                         value_max_bytes=self.value_max_bytes,
+                        **base_kwargs,
                     ),
                 )
-
             return cast(
                 list[AsyncFlowJob],
-                await self.claim_client.claim_flows(
-                    self.type,
-                    state=self.state,
-                    states=self.states,
-                    worker=self.worker,
-                    partition_key=partition_key,
-                    partition_keys=partition_keys,
-                    lease_ms=self.lease_ms,
-                    limit=limit,
-                    priority=self.priority,
-                    reclaim_expired=self.reclaim_expired,
-                    reclaim_ratio=self.reclaim_ratio,
-                    **preference,
-                    block_ms=self.block_ms,
-                ),
+                await self.claim_client.claim_flows(self.type, limit=limit, **base_kwargs),
             )
 
         jobs = await async_claim_within_limit(claim, limit)
@@ -1143,26 +1163,26 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
             self._login_keeper.observe_claimed_jobs(jobs, lease_ms=self.lease_ms)
         return jobs
 
+    @staticmethod
+    async def _invoke_handler(call: Callable[[Any], Any], arg: Any) -> tuple[bool, Any]:
+        try:
+            value = call(arg)
+            if inspect.isawaitable(value):
+                value = await value
+            return True, value
+        except Exception as exc:
+            return False, exc
+
     async def _run_handlers(
         self,
         jobs: list[AsyncFlowJob],
         handler: AsyncFlowHandler,
     ) -> _AsyncHandledBatch:
         held = self._drain.hold(jobs)
-
-        async def handle(job: Any) -> tuple[bool, Any]:
-            try:
-                value = handler(job)
-                if inspect.isawaitable(value):
-                    value = await value
-                return True, value
-            except Exception as exc:
-                return False, exc
-
         try:
             await run_async_fanout(
                 range(len(jobs)),
-                lambda index: held.run(index, handle),
+                lambda index: held.run(index, lambda job: self._invoke_handler(handler, job)),
                 concurrent=True,
                 max_concurrency=self.concurrency,
             )
@@ -1177,18 +1197,8 @@ class AsyncQueueFlowWorker(AsyncWorkerCompletionMixin):
         handler: AsyncFlowBatchHandler,
     ) -> _AsyncHandledBatch:
         held = self._drain.hold(jobs)
-
-        async def handle(_job: Any) -> tuple[bool, Any]:
-            try:
-                value = handler(jobs)
-                if inspect.isawaitable(value):
-                    value = await value
-                return True, value
-            except Exception as exc:
-                return False, exc
-
         try:
-            await held.run_whole(handle)
+            await held.run_whole(lambda _job: self._invoke_handler(handler, jobs))
         except BaseException:
             held.settle()
             raise

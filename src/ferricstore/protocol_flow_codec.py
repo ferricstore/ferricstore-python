@@ -40,8 +40,9 @@ from ferricstore.protocol_constants import (
 )
 
 _I64_MAX = (1 << 63) - 1
-# Set in a claim's partition mode when the partitions it prefers follow.
+# Set in a claim's partition mode when the partitions or states it prefers follow.
 _COMPACT_CLAIM_PREFERS = 0x80
+_COMPACT_CLAIM_PREFERS_STATES = 0x40
 
 
 def _new_compact_budget(initial_size: int) -> _CompactPayloadBudget | None:
@@ -144,12 +145,14 @@ def _compact_flow_claim_due_payload(
     payload: dict[str, Any],
     *,
     preference: bool = False,
+    state_preference: bool = False,
 ) -> bytes | None:
     """A claim in the compact form, or ``None`` when it has to go as a map.
 
-    ``preference`` says that the server announced ``claim_preference``. Without
-    it a claim that prefers partitions goes as a map, which an older server
-    refuses by the option's name.
+    ``preference`` says that the server announced ``claim_preference``, and
+    ``state_preference`` says that it announced ``claim_state_preference``.
+    Without the matching capability, a preferred claim stays a map so capability
+    checks or older servers can refuse it by option name.
     """
     allowed = {
         "type",
@@ -167,6 +170,8 @@ def _compact_flow_claim_due_payload(
     }
     if preference:
         allowed |= {"prefer_partitions", "prefer_window_ms"}
+    if state_preference:
+        allowed |= {"prefer_states", "prefer_window_ms"}
     if not set(payload).issubset(allowed):
         return None
     if "partition_key" in payload and "partition_keys" in payload:
@@ -202,21 +207,35 @@ def _compact_flow_claim_due_payload(
     partition_mode, partition_body = _compact_partition_request(payload, budget=budget)
     if partition_mode is None:
         return None
-    if "prefer_window_ms" in payload and "prefer_partitions" not in payload:
+    has_partitions = "prefer_partitions" in payload
+    has_states = "prefer_states" in payload
+    if "prefer_window_ms" in payload and not (has_partitions or has_states):
         return None
-    if "prefer_partitions" in payload:
+    if has_partitions or has_states:
         if "prefer_window_ms" in payload:
             window_ms = _compact_i64(payload["prefer_window_ms"])
             if window_ms is None or window_ms <= 0 or window_ms > MAX_PREFER_WINDOW_MS:
                 return None
         else:
             window_ms = -1
-        preferred = _compact_partition_list(payload["prefer_partitions"], budget=budget)
-        if preferred is None:
-            return None
+        preferred_partitions = b""
+        if has_partitions:
+            encoded_partitions = _compact_partition_list(
+                payload["prefer_partitions"], budget=budget
+            )
+            if encoded_partitions is None:
+                return None
+            preferred_partitions = encoded_partitions
+            partition_mode |= _COMPACT_CLAIM_PREFERS
+        preferred_states = b""
+        if has_states:
+            encoded_states = _compact_partition_list(payload["prefer_states"], budget=budget)
+            if encoded_states is None:
+                return None
+            preferred_states = encoded_states
+            partition_mode |= _COMPACT_CLAIM_PREFERS_STATES
         budget.reserve(_COMPACT_I64.size)
-        partition_mode |= _COMPACT_CLAIM_PREFERS
-        partition_body += _COMPACT_I64.pack(window_ms) + preferred
+        partition_body += _COMPACT_I64.pack(window_ms) + preferred_partitions + preferred_states
 
     return b"".join(
         [
@@ -282,7 +301,11 @@ def _compact_flow_push_subscribe_payload(
     claim_copy = dict(claim_payload)
     claim_copy["limit"] = max_batch
     claim_copy.setdefault("block_ms", -1)
-    claim_bytes = _compact_flow_claim_due_payload(claim_copy, preference=True)
+    claim_bytes = _compact_flow_claim_due_payload(
+        claim_copy,
+        preference=True,
+        state_preference=True,
+    )
     if claim_bytes is None:
         return None
     return (
