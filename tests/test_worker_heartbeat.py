@@ -448,6 +448,8 @@ def test_sync_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() -
     import struct
 
     order: list[str] = []
+    sub_credits: dict[int, int] = {}
+    unsub_event = threading.Event()
 
     class _FakePushAdapter:
         def __init__(self) -> None:
@@ -464,14 +466,14 @@ def test_sync_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() -
         def _request(self, opcode: int, _lane: int, body: bytes, _flags: int) -> Any:
             sub_id = struct.unpack_from(">Q", body, 1)[0]
             if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                initial_credits = struct.unpack_from(">I", body, 9)[0]
+                sub_credits[sub_id] = initial_credits
                 order.append(f"sub:{sub_id}")
             elif opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
                 order.append(f"unsub:{sub_id}")
-                # Simulate a Flow pushed on the old sub right as unsubscribe runs!
-                sync_dispatch_push_batch(
-                    self, (sub_id, "jobs", [["old-leased-job", "p1", b"tok", 1]])
-                )
                 sync_dispatch_push_batch(self, (sub_id, "terminated", None))
+                if sub_id == 1:
+                    unsub_event.set()
             return b"OK"
 
         def _response_value(self, response: Any) -> Any:
@@ -488,22 +490,35 @@ def test_sync_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() -
         partition_key="ANY",
         prefer_partitions=["p1"],
         prefer_states=["urgent"],
-        initial_credits=4,
+        initial_credits=2,
     )
     assert order == ["sub:1"]
+    assert sub_credits[1] == 2
 
-    # Resubscribe with new preferred partitions: MUST subscribe sub:2 BEFORE unsub:1!
+    # Resubscribe with new preferred partitions: opens sub:2 with 0 credits and keeps sub:1
+    # open in draining until its remaining 2 credits are delivered!
     sub.resubscribe(prefer_partitions=["p2"], prefer_states=["normal"])
+    assert order == ["sub:1", "sub:2"]
+    assert sub_credits[2] == 0
+    assert sub.closed is False
+
+    # First delivery on draining sub:1 leaves 1 credit -> sub:1 must remain open!
+    sync_dispatch_push_batch(adapter, (1, "jobs", [["old-leased-job-1", "p1", b"tok1", 1]]))
+    assert "unsub:1" not in order
+
+    # Second delivery on draining sub:1 drains it to 0 -> asynchronously sends unsub:1!
+    sync_dispatch_push_batch(adapter, (1, "jobs", [["old-leased-job-2", "p1", b"tok2", 1]]))
+    assert unsub_event.wait(timeout=2.0)
     assert order == ["sub:1", "sub:2", "unsub:1"]
     assert sub.closed is False
 
-    # The job delivered on old sub:1 right before unsub:1 MUST still be received!
-    old_batch = sub.recv(timeout=0.5)
-    assert old_batch is not None and len(old_batch) == 1
-    assert old_batch[0][0] == "old-leased-job"
+    old_batch_1 = sub.recv(timeout=0.5)
+    old_batch_2 = sub.recv(timeout=0.5)
+    assert old_batch_1 is not None and old_batch_1[0][0] == "old-leased-job-1"
+    assert old_batch_2 is not None and old_batch_2[0][0] == "old-leased-job-2"
 
     # New sub:2 continues delivering normally.
-    sync_dispatch_push_batch(adapter, (2, "jobs", [["new-job", "p2", b"tok2", 1]]))
+    sync_dispatch_push_batch(adapter, (2, "jobs", [["new-job", "p2", b"tok3", 1]]))
     new_batch = sub.recv(timeout=0.5)
     assert new_batch is not None and new_batch[0][0] == "new-job"
     sub.close()
@@ -514,6 +529,8 @@ def test_async_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() 
 
     async def _run() -> None:
         order: list[str] = []
+        sub_credits: dict[int, int] = {}
+        unsub_event = asyncio.Event()
 
         class _FakeAsyncPushAdapter:
             def __init__(self) -> None:
@@ -529,13 +546,14 @@ def test_async_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() 
             async def _request(self, opcode: int, _lane: int, body: bytes, _flags: int) -> Any:
                 sub_id = struct.unpack_from(">Q", body, 1)[0]
                 if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                    initial_credits = struct.unpack_from(">I", body, 9)[0]
+                    sub_credits[sub_id] = initial_credits
                     order.append(f"sub:{sub_id}")
                 elif opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
                     order.append(f"unsub:{sub_id}")
-                    async_dispatch_push_batch(
-                        self, (sub_id, "jobs", [["old-leased-job", "p1", b"tok", 1]])
-                    )
                     async_dispatch_push_batch(self, (sub_id, "terminated", None))
+                    if sub_id == 1:
+                        unsub_event.set()
                 return b"OK"
 
             def _response_value(self, response: Any) -> Any:
@@ -554,18 +572,31 @@ def test_async_push_resubscribe_subscribes_new_first_and_never_drops_old_jobs() 
             partition_key="ANY",
             prefer_partitions=["p1"],
             prefer_states=["urgent"],
-            initial_credits=4,
+            initial_credits=2,
         )
         assert order == ["sub:1"]
+        assert sub_credits[1] == 2
 
         await sub.resubscribe(prefer_partitions=["p2"], prefer_states=["normal"])
+        assert order == ["sub:1", "sub:2"]
+        assert sub_credits[2] == 0
+        assert sub.closed is False
+
+        async_dispatch_push_batch(adapter, (1, "jobs", [["old-leased-job-1", "p1", b"tok1", 1]]))
+        await asyncio.sleep(0)
+        assert "unsub:1" not in order
+
+        async_dispatch_push_batch(adapter, (1, "jobs", [["old-leased-job-2", "p1", b"tok2", 1]]))
+        await asyncio.wait_for(unsub_event.wait(), timeout=2.0)
         assert order == ["sub:1", "sub:2", "unsub:1"]
         assert sub.closed is False
 
-        old_batch = await sub.recv(timeout=0.5)
-        assert old_batch is not None and old_batch[0][0] == "old-leased-job"
+        old_batch_1 = await sub.recv(timeout=0.5)
+        old_batch_2 = await sub.recv(timeout=0.5)
+        assert old_batch_1 is not None and old_batch_1[0][0] == "old-leased-job-1"
+        assert old_batch_2 is not None and old_batch_2[0][0] == "old-leased-job-2"
 
-        async_dispatch_push_batch(adapter, (2, "jobs", [["new-job", "p2", b"tok2", 1]]))
+        async_dispatch_push_batch(adapter, (2, "jobs", [["new-job", "p2", b"tok3", 1]]))
         new_batch = await sub.recv(timeout=0.5)
         assert new_batch is not None and new_batch[0][0] == "new-job"
         await sub.close()

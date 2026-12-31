@@ -261,7 +261,10 @@ def test_worker_heartbeat_commands_and_opt_in_pool_sync(client: FlowClient) -> N
         res = worker.run_once(lambda _job: "ok")
         assert res.completed == 1
         active = client.list_workers(pool2)
-        assert active.count == 1 and active.workers[0].worker == "pool-q-worker"
+        assert active.count == 1
+        assert worker._pool_keeper is not None
+        assert active.workers[0].worker == worker._pool_keeper.worker
+        assert active.workers[0].worker.startswith("pool-q-worker-")
     finally:
         worker.close()
     assert client.list_workers(pool2).count == 0
