@@ -886,6 +886,7 @@ class AsyncFlowPushSubscription:
             sub_id = target.sub_id
 
             body = _compact_flow_push_credit_payload(sub_id, credits)
+            grant_settled = False
             try:
                 if no_reply:
                     await self._adapter._send_no_reply(
@@ -902,11 +903,11 @@ class AsyncFlowPushSubscription:
                         _FLAG_CUSTOM_PAYLOAD,
                     )
                     self._adapter._response_value(response)
-            except BaseException as exc:
+            except Exception as exc:
+                grant_settled = True
                 target.in_flight_grants -= 1
                 retry_on_active = (
-                    isinstance(exc, Exception)
-                    and not self._is_stopping()
+                    not self._is_stopping()
                     and self._active is not target
                     and (
                         _is_closed_push_subscription_error(exc)
@@ -932,7 +933,7 @@ class AsyncFlowPushSubscription:
                     self._schedule_bg_op("unsub", unsub_id)
                 if retry_on_active:
                     continue
-                if internal_transfer and isinstance(exc, Exception):
+                if internal_transfer:
                     _logger.warning(
                         "async background credit transfer of %d credits failed for sub_id=%d",
                         credits,
@@ -941,6 +942,24 @@ class AsyncFlowPushSubscription:
                     )
                     return
                 raise
+            else:
+                grant_settled = True
+            finally:
+                if not grant_settled:
+                    target.in_flight_grants -= 1
+                    abort_unsub_id: int | None = None
+                    if target.ready_to_unsubscribe():
+                        target.unsubscribing = True
+                        abort_unsub_id = target.sub_id
+                    elif target.closed_by_server and target.in_flight_grants == 0:
+                        self._draining.pop(target.sub_id, None)
+                        self._subs_by_id.pop(target.sub_id, None)
+                    if target.in_flight_grants == 0 and (
+                        (target.active and target.credits <= 0) or target.closed_by_server
+                    ):
+                        self._notify_state_waiters()
+                    if abort_unsub_id is not None:
+                        self._schedule_bg_op("unsub", abort_unsub_id)
 
             target.in_flight_grants -= 1
             target.credits += credits

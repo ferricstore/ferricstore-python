@@ -565,7 +565,7 @@ def test_sync_pool_heartbeat_never_stalls_when_draining_slots_are_full() -> None
         def worker_leave(self, _pool: str, _worker: str) -> None:
             return None
 
-    sub = sync_open_push_subscription(
+    with sync_open_push_subscription(
         adapter,
         flow_type="orders",
         worker="w1",
@@ -574,8 +574,7 @@ def test_sync_pool_heartbeat_never_stalls_when_draining_slots_are_full() -> None
         worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2", "p3"], ttl_ms=1_000),
         _heartbeat_client=_FakeHbClient(),
         _max_draining=1,
-    )
-    try:
+    ) as sub:
         # Fill the single draining slot (sub 1) and give active sub 2 a credit so next switch waits.
         assert sub.resubscribe(prefer_partitions=["p1"]) is True
         sub.grant_credits(1, no_reply=False)
@@ -596,8 +595,6 @@ def test_sync_pool_heartbeat_never_stalls_when_draining_slots_are_full() -> None
             ),
             timeout=2.0,
         )
-    finally:
-        sub.close()
 
 
 # ---------------------------------------------------------------------------
@@ -907,8 +904,8 @@ def test_heartbeat_loops_log_unexpected_exceptions_without_dying_silently(
     assert any("crashed unexpectedly" in rec.message for rec in caplog.records)
 
 
-def _run_capture(fn: Any, errors: list[BaseException]) -> None:
+def _run_capture(fn: Any, errors: list[Exception]) -> None:
     try:
         fn()
-    except BaseException as exc:
+    except Exception as exc:
         errors.append(exc)
