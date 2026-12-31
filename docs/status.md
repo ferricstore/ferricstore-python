@@ -6,10 +6,10 @@ servers it was tested with. The FerricStore Python SDK is public alpha.
 Current version:
 
 ```text
-0.22.0
+0.23.0
 ```
 
-Python SDK `0.22.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
+Python SDK `0.23.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
 (`v0.2.17`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
 HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.17`. Native
 wire protocol v1 is unchanged.
