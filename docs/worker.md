@@ -375,10 +375,13 @@ Needs `ferricstore2` 0.2.18 or newer.
   to let `ferricstore2` divide a pool's partitions across live workers via periodic
   `FLOW.WORKER_HEARTBEAT` calls (every `ttl_ms / 3`). Off by default — workers without
   `worker_pool` send zero heartbeat commands. `worker_pool` cannot be combined with an explicit
-  `prefer_partitions`. While the server reports `settling=True`, a worker keeps its previously
-  held partitions (adopting an initial assignment if it had none yet); once `settling=False`, it
-  always adopts the server's answer. On clean stop/drain, held Flows finish or are released first,
-  then the heartbeat loop stops and `FLOW.WORKER_LEAVE` is sent with a short timeout.
+  `prefer_partitions`. Unless `WorkerPoolConfig(worker=...)` is set explicitly, each worker
+  instance registers under its own unique generated pool member name so multiple processes
+  sharing a deployment `worker` label do not overwrite each other. While the server reports
+  `settling=True`, a worker keeps its previously held non-empty partitions (and adopts an
+  assignment whenever it currently holds none); once `settling=False`, it always adopts the
+  server's answer. On clean stop/drain, held Flows finish or are released first, then the
+  heartbeat loop stops and `FLOW.WORKER_LEAVE` is sent with a short timeout.
 
 <!-- not run: illustrates multi-worker pool coordination -->
 ```python

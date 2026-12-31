@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Sequence
+import logging
+import time
+from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
 from ferricstore.claim_preference import (
@@ -24,7 +26,14 @@ from ferricstore.protocol_flow_codec import (
     _compact_flow_push_subscribe_payload,
     _compact_flow_push_unsubscribe_payload,
 )
-from ferricstore.protocol_push import (
+from ferricstore.protocol_push_common import (
+    _MAX_GRANT_RETRY_ATTEMPTS,
+    _POOL_SWITCH_WAIT_TIMEOUT_S,
+    MAX_DRAINING_SUBSCRIPTIONS,
+    _is_closed_push_subscription_error,
+    _is_transport_disconnect_error,
+    _PushSubState,
+    _resolve_draining_wait_timeout,
     adapter_supports_flow_push,
     build_push_claim_payload,
     require_push_preference,
@@ -46,6 +55,8 @@ from ferricstore.worker_pool_runtime import (
     AsyncWorkerPoolKeeper,
     validate_worker_pool_option,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def async_push_registry(adapter: Any) -> dict[int, asyncio.Queue[tuple[str, Any]]]:
@@ -124,30 +135,18 @@ class _AsyncAdapterHeartbeatClient:
 
 
 class _AsyncPushInboxSink:
-    """Routes one async wire subscription id into a stable subscription inbox."""
+    """Routes one async wire subscription id into its owning push subscription."""
 
     def __init__(
         self,
-        inbox: asyncio.Queue[tuple[str, Any]],
         sub_id: int,
-        *,
-        is_current: Callable[[int], bool],
-        on_jobs: Callable[[int], None],
+        on_message: Callable[[int, tuple[str, Any]], None],
     ) -> None:
-        self._inbox = inbox
         self._sub_id = sub_id
-        self._is_current = is_current
-        self._on_jobs = on_jobs
+        self._on_message = on_message
 
     def put_nowait(self, item: tuple[str, Any]) -> None:
-        kind, payload = item
-        if kind == "jobs":
-            if isinstance(payload, Sequence):
-                self._on_jobs(len(payload))
-            self._inbox.put_nowait(item)
-            return
-        if self._is_current(self._sub_id):
-            self._inbox.put_nowait(item)
+        self._on_message(self._sub_id, item)
 
 
 def _next_async_push_subscription_id(adapter: Any) -> int:
@@ -178,6 +177,8 @@ async def async_open_push_subscription(
     decoder: Callable[[list[list[Any]]], Any] | None = None,
     on_login_expiring: LoginExpiringCallback | None = None,
     _heartbeat_client: Any = None,
+    _max_draining: int = MAX_DRAINING_SUBSCRIPTIONS,
+    _draining_wait_timeout_s: float | None = None,
 ) -> AsyncFlowPushSubscription:
     """Open a push subscription on a connection.
 
@@ -300,6 +301,8 @@ async def async_open_push_subscription(
             _prefer_states=validated_states,
             _prefer_window_ms=prefer_window_ms,
             _pool_keeper=pool_keeper,
+            _max_draining=_max_draining,
+            _draining_wait_timeout_s=_draining_wait_timeout_s,
         )
         subs = async_push_registry(adapter)
         subs[sub_id] = subscription._make_sink(sub_id)  # type: ignore[assignment]
@@ -311,12 +314,15 @@ async def async_open_push_subscription(
                 _FLAG_CUSTOM_PAYLOAD,
             )
             adapter._response_value(response)
-        except Exception:
+        except BaseException:
             subs.pop(sub_id, None)
             await subscription._login_keeper.close()
             raise
         if pool_keeper is not None:
             pool_keeper._on_partitions_changed = subscription._on_pool_partitions_changed
+            latest_partitions = pool_keeper.assigned_partitions()
+            if latest_partitions[:cap] != initial_partitions:
+                await subscription._on_pool_partitions_changed(latest_partitions)
         return subscription
     except BaseException:
         if pool_keeper is not None:
@@ -361,6 +367,8 @@ class AsyncFlowPushSubscription:
         _prefer_states: tuple[str, ...] = (),
         _prefer_window_ms: int | None = None,
         _pool_keeper: AsyncWorkerPoolKeeper | None = None,
+        _max_draining: int = MAX_DRAINING_SUBSCRIPTIONS,
+        _draining_wait_timeout_s: float | None = None,
     ) -> None:
         """Take over an accepted subscription. ``open_push_subscription`` does this.
 
@@ -384,8 +392,25 @@ class AsyncFlowPushSubscription:
         self._decoder = decoder
         self._lease_ms = lease_ms
         self._closed = False
+        self._close_started = False
+        self._active_terminated = False
+        self._transport_failed = False
+        self._terminal_enqueued = False
         self._resubscribe_lock = asyncio.Lock()
-        self._outstanding_credits = max(0, _initial_credits)
+        self._active = _PushSubState(
+            sub_id=subscription_id,
+            credits=max(0, _initial_credits),
+            active=True,
+        )
+        self._subs_by_id: dict[int, _PushSubState] = {subscription_id: self._active}
+        self._draining: dict[int, _PushSubState] = {}
+        self._max_draining = max(1, int(_max_draining))
+        self._draining_wait_timeout_s = _draining_wait_timeout_s
+        self._state_waiters: list[asyncio.Future[None]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._deferred_bg_ops: list[tuple[str, int]] = []
+        self._pending_pool_partitions: tuple[str | bytes, ...] | None = None
+        self._pool_switch_task: asyncio.Task[None] | None = None
         self._base_claim_options = dict(_base_claim_options) if _base_claim_options else None
         self._claim_payload = dict(_claim_payload) if _claim_payload else None
         self._prefer_states = _prefer_states
@@ -399,23 +424,232 @@ class AsyncFlowPushSubscription:
         self._login_keeper.start()
 
     def _make_sink(self, sub_id: int) -> _AsyncPushInboxSink:
-        return _AsyncPushInboxSink(
-            self._inbox,
-            sub_id,
-            is_current=lambda sid: self.subscription_id == sid,
-            on_jobs=self._consume_credits,
-        )
+        return _AsyncPushInboxSink(sub_id, self._on_push_message)
 
-    def _consume_credits(self, delivered: int) -> None:
-        self._outstanding_credits = max(0, self._outstanding_credits - delivered)
+    def _is_stopping(self) -> bool:
+        return self._closed or self._active_terminated or self._transport_failed
+
+    def _notify_state_waiters(self) -> None:
+        waiters = self._state_waiters
+        if not waiters:
+            return
+        self._state_waiters = []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def _wait_for_state_change(self, timeout: float | None) -> bool:
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self._state_waiters.append(waiter)
+        try:
+            if timeout is None:
+                await waiter
+            else:
+                await asyncio.wait_for(waiter, timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+            with contextlib.suppress(ValueError):
+                self._state_waiters.remove(waiter)
+
+    def _schedule_bg_op(self, kind: str, value: int) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._deferred_bg_ops.append((kind, value))
+            return
+        self._spawn_bg_op(loop, kind, value)
+
+    def _spawn_bg_op(self, loop: asyncio.AbstractEventLoop, kind: str, value: int) -> None:
+        coro: Coroutine[Any, Any, None] = (
+            self._bg_unsubscribe(value) if kind == "unsub" else self._bg_transfer_credits(value)
+        )
+        task = loop.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _flush_deferred_bg_ops(self) -> None:
+        if not self._deferred_bg_ops:
+            return
+        loop = asyncio.get_running_loop()
+        pending = self._deferred_bg_ops
+        self._deferred_bg_ops = []
+        for kind, value in pending:
+            self._spawn_bg_op(loop, kind, value)
+
+    async def _bg_unsubscribe(self, sub_id: int) -> None:
+        try:
+            await self._send_unsubscribe_and_unregister(sub_id)
+        except asyncio.CancelledError:
+            async_unregister_push_subscription(self._adapter, sub_id)
+            self._draining.pop(sub_id, None)
+            sub = self._subs_by_id.get(sub_id)
+            if sub is not None and sub.in_flight_grants == 0:
+                self._subs_by_id.pop(sub_id, None)
+            self._notify_state_waiters()
+            raise
+        except Exception:
+            _logger.warning(
+                "async push background unsubscribe failed for sub_id=%d",
+                sub_id,
+                exc_info=True,
+            )
+
+    async def _bg_transfer_credits(self, credits: int) -> None:
+        try:
+            if not self._is_stopping():
+                await self._grant_credits_impl(
+                    credits,
+                    no_reply=False,
+                    internal_transfer=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _logger.warning(
+                "async push background transfer of %d credits failed",
+                credits,
+                exc_info=True,
+            )
+
+    async def _send_unsubscribe_and_unregister(self, sub_id: int) -> None:
+        body = _compact_flow_push_unsubscribe_payload(sub_id)
+        try:
+            with contextlib.suppress(Exception):
+                response = await self._adapter._request(
+                    _OP_FLOW_PUSH_UNSUBSCRIBE,
+                    self._lane_id,
+                    body,
+                    _FLAG_CUSTOM_PAYLOAD,
+                )
+                self._adapter._response_value(response)
+        finally:
+            async_unregister_push_subscription(self._adapter, sub_id)
+            self._draining.pop(sub_id, None)
+            sub = self._subs_by_id.get(sub_id)
+            if sub is not None and sub.in_flight_grants == 0:
+                self._subs_by_id.pop(sub_id, None)
+            self._notify_state_waiters()
+
+    def _on_push_message(self, sub_id: int, item: tuple[str, Any]) -> None:
+        kind, payload = item
+        if kind == "jobs":
+            delivered = len(payload) if isinstance(payload, Sequence) else 0
+            unsub_id: int | None = None
+            sub = self._subs_by_id.get(sub_id)
+            if sub is not None and delivered > 0:
+                sub.credits -= delivered
+                if sub.ready_to_unsubscribe():
+                    sub.unsubscribing = True
+                    unsub_id = sub.sub_id
+                elif sub.active and sub.credits <= 0 and sub.in_flight_grants == 0:
+                    self._notify_state_waiters()
+            self._inbox.put_nowait(item)
+            if unsub_id is not None:
+                self._schedule_bg_op("unsub", unsub_id)
+            return
+
+        if kind == "terminated":
+            sub = self._subs_by_id.get(sub_id)
+            if sub is None:
+                return
+            sub.closed_by_server = True
+            if sub.active:
+                self._active_terminated = True
+                if not self._terminal_enqueued:
+                    self._terminal_enqueued = True
+                    self._inbox.put_nowait(item)
+                self._notify_state_waiters()
+            else:
+                self._draining.pop(sub_id, None)
+                if sub.in_flight_grants == 0:
+                    self._subs_by_id.pop(sub_id, None)
+                transfer = 0
+                if sub.credits > 0:
+                    transfer = sub.credits
+                    sub.credits -= transfer
+                self._notify_state_waiters()
+                if transfer > 0 and not self._is_stopping():
+                    self._schedule_bg_op("transfer", transfer)
+            return
+
+        # Transport-level failure ("closed"): end outer subscription once and wake waiters.
+        self._transport_failed = True
+        sub = self._subs_by_id.get(sub_id)
+        if sub is not None:
+            sub.closed_by_server = True
+        self._draining.clear()
+        if not self._terminal_enqueued:
+            self._terminal_enqueued = True
+            self._inbox.put_nowait(item)
+        self._notify_state_waiters()
 
     async def _on_pool_partitions_changed(self, partitions: tuple[str | bytes, ...]) -> None:
-        cap = max_preferred_partitions_for_states(len(self._prefer_states))
-        await self.resubscribe(
-            prefer_partitions=partitions[:cap],
-            prefer_states=self._prefer_states or None,
-            prefer_window_ms=self._prefer_window_ms,
-        )
+        if self._is_stopping():
+            return
+        self._pending_pool_partitions = partitions
+        self._notify_state_waiters()
+        if self._pool_switch_task is None or self._pool_switch_task.done():
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                self._run_pool_switches(),
+                name="ferricstore-async-push-pool-switch",
+            )
+            self._pool_switch_task = task
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+    async def _run_pool_switches(self) -> None:
+        current = asyncio.current_task()
+        try:
+            while not self._is_stopping():
+                partitions = self._pending_pool_partitions
+                if partitions is None:
+                    return
+                self._pending_pool_partitions = None
+                cap = max_preferred_partitions_for_states(len(self._prefer_states))
+                try:
+                    switched = await self.resubscribe(
+                        prefer_partitions=partitions[:cap],
+                        prefer_states=self._prefer_states or None,
+                        prefer_window_ms=self._prefer_window_ms,
+                        _wait_timeout=_POOL_SWITCH_WAIT_TIMEOUT_S,
+                        _raise_on_timeout=False,
+                    )
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    _logger.warning(
+                        "async push subscription pool resubscribe failed",
+                        exc_info=True,
+                    )
+                    continue
+                if (
+                    not switched
+                    and not self._is_stopping()
+                    and self._pending_pool_partitions is None
+                    and self._base_claim_options
+                ):
+                    desired_payload = build_push_claim_payload(
+                        **self._base_claim_options,
+                        prefer_partitions=partitions[:cap],
+                        prefer_states=self._prefer_states or None,
+                        prefer_window_ms=self._prefer_window_ms,
+                    )
+                    if desired_payload != self._claim_payload:
+                        self._pending_pool_partitions = partitions
+                        await self._wait_for_state_change(_POOL_SWITCH_WAIT_TIMEOUT_S)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            _logger.exception("async push subscription pool switch runner crashed unexpectedly")
+        finally:
+            if self._pool_switch_task is current:
+                self._pool_switch_task = None
 
     async def resubscribe(
         self,
@@ -423,12 +657,17 @@ class AsyncFlowPushSubscription:
         prefer_partitions: Sequence[str | bytes] | None = None,
         prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
+        _wait_timeout: float | None = None,
+        _raise_on_timeout: bool = True,
     ) -> bool:
-        """Switch this subscription to updated preferences without dropping leased Flows.
+        """Switch this subscription to updated preferences without leaking leased Flows.
 
-        Opens the new subscription on the server first and only unsubscribes the old one
-        after the new subscription is accepted. Flows already pushed on the old
-        subscription remain leased and are still delivered by ``recv``.
+        Opens the new wire subscription with ``0`` initial credits, routes all subsequent
+        ``grant_credits`` calls to it, and keeps the previous subscription open until its
+        remaining credits are delivered (or the server closes it), unsubscribing it once
+        its credits drain to ``0``. Because preferences are advisory and draining avoids
+        leaking leased Flows, up to as many Flows as the previous subscription's remaining
+        credits may still arrive under the previous preference while it drains.
 
         Args:
             prefer_partitions: New preferred partitions (or empty/``None`` for none).
@@ -440,8 +679,8 @@ class AsyncFlowPushSubscription:
             were unchanged or the subscription is already closed.
 
         Raises:
-            FerricStoreError: The server refused the new subscription or does not
-                support the requested preference.
+            FerricStoreError: The server refused the new subscription, does not support
+                the requested preference, or waiting for draining subscriptions timed out.
             ValueError: Preferences are invalid.
 
         Example:
@@ -454,8 +693,9 @@ class AsyncFlowPushSubscription:
         """
         if self._base_claim_options is None:
             raise FerricStoreError("push subscription cannot resubscribe without claim options")
+        self._flush_deferred_bg_ops()
         async with self._resubscribe_lock:
-            if self._closed:
+            if self._is_stopping():
                 return False
             new_claim_payload = build_push_claim_payload(
                 **self._base_claim_options,
@@ -466,15 +706,38 @@ class AsyncFlowPushSubscription:
             if new_claim_payload == self._claim_payload:
                 return False
             require_push_preference(self._adapter, new_claim_payload)
-            old_sub_id = self.subscription_id
-            credits = self._outstanding_credits
+
+            wait_timeout = _resolve_draining_wait_timeout(
+                self._adapter,
+                _wait_timeout,
+                self._draining_wait_timeout_s,
+            )
+            deadline = time.monotonic() + wait_timeout
+            while True:
+                if self._is_stopping():
+                    return False
+                active = self._active
+                needs_draining_slot = active.credits > 0 or active.in_flight_grants > 0
+                if not needs_draining_slot or len(self._draining) < self._max_draining:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not _raise_on_timeout:
+                        return False
+                    raise FerricStoreError(
+                        "timed out waiting for draining push subscriptions to free a slot",
+                        retryable=True,
+                        safe_to_retry=True,
+                    )
+                await self._wait_for_state_change(remaining)
+
             new_sub_id = _next_async_push_subscription_id(self._adapter)
             max_batch = int(self._base_claim_options["max_batch"])
-            body = _compact_flow_push_subscribe_payload(
-                new_sub_id, credits, max_batch, new_claim_payload
-            )
+            body = _compact_flow_push_subscribe_payload(new_sub_id, 0, max_batch, new_claim_payload)
             if body is None:
                 raise ValueError("invalid flow push subscribe parameters")
+            new_sub = _PushSubState(sub_id=new_sub_id, credits=0, active=False)
+            self._subs_by_id[new_sub_id] = new_sub
             subs = async_push_registry(self._adapter)
             subs[new_sub_id] = self._make_sink(new_sub_id)  # type: ignore[assignment]
             try:
@@ -485,27 +748,41 @@ class AsyncFlowPushSubscription:
                     _FLAG_CUSTOM_PAYLOAD,
                 )
                 self._adapter._response_value(response)
-            except Exception:
+            except BaseException:
                 subs.pop(new_sub_id, None)
+                self._subs_by_id.pop(new_sub_id, None)
                 raise
+
+            if self._is_stopping():
+                new_sub.unsubscribing = True
+                await self._send_unsubscribe_and_unregister(new_sub_id)
+                return False
+            if new_sub.closed_by_server:
+                self._subs_by_id.pop(new_sub_id, None)
+                async_unregister_push_subscription(self._adapter, new_sub_id)
+                raise FerricStoreError("new push subscription closed before activation")
+
+            old_sub = self._active
+            old_sub.active = False
+            new_sub.active = True
+            self._active = new_sub
             self.subscription_id = new_sub_id
             self._claim_payload = new_claim_payload
             self._prefer_states = tuple(new_claim_payload.get("prefer_states", ()))
             self._prefer_window_ms = prefer_window_ms
-            # Unsubscribe old AFTER new succeeded; keep old sink registered until
-            # UNSUBSCRIBE finishes so already-pushed Flows are never dropped.
-            old_unsub = _compact_flow_push_unsubscribe_payload(old_sub_id)
-            try:
-                with contextlib.suppress(Exception):
-                    response = await self._adapter._request(
-                        _OP_FLOW_PUSH_UNSUBSCRIBE,
-                        self._lane_id,
-                        old_unsub,
-                        _FLAG_CUSTOM_PAYLOAD,
-                    )
-                    self._adapter._response_value(response)
-            finally:
-                async_unregister_push_subscription(self._adapter, old_sub_id)
+
+            immediate_unsub_id: int | None = None
+            if old_sub.ready_to_unsubscribe():
+                old_sub.unsubscribing = True
+                immediate_unsub_id = old_sub.sub_id
+            elif not old_sub.closed_by_server and not old_sub.unsubscribing:
+                self._draining[old_sub.sub_id] = old_sub
+            elif old_sub.closed_by_server and old_sub.in_flight_grants == 0:
+                self._subs_by_id.pop(old_sub.sub_id, None)
+            self._notify_state_waiters()
+
+            if immediate_unsub_id is not None:
+                await self._send_unsubscribe_and_unregister(immediate_unsub_id)
             return True
 
     async def _drain_for_expiring_login(self, _event: LoginExpiringEvent) -> None:
@@ -535,6 +812,7 @@ class AsyncFlowPushSubscription:
             None
             >>> await jobs.close()
         """
+        self._flush_deferred_bg_ops()
         if self._closed and self._inbox.empty():
             raise FerricStoreError("flow push subscription is closed")
         try:
@@ -578,27 +856,118 @@ class AsyncFlowPushSubscription:
             (1, 1)
             >>> await jobs.close()
         """
-        if self._closed:
+        self._flush_deferred_bg_ops()
+        if self._is_stopping():
             raise FerricStoreError("flow push subscription is closed")
         if credits <= 0:
             return
-        self._outstanding_credits += credits
-        body = _compact_flow_push_credit_payload(self.subscription_id, credits)
-        if no_reply:
-            await self._adapter._send_no_reply(
-                _OP_FLOW_PUSH_CREDIT,
-                self._lane_id,
-                body,
-                _FLAG_CUSTOM_PAYLOAD,
-            )
+        await self._grant_credits_impl(credits, no_reply=no_reply, internal_transfer=False)
+
+    async def _grant_credits_impl(
+        self,
+        credits: int,
+        *,
+        no_reply: bool,
+        internal_transfer: bool,
+    ) -> None:
+        remaining_attempts = _MAX_GRANT_RETRY_ATTEMPTS
+        while remaining_attempts > 0:
+            remaining_attempts -= 1
+            if self._is_stopping():
+                if internal_transfer:
+                    return
+                raise FerricStoreError("flow push subscription is closed")
+            target = self._active
+            if target.closed_by_server:
+                if internal_transfer:
+                    return
+                raise FerricStoreError("flow push subscription is closed")
+            target.in_flight_grants += 1
+            sub_id = target.sub_id
+
+            body = _compact_flow_push_credit_payload(sub_id, credits)
+            try:
+                if no_reply:
+                    await self._adapter._send_no_reply(
+                        _OP_FLOW_PUSH_CREDIT,
+                        self._lane_id,
+                        body,
+                        _FLAG_CUSTOM_PAYLOAD,
+                    )
+                else:
+                    response = await self._adapter._request(
+                        _OP_FLOW_PUSH_CREDIT,
+                        self._lane_id,
+                        body,
+                        _FLAG_CUSTOM_PAYLOAD,
+                    )
+                    self._adapter._response_value(response)
+            except BaseException as exc:
+                target.in_flight_grants -= 1
+                retry_on_active = (
+                    isinstance(exc, Exception)
+                    and not self._is_stopping()
+                    and self._active is not target
+                    and (
+                        _is_closed_push_subscription_error(exc)
+                        or (
+                            target.closed_by_server
+                            and isinstance(exc, FerricStoreError)
+                            and not _is_transport_disconnect_error(exc)
+                        )
+                    )
+                )
+                unsub_id: int | None = None
+                if target.ready_to_unsubscribe():
+                    target.unsubscribing = True
+                    unsub_id = target.sub_id
+                elif target.closed_by_server and target.in_flight_grants == 0:
+                    self._draining.pop(target.sub_id, None)
+                    self._subs_by_id.pop(target.sub_id, None)
+                if target.in_flight_grants == 0 and (
+                    (target.active and target.credits <= 0) or target.closed_by_server
+                ):
+                    self._notify_state_waiters()
+                if unsub_id is not None:
+                    self._schedule_bg_op("unsub", unsub_id)
+                if retry_on_active:
+                    continue
+                if internal_transfer and isinstance(exc, Exception):
+                    _logger.warning(
+                        "async background credit transfer of %d credits failed for sub_id=%d",
+                        credits,
+                        sub_id,
+                        exc_info=True,
+                    )
+                    return
+                raise
+
+            target.in_flight_grants -= 1
+            target.credits += credits
+            transfer = 0
+            unsub_id = None
+            if target.closed_by_server:
+                if target.credits > 0:
+                    transfer = target.credits
+                    target.credits -= transfer
+                if target.in_flight_grants == 0:
+                    self._draining.pop(target.sub_id, None)
+                    self._subs_by_id.pop(target.sub_id, None)
+                    self._notify_state_waiters()
+            elif target.ready_to_unsubscribe():
+                target.unsubscribing = True
+                unsub_id = target.sub_id
+            elif target.active and target.credits <= 0 and target.in_flight_grants == 0:
+                self._notify_state_waiters()
+
+            if unsub_id is not None:
+                self._schedule_bg_op("unsub", unsub_id)
+            if transfer > 0 and not self._is_stopping():
+                if internal_transfer:
+                    credits = transfer
+                    continue
+                self._schedule_bg_op("transfer", transfer)
             return
-        response = await self._adapter._request(
-            _OP_FLOW_PUSH_CREDIT,
-            self._lane_id,
-            body,
-            _FLAG_CUSTOM_PAYLOAD,
-        )
-        self._adapter._response_value(response)
 
     async def close(self) -> None:
         """Tell the server to send no more. A second call does nothing.
@@ -612,28 +981,43 @@ class AsyncFlowPushSubscription:
             >>> jobs.closed
             True
         """
-        if self._closed:
+        self._flush_deferred_bg_ops()
+        already_started = self._close_started
+        self._close_started = True
+        self._closed = True
+        self._pending_pool_partitions = None
+        self._notify_state_waiters()
+        if already_started:
             await self._login_keeper.close()
             if self._pool_keeper is not None:
                 await self._pool_keeper.stop_and_leave()
             return
+
+        remaining_unregistered: list[int] = []
         async with self._resubscribe_lock:
-            if self._closed:
-                return
-            self._closed = True
-            sub_id = self.subscription_id
-            body = _compact_flow_push_unsubscribe_payload(sub_id)
-            try:
-                with contextlib.suppress(Exception):
-                    response = await self._adapter._request(
-                        _OP_FLOW_PUSH_UNSUBSCRIBE,
-                        self._lane_id,
-                        body,
-                        _FLAG_CUSTOM_PAYLOAD,
-                    )
-                    self._adapter._response_value(response)
-            finally:
-                async_unregister_push_subscription(self._adapter, sub_id)
+            to_unsub: list[int] = []
+            for sub_id, sub in list(self._subs_by_id.items()):
+                if not sub.closed_by_server and not sub.unsubscribing:
+                    sub.unsubscribing = True
+                    to_unsub.append(sub_id)
+                elif not sub.closed_by_server:
+                    remaining_unregistered.append(sub_id)
+            self._notify_state_waiters()
+            for sub_id in to_unsub:
+                await self._send_unsubscribe_and_unregister(sub_id)
+
+        current = asyncio.current_task()
+        pending_tasks = [t for t in self._bg_tasks if t is not current and not t.done()]
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+        still_present = [sid for sid in remaining_unregistered if sid in self._subs_by_id]
+        self._draining.clear()
+        self._subs_by_id.clear()
+        self._deferred_bg_ops.clear()
+        for sub_id in still_present:
+            async_unregister_push_subscription(self._adapter, sub_id)
+
         await self._login_keeper.close()
         if self._pool_keeper is not None:
             await self._pool_keeper.stop_and_leave()

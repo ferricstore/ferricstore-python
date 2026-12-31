@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,7 +14,11 @@ from typing import TYPE_CHECKING, Any, Final
 from ferricstore.claim_preference import ClaimPreference
 from ferricstore.command_waits import command_timeout_override
 from ferricstore.types import PartitionKey
-from ferricstore.worker_heartbeat import WorkerHeartbeatResult, WorkerPoolConfig
+from ferricstore.worker_heartbeat import (
+    MAX_WORKER_NAME_BYTES,
+    WorkerHeartbeatResult,
+    WorkerPoolConfig,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -28,6 +33,32 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WORKER_LEAVE_TIMEOUT_S: Final = 2.0
 _STOP_JOIN_TIMEOUT_S: Final = 0.25
+_RANDOM_WORKER_SUFFIX_BYTES: Final = 8
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate ``text`` to at most ``max_bytes`` valid UTF-8 bytes."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _resolve_pool_worker_name(config: WorkerPoolConfig, default_worker: str) -> str:
+    """Return explicit ``config.worker`` verbatim, or a unique UTF-8-bounded pool member name."""
+    if config.worker is not None:
+        return config.worker
+    token = secrets.token_hex(_RANDOM_WORKER_SUFFIX_BYTES)
+    suffix = f"-{token}"
+    max_prefix_bytes = MAX_WORKER_NAME_BYTES - len(suffix)
+    raw_base = default_worker.strip() if isinstance(default_worker, str) else ""
+    base = "".join(ch if ch.isprintable() and not ch.isspace() else "-" for ch in raw_base)
+    prefix = _truncate_utf8(base, max_prefix_bytes).strip("-")
+    if not prefix:
+        prefix = "worker"
+    return f"{prefix}{suffix}"
 
 
 def validate_worker_pool_option(
@@ -122,16 +153,16 @@ class _PoolAssignmentState:
     def apply(self, result: WorkerHeartbeatResult) -> bool:
         """Apply a heartbeat response under ADR-067 settling rules.
 
-        When ``settling`` is ``True``, keep previously held partitions and adopt the
-        answer only if the worker has no assignment yet. When ``settling`` is ``False``,
-        adopt the answer even when ``epoch`` is unchanged.
+        When ``settling`` is ``True``, keep previously held non-empty partitions and
+        adopt the answer if the worker currently holds no partitions. When ``settling``
+        is ``False``, adopt the answer even when ``epoch`` is unchanged.
 
         Returns:
             ``True`` if the held assignment changed.
         """
         new_partitions = tuple(result.assigned_partitions)
         with self._lock:
-            if result.settling and self._has_assignment:
+            if result.settling and self._assigned_partitions:
                 return False
             changed = (not self._has_assignment) or (new_partitions != self._assigned_partitions)
             self._assigned_partitions = new_partitions
@@ -155,7 +186,7 @@ class SyncWorkerPoolKeeper:
         """Create a sync background heartbeat keeper for a worker pool."""
         self._client = client
         self._config = config
-        self._worker = config.worker or default_worker
+        self._worker = _resolve_pool_worker_name(config, default_worker)
         self._on_partitions_changed = on_partitions_changed
         self._leave_timeout_s = leave_timeout_s
         self._state = _PoolAssignmentState()
@@ -256,6 +287,12 @@ class SyncWorkerPoolKeeper:
                         self._worker,
                         exc_info=True,
                     )
+        except Exception:
+            logger.exception(
+                "worker pool heartbeat loop crashed unexpectedly for pool=%s worker=%s",
+                self._config.pool,
+                self._worker,
+            )
         finally:
             with self._lifecycle_lock:
                 if self._thread is current:
@@ -291,7 +328,7 @@ class AsyncWorkerPoolKeeper:
         """Create an async background heartbeat keeper for a worker pool."""
         self._client = client
         self._config = config
-        self._worker = config.worker or default_worker
+        self._worker = _resolve_pool_worker_name(config, default_worker)
         self._on_partitions_changed = on_partitions_changed
         self._leave_timeout_s = leave_timeout_s
         self._state = _PoolAssignmentState()
@@ -416,6 +453,12 @@ class AsyncWorkerPoolKeeper:
                     )
         except aio.CancelledError:
             return
+        except Exception:
+            logger.exception(
+                "async worker pool heartbeat loop crashed unexpectedly for pool=%s worker=%s",
+                self._config.pool,
+                self._worker,
+            )
         finally:
             if self._task is current:
                 self._task = None

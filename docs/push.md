@@ -97,8 +97,12 @@ out is given to somebody else, and your `complete` is then refused with `StaleLe
   specific states on multi-state push subscriptions, or pass `worker_pool=WorkerPoolConfig(...)`
   to coordinate preferred partitions automatically via `FLOW.WORKER_HEARTBEAT`. When the
   effective preferences change (or when you call `resubscribe(...)`), the SDK opens the new
-  push subscription first and unsubscribes the old one second, keeping already-pushed leased
-  Flows in the inbox so none are dropped.
+  push subscription with `0` initial credits, routes all subsequent `grant_credits(...)` calls
+  to the new subscription, and keeps the previous subscription open until its remaining credits
+  are delivered (or the server closes it), unsubscribing it only once its credits drain to `0`.
+  Because preferences are advisory and draining avoids leaking leased Flows, up to as many Flows
+  as the previous subscription's remaining credits may still arrive under the previous preference
+  while it drains.
 - **To get the state as well**, pass `include_state=True`, and `include_attributes=True` for
   the attributes. These come empty from ferricstore2 up to 0.2.13; `client.get` has them.
 - One connection carries up to 64 subscriptions. `AsyncFlowClient.open_push_subscription`
