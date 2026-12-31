@@ -159,6 +159,42 @@ def _next_async_push_subscription_id(adapter: Any) -> int:
     return sub_id
 
 
+def _schedule_async_best_effort_unsubscribe(
+    adapter: Any,
+    lane_id: int,
+    sub_id: int,
+) -> None:
+    """Schedule a non-blocking best-effort async UNSUBSCRIBE for an initial SUBSCRIBE."""
+    if _adapter_transport_closed(adapter):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    body = _compact_flow_push_unsubscribe_payload(sub_id)
+    request_on_lane = getattr(adapter, "_request_on_lane", adapter._request)
+
+    async def _send() -> None:
+        if _adapter_transport_closed(adapter):
+            return
+        with contextlib.suppress(Exception), _clear_command_timeout_override():
+            response = await request_on_lane(
+                _OP_FLOW_PUSH_UNSUBSCRIBE,
+                lane_id,
+                body,
+                _FLAG_CUSTOM_PAYLOAD,
+            )
+            adapter._response_value(response)
+
+    tasks = getattr(adapter, "_push_cleanup_tasks", None)
+    if not isinstance(tasks, set):
+        tasks = set()
+        adapter._push_cleanup_tasks = tasks
+    task = loop.create_task(_send(), name=f"ferricstore-async-push-unsub-{sub_id}")
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 async def async_open_push_subscription(
     adapter: Any,
     *,
@@ -322,9 +358,26 @@ async def async_open_push_subscription(
             )
             adapter._response_value(response)
             open_settled = True
+        except asyncio.CancelledError:
+            open_settled = True
+            subs.pop(sub_id, None)
+            _schedule_async_best_effort_unsubscribe(adapter, 1, sub_id)
+            await subscription._login_keeper.close()
+            raise
+        except Exception as exc:
+            open_settled = True
+            subs.pop(sub_id, None)
+            if _is_unknown_subscribe_outcome(
+                exc,
+                extra_timeout_types=(asyncio.TimeoutError,),
+            ):
+                _schedule_async_best_effort_unsubscribe(adapter, 1, sub_id)
+            await subscription._login_keeper.close()
+            raise
         finally:
             if not open_settled:
                 subs.pop(sub_id, None)
+                _schedule_async_best_effort_unsubscribe(adapter, 1, sub_id)
                 await subscription._login_keeper.close()
         if pool_keeper is not None:
             pool_keeper._on_assignment_adopted = subscription._on_pool_assignment_adopted

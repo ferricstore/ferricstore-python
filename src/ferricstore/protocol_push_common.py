@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -14,15 +16,20 @@ from ferricstore.claim_preference import (
     validate_prefer_states,
     validate_preference_footprint,
 )
+from ferricstore.command_waits import _clear_command_timeout_override
 from ferricstore.errors import FerricStoreError, RequestOutcomeUnknownError
 from ferricstore.protocol_constants import (
     _FLAG_CUSTOM_PAYLOAD,
     _OP_FLOW_COMPLETE_AND_CLAIM,
     _OP_FLOW_PUSH_BATCH,
+    _OP_FLOW_PUSH_UNSUBSCRIBE,
     ProtocolCommand,
     ProtocolResponse,
 )
-from ferricstore.protocol_flow_codec import _compact_complete_and_claim_payload
+from ferricstore.protocol_flow_codec import (
+    _compact_complete_and_claim_payload,
+    _compact_flow_push_unsubscribe_payload,
+)
 from ferricstore.protocol_pipeline_codec import _command_wait_s
 from ferricstore.protocol_transport_commands import compact_preferred_claim_request
 
@@ -126,7 +133,7 @@ def _is_unknown_subscribe_outcome(
     *,
     extra_timeout_types: tuple[type[BaseException], ...] = (),
 ) -> bool:
-    """Return whether replacement SUBSCRIBE failed with an unknown outcome on a live transport."""
+    """Return whether SUBSCRIBE failed with an unknown outcome on a live transport."""
     if isinstance(exc, TimeoutError) or (
         extra_timeout_types and isinstance(exc, extra_timeout_types)
     ):
@@ -147,6 +154,38 @@ def _adapter_transport_closed(adapter: Any) -> bool:
         if writer is None or writer.is_closing():
             return True
     return False
+
+
+def _schedule_sync_best_effort_unsubscribe(
+    adapter: Any,
+    lane_id: int,
+    sub_id: int,
+) -> None:
+    """Send a non-blocking best-effort UNSUBSCRIBE for an unknown-outcome initial SUBSCRIBE."""
+    if _adapter_transport_closed(adapter):
+        return
+    body = _compact_flow_push_unsubscribe_payload(sub_id)
+    request_on_lane = getattr(adapter, "_request_on_lane", adapter._request)
+
+    def _send() -> None:
+        if _adapter_transport_closed(adapter):
+            return
+        with contextlib.suppress(Exception), _clear_command_timeout_override():
+            response = request_on_lane(
+                _OP_FLOW_PUSH_UNSUBSCRIBE,
+                lane_id,
+                body,
+                _FLAG_CUSTOM_PAYLOAD,
+            )
+            adapter._response_value(response)
+
+    thread = threading.Thread(
+        target=_send,
+        name=f"ferricstore-push-unsub-{sub_id}",
+        daemon=True,
+    )
+    with contextlib.suppress(RuntimeError):
+        thread.start()
 
 
 def _pool_desired_claim_payload(
@@ -386,6 +425,7 @@ __all__ = [
     "_pool_desired_claim_payload",
     "_resolve_draining_wait_timeout",
     "_resolve_pool_switch_wait_timeout",
+    "_schedule_sync_best_effort_unsubscribe",
     "_try_complete_and_claim_payload",
     "_try_execute_complete_and_claim",
     "_unpack_complete_and_claim_value",

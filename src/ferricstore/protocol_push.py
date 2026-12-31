@@ -54,6 +54,7 @@ from ferricstore.protocol_push_common import (
     _PushSubState,
     _resolve_draining_wait_timeout,
     _resolve_pool_switch_wait_timeout,
+    _schedule_sync_best_effort_unsubscribe,
     _try_complete_and_claim_payload,
     _try_execute_complete_and_claim,
     _unpack_complete_and_claim_value,
@@ -402,10 +403,19 @@ def sync_open_push_subscription(
             )
             adapter._response_value(response)
             open_settled = True
+        except Exception as exc:
+            open_settled = True
+            with lock:
+                subs.pop(sub_id, None)
+            if _is_unknown_subscribe_outcome(exc):
+                _schedule_sync_best_effort_unsubscribe(adapter, 1, sub_id)
+            subscription._login_keeper.close()
+            raise
         finally:
             if not open_settled:
                 with lock:
                     subs.pop(sub_id, None)
+                _schedule_sync_best_effort_unsubscribe(adapter, 1, sub_id)
                 subscription._login_keeper.close()
         if pool_keeper is not None:
             pool_keeper._on_assignment_adopted = subscription._on_pool_assignment_adopted
