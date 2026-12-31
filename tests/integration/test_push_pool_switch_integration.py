@@ -1164,6 +1164,7 @@ def test_sync_timed_out_resubscribe_does_not_leak_subscription_slot(tmp_path: Pa
 
         os.kill(proc.pid, signal.SIGSTOP)
         try:
+            _wait_for_process_stopped(proc.pid)
             with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.2):
                 sub.resubscribe(prefer_partitions=["p-2"])
             time.sleep(0.2)
@@ -1224,6 +1225,7 @@ async def _run_async_timed_out_resubscribe(tmp_path: Path) -> None:
 
             os.kill(proc.pid, signal.SIGSTOP)
             try:
+                _wait_for_process_stopped(proc.pid)
                 with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.2):
                     await sub.resubscribe(prefer_partitions=["p-2"])
                 await asyncio.sleep(0.2)
@@ -1244,6 +1246,203 @@ async def _run_async_timed_out_resubscribe(tmp_path: Path) -> None:
                     await client.open_push_subscription(
                         flow_type,
                         worker="w-async-aux",
+                        initial_credits=0,
+                        max_batch=1,
+                        partition_key="ANY",
+                    )
+                )
+                for _ in range(63)
+            ]
+            assert len(aux) == 63
+
+
+def _wait_for_process_stopped(pid: int) -> None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                stat = stat_path.read_text(encoding="utf-8")
+            except OSError:
+                break
+            close_paren = stat.rfind(")")
+            if close_paren >= 0 and stat[close_paren + 2 :].startswith("T"):
+                return
+            time.sleep(0.005)
+    time.sleep(0.05)
+
+
+def test_sync_timed_out_initial_subscribe_cleans_up_ghost_subscription(tmp_path: Path) -> None:
+    _require_native_v0218()
+    if not (hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+        pytest.skip("SIGSTOP/SIGCONT signals are required")
+
+    flow_type = f"py-sync-init-to-{uuid.uuid4().hex[:10]}"
+    with (
+        _isolated_ferricstore2_server(tmp_path) as (proc, isolated_url),
+        contextlib.ExitStack() as stack,
+    ):
+        client = stack.enter_context(contextlib.closing(FlowClient.from_url(isolated_url)))
+        admin = stack.enter_context(contextlib.closing(FlowClient.from_url(isolated_url)))
+        # Keep 1 healthy 0-credit subscription on the connection so 63 places should remain.
+        stack.enter_context(
+            client.open_push_subscription(
+                f"{flow_type}-keep",
+                worker="w-keep",
+                initial_credits=0,
+                max_batch=1,
+                partition_key="ANY",
+                lease_ms=60_000,
+            )
+        )
+        for i in range(5):
+            admin.create(f"{flow_type}-{i}", type=flow_type, state="queued", partition_key="p-0")
+
+        os.kill(proc.pid, signal.SIGSTOP)
+        try:
+            _wait_for_process_stopped(proc.pid)
+            with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.3):
+                client.open_push_subscription(
+                    flow_type,
+                    worker="w-ghost",
+                    initial_credits=10,
+                    max_batch=1,
+                    partition_key="ANY",
+                    lease_ms=60_000,
+                )
+        finally:
+            os.kill(proc.pid, signal.SIGCONT)
+
+        time.sleep(0.8)
+        taken_before = _running_count(admin, flow_type)
+        for i in range(5, 10):
+            admin.create(f"{flow_type}-{i}", type=flow_type, state="queued", partition_key="p-0")
+        time.sleep(0.8)
+        taken_by_nobody = _running_count(admin, flow_type) - taken_before
+        assert taken_by_nobody == 0, (
+            f"ghost initial subscription leased {taken_by_nobody} later Flows "
+            f"(taken_before={taken_before})"
+        )
+
+        aux = [
+            stack.enter_context(
+                client.open_push_subscription(
+                    f"{flow_type}-keep",
+                    worker="w-aux",
+                    initial_credits=0,
+                    max_batch=1,
+                    partition_key="ANY",
+                )
+            )
+            for _ in range(63)
+        ]
+        assert len(aux) == 63
+
+
+def test_async_timed_out_and_cancelled_initial_subscribe_clean_up_ghost_subscriptions(
+    tmp_path: Path,
+) -> None:
+    _require_native_v0218()
+    if not (hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+        pytest.skip("SIGSTOP/SIGCONT signals are required")
+    asyncio.run(_run_async_timed_out_initial_subscribe(tmp_path))
+
+
+async def _run_async_timed_out_initial_subscribe(tmp_path: Path) -> None:
+    flow_type = f"py-async-init-to-{uuid.uuid4().hex[:10]}"
+    with _isolated_ferricstore2_server(tmp_path) as (proc, isolated_url):
+        async with contextlib.AsyncExitStack() as stack:
+            client = AsyncFlowClient.from_url(isolated_url)
+            stack.push_async_callback(client.close)
+            admin = FlowClient.from_url(isolated_url)
+            stack.callback(admin.close)
+
+            # Keep 1 healthy subscription -> 63 slots should remain free after both cases.
+            await stack.enter_async_context(
+                await client.open_push_subscription(
+                    f"{flow_type}-keep",
+                    worker="w-keep",
+                    initial_credits=0,
+                    max_batch=1,
+                    partition_key="ANY",
+                    lease_ms=60_000,
+                )
+            )
+
+            # Case A: command timeout on initial open_push_subscription.
+            for i in range(5):
+                admin.create(
+                    f"{flow_type}-a-{i}", type=f"{flow_type}-a", state="queued", partition_key="p-0"
+                )
+            os.kill(proc.pid, signal.SIGSTOP)
+            try:
+                _wait_for_process_stopped(proc.pid)
+                with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.3):
+                    await client.open_push_subscription(
+                        f"{flow_type}-a",
+                        worker="w-ghost-a",
+                        initial_credits=10,
+                        max_batch=1,
+                        partition_key="ANY",
+                        lease_ms=60_000,
+                    )
+            finally:
+                os.kill(proc.pid, signal.SIGCONT)
+
+            await asyncio.sleep(0.8)
+            taken_before_a = _running_count(admin, f"{flow_type}-a")
+            for i in range(5, 10):
+                admin.create(
+                    f"{flow_type}-a-{i}", type=f"{flow_type}-a", state="queued", partition_key="p-0"
+                )
+            await asyncio.sleep(0.8)
+            taken_by_nobody_a = _running_count(admin, f"{flow_type}-a") - taken_before_a
+            assert taken_by_nobody_a == 0, (
+                f"timed-out async initial subscription leased {taken_by_nobody_a} later Flows "
+                f"(taken_before={taken_before_a})"
+            )
+
+            # Case B: cancelled await (asyncio.wait_for) on initial open_push_subscription.
+            for i in range(5):
+                admin.create(
+                    f"{flow_type}-b-{i}", type=f"{flow_type}-b", state="queued", partition_key="p-0"
+                )
+            os.kill(proc.pid, signal.SIGSTOP)
+            try:
+                _wait_for_process_stopped(proc.pid)
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        client.open_push_subscription(
+                            f"{flow_type}-b",
+                            worker="w-ghost-b",
+                            initial_credits=10,
+                            max_batch=1,
+                            partition_key="ANY",
+                            lease_ms=60_000,
+                        ),
+                        timeout=0.3,
+                    )
+            finally:
+                os.kill(proc.pid, signal.SIGCONT)
+
+            await asyncio.sleep(0.8)
+            taken_before_b = _running_count(admin, f"{flow_type}-b")
+            for i in range(5, 10):
+                admin.create(
+                    f"{flow_type}-b-{i}", type=f"{flow_type}-b", state="queued", partition_key="p-0"
+                )
+            await asyncio.sleep(0.8)
+            taken_by_nobody_b = _running_count(admin, f"{flow_type}-b") - taken_before_b
+            assert taken_by_nobody_b == 0, (
+                f"cancelled async initial subscription leased {taken_by_nobody_b} later Flows "
+                f"(taken_before={taken_before_b})"
+            )
+
+            aux = [
+                await stack.enter_async_context(
+                    await client.open_push_subscription(
+                        f"{flow_type}-keep",
+                        worker="w-aux",
                         initial_credits=0,
                         max_batch=1,
                         partition_key="ANY",

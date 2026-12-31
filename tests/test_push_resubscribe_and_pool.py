@@ -1539,3 +1539,236 @@ def test_async_replacement_subscribe_unknown_outcome_unsubscribes_and_never_reus
             assert adapter.unsubscribes == [2, 3, 4, 1]
 
     asyncio.run(_run())
+
+
+def test_sync_initial_subscribe_unknown_outcome_sends_best_effort_unsubscribe() -> None:
+    mode = "timeout"
+
+    def _hook(adapter: _SyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+        if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+            sub_id, credits = _decode_sub_request(body)
+            with adapter.lock:
+                adapter.subscribes.append((sub_id, credits))
+            if mode == "timeout":
+                raise RequestOutcomeUnknownError(
+                    "protocol read timed out; outcome is unknown",
+                    raw=TimeoutError("timed out"),
+                )
+            if mode == "timeout_error":
+                raise TimeoutError("timed out")
+            if mode == "refusal":
+                raise FerricStoreError("ERR too many active push subscriptions")
+            if mode == "broken_transport":
+                raise RequestOutcomeUnknownError(
+                    "protocol connection closed while waiting for response",
+                    raw=ConnectionResetError("connection closed"),
+                )
+            return b"OK"
+        if opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
+            sub_id = _decode_unsub_request(body)
+            with adapter.lock:
+                adapter.unsubscribes.append(sub_id)
+            if sub_id == 2:
+                raise FerricStoreError("ERR unknown flow push subscription_id")
+            return b"OK"
+        return None
+
+    adapter = _SyncFakePushAdapter(request_hook=_hook)
+
+    # 1. RequestOutcomeUnknownError (timeout) -> ID 1, best-effort UNSUB(1).
+    mode = "timeout"
+    with pytest.raises(RequestOutcomeUnknownError):
+        sync_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=10,
+            max_batch=1,
+        )
+    assert _wait_until(lambda: 1 in adapter.unsubscribes)
+    assert 1 not in adapter._push_subscriptions
+
+    # 2. TimeoutError -> ID 2, best-effort UNSUB(2) ignoring unknown-sub error.
+    mode = "timeout_error"
+    with pytest.raises(TimeoutError):
+        sync_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=10,
+            max_batch=1,
+        )
+    assert _wait_until(lambda: 2 in adapter.unsubscribes)
+    assert 2 not in adapter._push_subscriptions
+
+    # 3. Definitive server refusal -> ID 3, NO UNSUB(3).
+    mode = "refusal"
+    with pytest.raises(FerricStoreError, match="too many"):
+        sync_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=10,
+            max_batch=1,
+        )
+    time.sleep(0.05)
+    assert 3 not in adapter.unsubscribes
+
+    # 4. Broken/closed TCP transport -> ID 4, NO UNSUB(4).
+    mode = "broken_transport"
+    with pytest.raises(RequestOutcomeUnknownError, match="connection closed"):
+        sync_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=10,
+            max_batch=1,
+        )
+    time.sleep(0.05)
+    assert 4 not in adapter.unsubscribes
+
+    # 5. Next open uses monotonic ID 5 and succeeds.
+    mode = "ok"
+    with sync_open_push_subscription(
+        adapter,
+        flow_type="orders",
+        worker="w1",
+        partition_key="ANY",
+        initial_credits=1,
+        max_batch=1,
+    ) as sub:
+        assert sub.subscription_id == 5
+        assert [sid for sid, _ in adapter.subscribes] == [1, 2, 3, 4, 5]
+        assert adapter.unsubscribes == [1, 2]
+
+
+def test_async_initial_subscribe_unknown_outcome_and_cancel_send_best_effort_unsubscribe() -> None:
+    async def _run() -> None:
+        mode = "timeout"
+        hang_started = asyncio.Event()
+
+        async def _hook(adapter: _AsyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+            if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                sub_id, credits = _decode_sub_request(body)
+                adapter.subscribes.append((sub_id, credits))
+                if mode == "timeout":
+                    raise RequestOutcomeUnknownError(
+                        "protocol read timed out; outcome is unknown",
+                        raw=TimeoutError("timed out"),
+                    )
+                if mode == "asyncio_timeout":
+                    raise asyncio.TimeoutError
+                if mode == "hang":
+                    hang_started.set()
+                    await asyncio.Future()
+                if mode == "refusal":
+                    raise FerricStoreError("ERR too many active push subscriptions")
+                if mode == "broken_transport":
+                    raise RequestOutcomeUnknownError(
+                        "protocol connection closed while waiting for response",
+                        raw=ConnectionResetError("connection closed"),
+                    )
+                return b"OK"
+            if opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
+                sub_id = _decode_unsub_request(body)
+                adapter.unsubscribes.append(sub_id)
+                if sub_id == 2:
+                    raise FerricStoreError("ERR unknown flow push subscription_id")
+                return b"OK"
+            return None
+
+        adapter = _AsyncFakePushAdapter(request_hook=_hook)
+
+        # 1. RequestOutcomeUnknownError (timeout) -> ID 1, best-effort UNSUB(1).
+        mode = "timeout"
+        with pytest.raises(RequestOutcomeUnknownError):
+            await async_open_push_subscription(
+                adapter,
+                flow_type="orders",
+                worker="w1",
+                partition_key="ANY",
+                initial_credits=10,
+                max_batch=1,
+            )
+        assert await _async_wait_until(lambda: 1 in adapter.unsubscribes)
+        assert 1 not in adapter._push_subscriptions
+
+        # 2. asyncio.TimeoutError -> ID 2, best-effort UNSUB(2) ignoring unknown-sub error.
+        mode = "asyncio_timeout"
+        with pytest.raises(asyncio.TimeoutError):
+            await async_open_push_subscription(
+                adapter,
+                flow_type="orders",
+                worker="w1",
+                partition_key="ANY",
+                initial_credits=10,
+                max_batch=1,
+            )
+        assert await _async_wait_until(lambda: 2 in adapter.unsubscribes)
+        assert 2 not in adapter._push_subscriptions
+
+        # 3. Cancelled await (asyncio.wait_for / task.cancel) -> ID 3, best-effort UNSUB(3)!
+        mode = "hang"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                async_open_push_subscription(
+                    adapter,
+                    flow_type="orders",
+                    worker="w1",
+                    partition_key="ANY",
+                    initial_credits=10,
+                    max_batch=1,
+                ),
+                timeout=0.05,
+            )
+        assert hang_started.is_set()
+        assert await _async_wait_until(lambda: 3 in adapter.unsubscribes)
+        assert 3 not in adapter._push_subscriptions
+
+        # 4. Definitive server refusal -> ID 4, NO UNSUB(4).
+        mode = "refusal"
+        with pytest.raises(FerricStoreError, match="too many"):
+            await async_open_push_subscription(
+                adapter,
+                flow_type="orders",
+                worker="w1",
+                partition_key="ANY",
+                initial_credits=10,
+                max_batch=1,
+            )
+        await asyncio.sleep(0.03)
+        assert 4 not in adapter.unsubscribes
+
+        # 5. Broken/closed TCP transport -> ID 5, NO UNSUB(5).
+        mode = "broken_transport"
+        with pytest.raises(RequestOutcomeUnknownError, match="connection closed"):
+            await async_open_push_subscription(
+                adapter,
+                flow_type="orders",
+                worker="w1",
+                partition_key="ANY",
+                initial_credits=10,
+                max_batch=1,
+            )
+        await asyncio.sleep(0.03)
+        assert 5 not in adapter.unsubscribes
+
+        # 6. Next open uses monotonic ID 6 and succeeds.
+        mode = "ok"
+        async with await async_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=1,
+            max_batch=1,
+        ) as sub:
+            assert sub.subscription_id == 6
+            assert [sid for sid, _ in adapter.subscribes] == [1, 2, 3, 4, 5, 6]
+            assert adapter.unsubscribes == [1, 2, 3]
+
+    asyncio.run(_run())
