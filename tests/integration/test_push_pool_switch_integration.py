@@ -13,10 +13,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
+import re
+import signal
+import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,9 +33,13 @@ from ferricstore import (
     ClaimedFlow,
     FlowClient,
     QueueFlowWorker,
+    RequestOutcomeUnknownError,
     WorkerPoolConfig,
 )
+from ferricstore.command_waits import command_timeout_override
 from ferricstore.errors import FerricStoreError
+
+_ROOT = Path(__file__).resolve().parents[2]
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("FERRICSTORE_INTEGRATION") != "1",
@@ -852,3 +862,393 @@ async def _run_three_async_workers_same_name(url: str) -> None:
         for client in clients:
             await client.close()
         await admin.close()
+
+
+class _WarningRecorder(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _resolve_ferricstore2_binary() -> str:
+    explicit = os.environ.get("FERRICSTORE_BINARY")
+    if explicit:
+        return explicit
+    script = _ROOT / "scripts" / "ensure_ferricstore2.sh"
+    if not script.is_file():
+        pytest.skip("FERRICSTORE_BINARY is not configured")
+    result = subprocess.run(
+        [str(script)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    binary = result.stdout.strip()
+    if not binary:
+        pytest.skip("FERRICSTORE_BINARY is not configured")
+    return binary
+
+
+@contextlib.contextmanager
+def _isolated_ferricstore2_server(tmp_path: Path) -> Iterator[tuple[subprocess.Popen[bytes], str]]:
+    binary = _resolve_ferricstore2_binary()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    out_path = tmp_path / "ferricstore2.out"
+    err_path = tmp_path / "ferricstore2.err"
+    child_env = dict(os.environ)
+    child_env.pop("FERRICSTORE_BINARY", None)
+    child_env.pop("FERRICSTORE_HTTP_COMPACT", None)
+
+    with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
+        proc = subprocess.Popen(
+            [
+                binary,
+                "--data-dir",
+                str(data_dir),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--shards",
+                "4",
+                "--client-clock",
+                "true",
+            ],
+            stdout=out_f,
+            stderr=err_f,
+            env=child_env,
+        )
+        try:
+            port: int | None = None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    err_text = err_path.read_text(errors="replace")
+                    raise AssertionError(
+                        f"isolated ferricstore2 exited early ({proc.returncode}): {err_text}"
+                    )
+                out_text = out_path.read_text(errors="replace")
+                match = re.search(r"^READY .*port=(\d+)", out_text, re.MULTILINE)
+                if match is not None:
+                    port = int(match.group(1))
+                    break
+                time.sleep(0.05)
+            if port is None:
+                raise AssertionError("timed out waiting for isolated ferricstore2 READY line")
+            yield proc, f"ferric://127.0.0.1:{port}"
+        finally:
+            if proc.poll() is None:
+                if hasattr(signal, "SIGCONT"):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signal.SIGCONT)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10.0)
+
+
+def test_sync_refused_pool_switch_retries_logs_once_and_switches_when_room_opens() -> None:
+    url = _require_native_v0218()
+    flow_type = f"py-sync-refused-{uuid.uuid4().hex[:10]}"
+    pool_name = f"pool-{flow_type}"
+    recorder = _WarningRecorder()
+    push_logger = logging.getLogger("ferricstore.protocol_push")
+    push_logger.addHandler(recorder)
+
+    try:
+        with contextlib.ExitStack() as stack:
+            sub_client = stack.enter_context(contextlib.closing(FlowClient.from_url(url)))
+            peer_client = stack.enter_context(contextlib.closing(FlowClient.from_url(url)))
+            sub = stack.enter_context(
+                sub_client.open_push_subscription(
+                    flow_type,
+                    worker="w-sync-refused",
+                    initial_credits=1,
+                    max_batch=1,
+                    partition_key="ANY",
+                    worker_pool=WorkerPoolConfig(
+                        pool=pool_name,
+                        partition_keys=PARTITIONS,
+                        ttl_ms=1_000,
+                    ),
+                )
+            )
+            initial_id = sub.subscription_id
+
+            # Ensure initial server/pool settling window has cleared so rebalance adopts promptly.
+            settle_deadline = time.monotonic() + 3.0
+            while (
+                time.monotonic() < settle_deadline and peer_client.list_workers(pool_name).settling
+            ):
+                time.sleep(0.1)
+
+            # Fill all remaining 63 subscription slots on this connection (total 64/64).
+            fillers = [
+                stack.enter_context(
+                    sub_client.open_push_subscription(
+                        flow_type,
+                        worker="w-filler",
+                        initial_credits=0,
+                        max_batch=1,
+                        partition_key="ANY",
+                    )
+                )
+                for _ in range(63)
+            ]
+            seq_before = int(getattr(sub._adapter, "_push_subscription_seq", 0))
+
+            # Join a second pool worker so our subscription's assigned partitions shrink while full.
+            peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+            for _ in range(6):
+                time.sleep(0.3)
+                peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+
+            seq_after = int(getattr(sub._adapter, "_push_subscription_seq", 0))
+            tries_while_refused = seq_after - seq_before
+            assert sub.subscription_id == initial_id, "must stay on active subscription while full"
+            assert 2 <= tries_while_refused <= 12, (
+                f"expected bounded per-heartbeat retries while refused, got {tries_while_refused}"
+            )
+            refusal_warnings = [
+                msg for msg in recorder.messages if "pool resubscribe failed" in msg
+            ]
+            assert len(refusal_warnings) == 1, (
+                f"expected exactly 1 warning during continuous refusal, got {refusal_warnings!r}"
+            )
+
+            # Free 1 slot on the connection -> must switch within a couple heartbeats!
+            fillers[0].close()
+            switch_deadline = time.monotonic() + 3.0
+            while time.monotonic() < switch_deadline and sub.subscription_id == initial_id:
+                peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+                time.sleep(0.15)
+
+            assert sub.subscription_id != initial_id, (
+                "pool subscription did not switch after a subscription slot became available"
+            )
+            assert sub._pool_keeper is not None
+            assert sub._claim_payload is not None
+            assert tuple(sub._claim_payload.get("prefer_partitions", ())) == (
+                sub._pool_keeper.assigned_partitions()
+            )
+            with contextlib.suppress(Exception):
+                peer_client.worker_leave(pool_name, "other-peer")
+    finally:
+        push_logger.removeHandler(recorder)
+
+
+def test_async_refused_pool_switch_retries_logs_once_and_switches_when_room_opens() -> None:
+    url = _require_native_v0218()
+    asyncio.run(_run_async_refused_pool_switch(url))
+
+
+async def _run_async_refused_pool_switch(url: str) -> None:
+    flow_type = f"py-async-refused-{uuid.uuid4().hex[:10]}"
+    pool_name = f"pool-{flow_type}"
+    recorder = _WarningRecorder()
+    push_logger = logging.getLogger("ferricstore.protocol_push_async")
+    push_logger.addHandler(recorder)
+
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            sub_client = AsyncFlowClient.from_url(url)
+            stack.push_async_callback(sub_client.close)
+            peer_client = AsyncFlowClient.from_url(url)
+            stack.push_async_callback(peer_client.close)
+            sub = await stack.enter_async_context(
+                await sub_client.open_push_subscription(
+                    flow_type,
+                    worker="w-async-refused",
+                    initial_credits=1,
+                    max_batch=1,
+                    partition_key="ANY",
+                    worker_pool=WorkerPoolConfig(
+                        pool=pool_name,
+                        partition_keys=PARTITIONS,
+                        ttl_ms=1_000,
+                    ),
+                )
+            )
+            initial_id = sub.subscription_id
+
+            for _ in range(30):
+                if not (await peer_client.list_workers(pool_name)).settling:
+                    break
+                await asyncio.sleep(0.1)
+
+            fillers = [
+                await stack.enter_async_context(
+                    await sub_client.open_push_subscription(
+                        flow_type,
+                        worker="w-async-filler",
+                        initial_credits=0,
+                        max_batch=1,
+                        partition_key="ANY",
+                    )
+                )
+                for _ in range(63)
+            ]
+            seq_before = int(getattr(sub._adapter, "_push_subscription_seq", 0))
+
+            await peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+            for _ in range(6):
+                await asyncio.sleep(0.3)
+                await peer_client.worker_heartbeat(
+                    pool_name, "other-peer", PARTITIONS, ttl_ms=1_000
+                )
+
+            seq_after = int(getattr(sub._adapter, "_push_subscription_seq", 0))
+            tries_while_refused = seq_after - seq_before
+            assert sub.subscription_id == initial_id, "must stay on active subscription while full"
+            assert 2 <= tries_while_refused <= 12, (
+                f"expected bounded per-heartbeat retries while refused, got {tries_while_refused}"
+            )
+            refusal_warnings = [
+                msg for msg in recorder.messages if "pool resubscribe failed" in msg
+            ]
+            assert len(refusal_warnings) == 1, (
+                f"expected exactly 1 warning during continuous refusal, got {refusal_warnings!r}"
+            )
+
+            await fillers[0].close()
+            for _ in range(20):
+                if sub.subscription_id != initial_id:
+                    break
+                await peer_client.worker_heartbeat(
+                    pool_name, "other-peer", PARTITIONS, ttl_ms=1_000
+                )
+                await asyncio.sleep(0.15)
+
+            assert sub.subscription_id != initial_id, (
+                "async pool subscription did not switch after a slot became available"
+            )
+            assert sub._pool_keeper is not None
+            assert sub._claim_payload is not None
+            assert tuple(sub._claim_payload.get("prefer_partitions", ())) == (
+                sub._pool_keeper.assigned_partitions()
+            )
+            with contextlib.suppress(Exception):
+                await peer_client.worker_leave(pool_name, "other-peer")
+    finally:
+        push_logger.removeHandler(recorder)
+
+
+def test_sync_timed_out_resubscribe_does_not_leak_subscription_slot(tmp_path: Path) -> None:
+    _require_native_v0218()
+    if not (hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+        pytest.skip("SIGSTOP/SIGCONT signals are required")
+
+    flow_type = f"py-sync-timeout-{uuid.uuid4().hex[:10]}"
+    with (
+        _isolated_ferricstore2_server(tmp_path) as (proc, isolated_url),
+        contextlib.ExitStack() as stack,
+    ):
+        client = stack.enter_context(contextlib.closing(FlowClient.from_url(isolated_url)))
+        sub = stack.enter_context(
+            client.open_push_subscription(
+                flow_type,
+                worker="w-sync-timeout",
+                initial_credits=0,
+                max_batch=1,
+                partition_key="ANY",
+            )
+        )
+        assert sub.resubscribe(prefer_partitions=["p-1"]) is True
+        id_before_timeout = sub.subscription_id
+
+        os.kill(proc.pid, signal.SIGSTOP)
+        try:
+            with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.2):
+                sub.resubscribe(prefer_partitions=["p-2"])
+            time.sleep(0.2)
+        finally:
+            os.kill(proc.pid, signal.SIGCONT)
+
+        # Allow late reply and best-effort UNSUBSCRIBE(new_sub_id) to settle on the server.
+        time.sleep(0.3)
+
+        # Subsequent switches succeed with strictly monotonic IDs (timed-out ID never reused).
+        seen_ids = [id_before_timeout]
+        for partition in ("p-2", "p-3", "p-0"):
+            assert sub.resubscribe(prefer_partitions=[partition]) is True
+            seen_ids.append(sub.subscription_id)
+        assert seen_ids[1] >= id_before_timeout + 2
+        assert seen_ids == sorted(set(seen_ids))
+
+        # 1 active sub + 63 auxiliary 0-credit subs == all 64 slots available (0 leaked!).
+        aux = [
+            stack.enter_context(
+                client.open_push_subscription(
+                    flow_type,
+                    worker="w-sync-aux",
+                    initial_credits=0,
+                    max_batch=1,
+                    partition_key="ANY",
+                )
+            )
+            for _ in range(63)
+        ]
+        assert len(aux) == 63
+
+
+def test_async_timed_out_resubscribe_does_not_leak_subscription_slot(tmp_path: Path) -> None:
+    _require_native_v0218()
+    if not (hasattr(signal, "SIGSTOP") and hasattr(signal, "SIGCONT")):
+        pytest.skip("SIGSTOP/SIGCONT signals are required")
+    asyncio.run(_run_async_timed_out_resubscribe(tmp_path))
+
+
+async def _run_async_timed_out_resubscribe(tmp_path: Path) -> None:
+    flow_type = f"py-async-timeout-{uuid.uuid4().hex[:10]}"
+    with _isolated_ferricstore2_server(tmp_path) as (proc, isolated_url):
+        async with contextlib.AsyncExitStack() as stack:
+            client = AsyncFlowClient.from_url(isolated_url)
+            stack.push_async_callback(client.close)
+            sub = await stack.enter_async_context(
+                await client.open_push_subscription(
+                    flow_type,
+                    worker="w-async-timeout",
+                    initial_credits=0,
+                    max_batch=1,
+                    partition_key="ANY",
+                )
+            )
+            assert await sub.resubscribe(prefer_partitions=["p-1"]) is True
+            id_before_timeout = sub.subscription_id
+
+            os.kill(proc.pid, signal.SIGSTOP)
+            try:
+                with pytest.raises(RequestOutcomeUnknownError), command_timeout_override(0.2):
+                    await sub.resubscribe(prefer_partitions=["p-2"])
+                await asyncio.sleep(0.2)
+            finally:
+                os.kill(proc.pid, signal.SIGCONT)
+
+            await asyncio.sleep(0.3)
+
+            seen_ids = [id_before_timeout]
+            for partition in ("p-2", "p-3", "p-0"):
+                assert await sub.resubscribe(prefer_partitions=[partition]) is True
+                seen_ids.append(sub.subscription_id)
+            assert seen_ids[1] >= id_before_timeout + 2
+            assert seen_ids == sorted(set(seen_ids))
+
+            aux = [
+                await stack.enter_async_context(
+                    await client.open_push_subscription(
+                        flow_type,
+                        worker="w-async-aux",
+                        initial_credits=0,
+                        max_batch=1,
+                        partition_key="ANY",
+                    )
+                )
+                for _ in range(63)
+            ]
+            assert len(aux) == 63

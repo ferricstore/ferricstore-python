@@ -15,6 +15,7 @@ from ferricstore.claim_preference import (
     max_preferred_partitions_for_states,
     validate_prefer_states,
 )
+from ferricstore.command_waits import _clear_command_timeout_override
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_common import (
     _sync_adapter_deadline,
@@ -43,13 +44,16 @@ from ferricstore.protocol_negotiation import validate_request_frame_size
 from ferricstore.protocol_push_common import (
     _BG_JOIN_TIMEOUT_S,
     _MAX_GRANT_RETRY_ATTEMPTS,
-    _POOL_SWITCH_WAIT_TIMEOUT_S,
     MAX_DRAINING_SUBSCRIPTIONS,
+    _adapter_transport_closed,
     _is_closed_push_subscription_error,
     _is_complete_and_claim_pair,
     _is_transport_disconnect_error,
+    _is_unknown_subscribe_outcome,
+    _pool_desired_claim_payload,
     _PushSubState,
     _resolve_draining_wait_timeout,
+    _resolve_pool_switch_wait_timeout,
     _try_complete_and_claim_payload,
     _try_execute_complete_and_claim,
     _unpack_complete_and_claim_value,
@@ -354,6 +358,7 @@ def sync_open_push_subscription(
             prefer_window_ms=prefer_window_ms,
         )
 
+    opened = False
     try:
         adapter._ensure_connected()
         if not adapter_supports_flow_push(adapter):
@@ -386,29 +391,30 @@ def sync_open_push_subscription(
         lock, subs = sync_push_registry(adapter)
         with lock:
             subs[sub_id] = subscription._make_sink(sub_id)  # type: ignore[assignment]
+        request_on_lane = getattr(adapter, "_request_on_lane", adapter._request)
+        open_settled = False
         try:
-            response = adapter._request(
+            response = request_on_lane(
                 _OP_FLOW_PUSH_SUBSCRIBE,
                 1,
                 body,
                 _FLAG_CUSTOM_PAYLOAD,
             )
             adapter._response_value(response)
-        except Exception:
-            with lock:
-                subs.pop(sub_id, None)
-            subscription._login_keeper.close()
-            raise
+            open_settled = True
+        finally:
+            if not open_settled:
+                with lock:
+                    subs.pop(sub_id, None)
+                subscription._login_keeper.close()
         if pool_keeper is not None:
-            pool_keeper._on_partitions_changed = subscription._on_pool_partitions_changed
-            latest_partitions = pool_keeper.assigned_partitions()
-            if latest_partitions[:cap] != initial_partitions:
-                subscription._on_pool_partitions_changed(latest_partitions)
+            pool_keeper._on_assignment_adopted = subscription._on_pool_assignment_adopted
+            subscription._on_pool_assignment_adopted(pool_keeper.assigned_partitions())
+        opened = True
         return subscription
-    except BaseException:
-        if pool_keeper is not None:
+    finally:
+        if not opened and pool_keeper is not None:
             pool_keeper.stop_and_leave()
-        raise
 
 
 class SyncFlowPushSubscription:
@@ -494,6 +500,7 @@ class SyncFlowPushSubscription:
         self._bg_closed = False
         self._pending_pool_partitions: tuple[str | bytes, ...] | None = None
         self._pool_switch_thread: threading.Thread | None = None
+        self._pool_switch_warning_logged = False
         self._base_claim_options = dict(_base_claim_options) if _base_claim_options else None
         self._claim_payload = dict(_claim_payload) if _claim_payload else None
         self._prefer_states = _prefer_states
@@ -573,14 +580,16 @@ class SyncFlowPushSubscription:
     def _send_unsubscribe_and_unregister(self, sub_id: int) -> None:
         body = _compact_flow_push_unsubscribe_payload(sub_id)
         try:
-            with contextlib.suppress(Exception):
-                response = self._adapter._request(
-                    _OP_FLOW_PUSH_UNSUBSCRIBE,
-                    self._lane_id,
-                    body,
-                    _FLAG_CUSTOM_PAYLOAD,
-                )
-                self._adapter._response_value(response)
+            if not self._transport_failed and not _adapter_transport_closed(self._adapter):
+                request_on_lane = getattr(self._adapter, "_request_on_lane", self._adapter._request)
+                with contextlib.suppress(Exception), _clear_command_timeout_override():
+                    response = request_on_lane(
+                        _OP_FLOW_PUSH_UNSUBSCRIBE,
+                        self._lane_id,
+                        body,
+                        _FLAG_CUSTOM_PAYLOAD,
+                    )
+                    self._adapter._response_value(response)
         finally:
             sync_unregister_push_subscription(self._adapter, sub_id)
             with self._state_cond:
@@ -652,13 +661,28 @@ class SyncFlowPushSubscription:
         if should_enqueue_terminal:
             self._inbox.put(item)
 
-    def _on_pool_partitions_changed(self, partitions: tuple[str | bytes, ...]) -> None:
+    def _on_pool_assignment_adopted(self, partitions: tuple[str | bytes, ...]) -> None:
         with self._state_cond:
             if self._is_stopping_locked():
                 return
+            switch_running = (
+                self._pool_switch_thread is not None and self._pool_switch_thread.is_alive()
+            )
+            desired_payload = _pool_desired_claim_payload(
+                self._base_claim_options,
+                partitions,
+                self._prefer_states,
+                self._prefer_window_ms,
+            )
+            if desired_payload is None:
+                return
+            if not switch_running and desired_payload == self._claim_payload:
+                self._pool_switch_warning_logged = False
+                self._pending_pool_partitions = None
+                return
             self._pending_pool_partitions = partitions
             self._state_cond.notify_all()
-            if self._pool_switch_thread is None or not self._pool_switch_thread.is_alive():
+            if not switch_running:
                 thread = threading.Thread(
                     target=self._run_pool_switches,
                     name="ferricstore-push-pool-switch",
@@ -685,37 +709,46 @@ class SyncFlowPushSubscription:
                             self._pool_switch_thread = None
                         return
                     self._pending_pool_partitions = None
-                cap = max_preferred_partitions_for_states(len(self._prefer_states))
+                    prefer_states = self._prefer_states
+                    prefer_window_ms = self._prefer_window_ms
+                    desired_payload = _pool_desired_claim_payload(
+                        self._base_claim_options,
+                        partitions,
+                        prefer_states,
+                        prefer_window_ms,
+                    )
+                    if desired_payload is None or desired_payload == self._claim_payload:
+                        self._pool_switch_warning_logged = False
+                        continue
+                cap = max_preferred_partitions_for_states(len(prefer_states))
                 try:
-                    switched = self.resubscribe(
+                    self.resubscribe(
                         prefer_partitions=partitions[:cap],
-                        prefer_states=self._prefer_states or None,
-                        prefer_window_ms=self._prefer_window_ms,
-                        _wait_timeout=_POOL_SWITCH_WAIT_TIMEOUT_S,
-                        _raise_on_timeout=False,
+                        prefer_states=prefer_states or None,
+                        prefer_window_ms=prefer_window_ms,
+                        _wait_timeout=_resolve_pool_switch_wait_timeout(
+                            self._draining_wait_timeout_s
+                        ),
+                        _raise_on_timeout=True,
                     )
-                except Exception:
-                    _logger.warning(
-                        "push subscription pool resubscribe failed",
-                        exc_info=True,
-                    )
-                    continue
-                if not switched:
+                except Exception as exc:
+                    should_log = False
                     with self._state_cond:
-                        if self._is_stopping_locked():
-                            if self._pool_switch_thread is current:
-                                self._pool_switch_thread = None
-                            return
-                        if self._pending_pool_partitions is None and self._base_claim_options:
-                            desired_payload = build_push_claim_payload(
-                                **self._base_claim_options,
-                                prefer_partitions=partitions[:cap],
-                                prefer_states=self._prefer_states or None,
-                                prefer_window_ms=self._prefer_window_ms,
-                            )
-                            if desired_payload != self._claim_payload:
-                                self._pending_pool_partitions = partitions
-                                self._state_cond.wait(timeout=_POOL_SWITCH_WAIT_TIMEOUT_S)
+                        self._pending_pool_partitions = None
+                        if not self._is_stopping_locked() and not self._pool_switch_warning_logged:
+                            self._pool_switch_warning_logged = True
+                            should_log = True
+                        if self._pool_switch_thread is current:
+                            self._pool_switch_thread = None
+                    if should_log:
+                        _logger.warning(
+                            "push subscription pool resubscribe failed; keeping active "
+                            "subscription and retrying on next worker heartbeat: %s",
+                            exc,
+                        )
+                    return
+                with self._state_cond:
+                    self._pool_switch_warning_logged = False
         except Exception:
             _logger.exception("push subscription pool switch runner crashed unexpectedly")
         finally:
@@ -816,20 +849,38 @@ class SyncFlowPushSubscription:
             lock, subs = sync_push_registry(self._adapter)
             with lock:
                 subs[new_sub_id] = self._make_sink(new_sub_id)  # type: ignore[assignment]
+            request_on_lane = getattr(self._adapter, "_request_on_lane", self._adapter._request)
+            subscribe_settled = False
             try:
-                response = self._adapter._request(
+                response = request_on_lane(
                     _OP_FLOW_PUSH_SUBSCRIBE,
                     self._lane_id,
                     body,
                     _FLAG_CUSTOM_PAYLOAD,
                 )
                 self._adapter._response_value(response)
-            except BaseException:
+                subscribe_settled = True
+            except Exception as exc:
+                subscribe_settled = True
                 with lock:
                     subs.pop(new_sub_id, None)
                 with self._state_cond:
                     self._subs_by_id.pop(new_sub_id, None)
+                if (
+                    _is_unknown_subscribe_outcome(exc)
+                    and not self._is_stopping()
+                    and not _adapter_transport_closed(self._adapter)
+                ):
+                    self._enqueue_bg_op("unsub", new_sub_id)
                 raise
+            finally:
+                if not subscribe_settled:
+                    with lock:
+                        subs.pop(new_sub_id, None)
+                    with self._state_cond:
+                        self._subs_by_id.pop(new_sub_id, None)
+                    if not self._is_stopping() and not _adapter_transport_closed(self._adapter):
+                        self._enqueue_bg_op("unsub", new_sub_id)
 
             immediate_unsub_id: int | None = None
             abort_new_sub = False
