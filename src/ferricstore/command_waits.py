@@ -91,6 +91,16 @@ def command_timeout_override(timeout: float | None) -> Iterator[None]:
         _REQUEST_TIMEOUT_OVERRIDE.reset(token)
 
 
+@contextlib.contextmanager
+def _clear_command_timeout_override() -> Iterator[None]:
+    """Temporarily clear any per-request timeout override so adapter defaults apply."""
+    token = _REQUEST_TIMEOUT_OVERRIDE.set(_USE_ADAPTER_TIMEOUT)
+    try:
+        yield
+    finally:
+        _REQUEST_TIMEOUT_OVERRIDE.reset(token)
+
+
 def current_command_timeout_override() -> float | object | None:
     """Return the active per-request timeout override, or ``_USE_ADAPTER_TIMEOUT``."""
     return _REQUEST_TIMEOUT_OVERRIDE.get()

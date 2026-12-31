@@ -150,6 +150,24 @@ class _PoolAssignmentState:
         with self._lock:
             return self._assigned_partitions
 
+    def apply_detailed(self, result: WorkerHeartbeatResult) -> tuple[bool, bool]:
+        """Apply a heartbeat response under ADR-067 settling rules.
+
+        Returns:
+            A ``(adopted, changed)`` tuple. ``adopted`` is ``True`` unless ``settling``
+            is ``True`` while the worker already holds non-empty partitions; ``changed``
+            is ``True`` when the held partition tuple actually changed.
+        """
+        new_partitions = tuple(result.assigned_partitions)
+        with self._lock:
+            if result.settling and self._assigned_partitions:
+                return False, False
+            changed = (not self._has_assignment) or (new_partitions != self._assigned_partitions)
+            self._assigned_partitions = new_partitions
+            self._has_assignment = True
+            self._last_epoch = result.epoch
+            return True, changed
+
     def apply(self, result: WorkerHeartbeatResult) -> bool:
         """Apply a heartbeat response under ADR-067 settling rules.
 
@@ -160,15 +178,7 @@ class _PoolAssignmentState:
         Returns:
             ``True`` if the held assignment changed.
         """
-        new_partitions = tuple(result.assigned_partitions)
-        with self._lock:
-            if result.settling and self._assigned_partitions:
-                return False
-            changed = (not self._has_assignment) or (new_partitions != self._assigned_partitions)
-            self._assigned_partitions = new_partitions
-            self._has_assignment = True
-            self._last_epoch = result.epoch
-            return changed
+        return self.apply_detailed(result)[1]
 
 
 class SyncWorkerPoolKeeper:
@@ -181,6 +191,7 @@ class SyncWorkerPoolKeeper:
         *,
         default_worker: str,
         on_partitions_changed: Callable[[tuple[PartitionKey, ...]], None] | None = None,
+        on_assignment_adopted: Callable[[tuple[PartitionKey, ...]], None] | None = None,
         leave_timeout_s: float = DEFAULT_WORKER_LEAVE_TIMEOUT_S,
     ) -> None:
         """Create a sync background heartbeat keeper for a worker pool."""
@@ -188,6 +199,7 @@ class SyncWorkerPoolKeeper:
         self._config = config
         self._worker = _resolve_pool_worker_name(config, default_worker)
         self._on_partitions_changed = on_partitions_changed
+        self._on_assignment_adopted = on_assignment_adopted
         self._leave_timeout_s = leave_timeout_s
         self._state = _PoolAssignmentState()
         self._lifecycle_lock = threading.Lock()
@@ -221,9 +233,12 @@ class SyncWorkerPoolKeeper:
         with self._lifecycle_lock:
             self._ever_heartbeated = True
             self._left = False
-        changed = self._state.apply(result)
+        adopted, changed = self._state.apply_detailed(result)
+        partitions = self._state.assigned_partitions
         if changed and self._on_partitions_changed is not None:
-            self._notify_change(self._state.assigned_partitions)
+            self._notify_callback(self._on_partitions_changed, partitions, "partition-change")
+        if adopted and self._on_assignment_adopted is not None:
+            self._notify_callback(self._on_assignment_adopted, partitions, "assignment-adopted")
         return result
 
     def start(self) -> WorkerHeartbeatResult:
@@ -298,15 +313,18 @@ class SyncWorkerPoolKeeper:
                 if self._thread is current:
                     self._thread = None
 
-    def _notify_change(self, partitions: tuple[PartitionKey, ...]) -> None:
-        callback = self._on_partitions_changed
-        if callback is None:
-            return
+    def _notify_callback(
+        self,
+        callback: Callable[[tuple[PartitionKey, ...]], None],
+        partitions: tuple[PartitionKey, ...],
+        label: str,
+    ) -> None:
         try:
             callback(partitions)
         except Exception:
             logger.warning(
-                "worker pool partition-change callback failed for pool=%s worker=%s",
+                "worker pool %s callback failed for pool=%s worker=%s",
+                label,
                 self._config.pool,
                 self._worker,
                 exc_info=True,
@@ -323,6 +341,7 @@ class AsyncWorkerPoolKeeper:
         *,
         default_worker: str,
         on_partitions_changed: Callable[[tuple[PartitionKey, ...]], Any] | None = None,
+        on_assignment_adopted: Callable[[tuple[PartitionKey, ...]], Any] | None = None,
         leave_timeout_s: float = DEFAULT_WORKER_LEAVE_TIMEOUT_S,
     ) -> None:
         """Create an async background heartbeat keeper for a worker pool."""
@@ -330,6 +349,7 @@ class AsyncWorkerPoolKeeper:
         self._config = config
         self._worker = _resolve_pool_worker_name(config, default_worker)
         self._on_partitions_changed = on_partitions_changed
+        self._on_assignment_adopted = on_assignment_adopted
         self._leave_timeout_s = leave_timeout_s
         self._state = _PoolAssignmentState()
         self._task: asyncio.Task[None] | None = None
@@ -362,9 +382,20 @@ class AsyncWorkerPoolKeeper:
         )
         self._ever_heartbeated = True
         self._left = False
-        changed = self._state.apply(result)
+        adopted, changed = self._state.apply_detailed(result)
+        partitions = self._state.assigned_partitions
         if changed and self._on_partitions_changed is not None:
-            await self._notify_change(self._state.assigned_partitions)
+            await self._notify_callback(
+                self._on_partitions_changed,
+                partitions,
+                "partition-change",
+            )
+        if adopted and self._on_assignment_adopted is not None:
+            await self._notify_callback(
+                self._on_assignment_adopted,
+                partitions,
+                "assignment-adopted",
+            )
         return result
 
     async def start(self) -> WorkerHeartbeatResult:
@@ -463,17 +494,20 @@ class AsyncWorkerPoolKeeper:
             if self._task is current:
                 self._task = None
 
-    async def _notify_change(self, partitions: tuple[PartitionKey, ...]) -> None:
-        callback = self._on_partitions_changed
-        if callback is None:
-            return
+    async def _notify_callback(
+        self,
+        callback: Callable[[tuple[PartitionKey, ...]], Any],
+        partitions: tuple[PartitionKey, ...],
+        label: str,
+    ) -> None:
         try:
             outcome = callback(partitions)
             if inspect.isawaitable(outcome):
                 await outcome
         except Exception:
             logger.warning(
-                "worker pool partition-change callback failed for pool=%s worker=%s",
+                "worker pool %s callback failed for pool=%s worker=%s",
+                label,
                 self._config.pool,
                 self._worker,
                 exc_info=True,

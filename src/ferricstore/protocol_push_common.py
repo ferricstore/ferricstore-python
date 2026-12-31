@@ -9,6 +9,7 @@ from typing import Any
 from ferricstore.batch_core import batch_results
 from ferricstore.claim_preference import (
     _validate_window,
+    max_preferred_partitions_for_states,
     validate_prefer_partitions,
     validate_prefer_states,
     validate_preference_footprint,
@@ -91,6 +92,84 @@ def _is_closed_push_subscription_error(exc: BaseException) -> bool:
             and ("unknown" in lower or "closed" in lower or "not found" in lower)
         )
     )
+
+
+def _is_broken_transport_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` indicates a closed or broken transport rather than a timeout."""
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, OSError):
+        return True
+    if isinstance(exc, FerricStoreError):
+        lower = exc.message.lower()
+        if any(
+            token in lower
+            for token in (
+                "protocol connection closed",
+                "protocol connection is closed",
+                "protocol write failed",
+                "protocol write cancelled",
+                "connection closed",
+                "connection lost",
+                "connection reset",
+                "transport closed",
+            )
+        ):
+            return True
+        if isinstance(exc.raw, BaseException) and _is_broken_transport_error(exc.raw):
+            return True
+    return False
+
+
+def _is_unknown_subscribe_outcome(
+    exc: BaseException,
+    *,
+    extra_timeout_types: tuple[type[BaseException], ...] = (),
+) -> bool:
+    """Return whether replacement SUBSCRIBE failed with an unknown outcome on a live transport."""
+    if isinstance(exc, TimeoutError) or (
+        extra_timeout_types and isinstance(exc, extra_timeout_types)
+    ):
+        return True
+    if isinstance(exc, RequestOutcomeUnknownError):
+        return not _is_broken_transport_error(exc)
+    return False
+
+
+def _adapter_transport_closed(adapter: Any) -> bool:
+    """Return whether a real native adapter's underlying transport is closed or absent."""
+    if bool(getattr(adapter, "_closed", False)):
+        return True
+    if hasattr(adapter, "_sock") and getattr(adapter, "_sock", None) is None:
+        return True
+    if hasattr(adapter, "_writer"):
+        writer = getattr(adapter, "_writer", None)
+        if writer is None or writer.is_closing():
+            return True
+    return False
+
+
+def _pool_desired_claim_payload(
+    base_claim_options: dict[str, Any] | None,
+    partitions: Sequence[str | bytes],
+    prefer_states: tuple[str, ...],
+    prefer_window_ms: int | None,
+) -> dict[str, Any] | None:
+    if base_claim_options is None:
+        return None
+    cap = max_preferred_partitions_for_states(len(prefer_states))
+    return build_push_claim_payload(
+        **base_claim_options,
+        prefer_partitions=partitions[:cap],
+        prefer_states=prefer_states or None,
+        prefer_window_ms=prefer_window_ms,
+    )
+
+
+def _resolve_pool_switch_wait_timeout(configured: float | None) -> float:
+    if configured is not None:
+        return min(_POOL_SWITCH_WAIT_TIMEOUT_S, max(0.0, float(configured)))
+    return _POOL_SWITCH_WAIT_TIMEOUT_S
 
 
 def _resolve_draining_wait_timeout(
@@ -298,10 +377,15 @@ __all__ = [
     "_MAX_GRANT_RETRY_ATTEMPTS",
     "_POOL_SWITCH_WAIT_TIMEOUT_S",
     "_PushSubState",
+    "_adapter_transport_closed",
+    "_is_broken_transport_error",
     "_is_closed_push_subscription_error",
     "_is_complete_and_claim_pair",
     "_is_transport_disconnect_error",
+    "_is_unknown_subscribe_outcome",
+    "_pool_desired_claim_payload",
     "_resolve_draining_wait_timeout",
+    "_resolve_pool_switch_wait_timeout",
     "_try_complete_and_claim_payload",
     "_try_execute_complete_and_claim",
     "_unpack_complete_and_claim_value",

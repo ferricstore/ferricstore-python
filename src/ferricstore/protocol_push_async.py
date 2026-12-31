@@ -14,6 +14,7 @@ from ferricstore.claim_preference import (
     max_preferred_partitions_for_states,
     validate_prefer_states,
 )
+from ferricstore.command_waits import _clear_command_timeout_override
 from ferricstore.errors import FerricStoreError
 from ferricstore.protocol_constants import (
     _FLAG_CUSTOM_PAYLOAD,
@@ -28,12 +29,15 @@ from ferricstore.protocol_flow_codec import (
 )
 from ferricstore.protocol_push_common import (
     _MAX_GRANT_RETRY_ATTEMPTS,
-    _POOL_SWITCH_WAIT_TIMEOUT_S,
     MAX_DRAINING_SUBSCRIPTIONS,
+    _adapter_transport_closed,
     _is_closed_push_subscription_error,
     _is_transport_disconnect_error,
+    _is_unknown_subscribe_outcome,
+    _pool_desired_claim_payload,
     _PushSubState,
     _resolve_draining_wait_timeout,
+    _resolve_pool_switch_wait_timeout,
     adapter_supports_flow_push,
     build_push_claim_payload,
     require_push_preference,
@@ -275,6 +279,7 @@ async def async_open_push_subscription(
             prefer_window_ms=prefer_window_ms,
         )
 
+    opened = False
     try:
         await adapter._ensure_connected()
         if not adapter_supports_flow_push(adapter):
@@ -306,28 +311,29 @@ async def async_open_push_subscription(
         )
         subs = async_push_registry(adapter)
         subs[sub_id] = subscription._make_sink(sub_id)  # type: ignore[assignment]
+        request_on_lane = getattr(adapter, "_request_on_lane", adapter._request)
+        open_settled = False
         try:
-            response = await adapter._request(
+            response = await request_on_lane(
                 _OP_FLOW_PUSH_SUBSCRIBE,
                 1,
                 body,
                 _FLAG_CUSTOM_PAYLOAD,
             )
             adapter._response_value(response)
-        except BaseException:
-            subs.pop(sub_id, None)
-            await subscription._login_keeper.close()
-            raise
+            open_settled = True
+        finally:
+            if not open_settled:
+                subs.pop(sub_id, None)
+                await subscription._login_keeper.close()
         if pool_keeper is not None:
-            pool_keeper._on_partitions_changed = subscription._on_pool_partitions_changed
-            latest_partitions = pool_keeper.assigned_partitions()
-            if latest_partitions[:cap] != initial_partitions:
-                await subscription._on_pool_partitions_changed(latest_partitions)
+            pool_keeper._on_assignment_adopted = subscription._on_pool_assignment_adopted
+            await subscription._on_pool_assignment_adopted(pool_keeper.assigned_partitions())
+        opened = True
         return subscription
-    except BaseException:
-        if pool_keeper is not None:
+    finally:
+        if not opened and pool_keeper is not None:
             await pool_keeper.stop_and_leave()
-        raise
 
 
 class AsyncFlowPushSubscription:
@@ -411,6 +417,7 @@ class AsyncFlowPushSubscription:
         self._deferred_bg_ops: list[tuple[str, int]] = []
         self._pending_pool_partitions: tuple[str | bytes, ...] | None = None
         self._pool_switch_task: asyncio.Task[None] | None = None
+        self._pool_switch_warning_logged = False
         self._base_claim_options = dict(_base_claim_options) if _base_claim_options else None
         self._claim_payload = dict(_claim_payload) if _claim_payload else None
         self._prefer_states = _prefer_states
@@ -519,14 +526,16 @@ class AsyncFlowPushSubscription:
     async def _send_unsubscribe_and_unregister(self, sub_id: int) -> None:
         body = _compact_flow_push_unsubscribe_payload(sub_id)
         try:
-            with contextlib.suppress(Exception):
-                response = await self._adapter._request(
-                    _OP_FLOW_PUSH_UNSUBSCRIBE,
-                    self._lane_id,
-                    body,
-                    _FLAG_CUSTOM_PAYLOAD,
-                )
-                self._adapter._response_value(response)
+            if not self._transport_failed and not _adapter_transport_closed(self._adapter):
+                request_on_lane = getattr(self._adapter, "_request_on_lane", self._adapter._request)
+                with contextlib.suppress(Exception), _clear_command_timeout_override():
+                    response = await request_on_lane(
+                        _OP_FLOW_PUSH_UNSUBSCRIBE,
+                        self._lane_id,
+                        body,
+                        _FLAG_CUSTOM_PAYLOAD,
+                    )
+                    self._adapter._response_value(response)
         finally:
             async_unregister_push_subscription(self._adapter, sub_id)
             self._draining.pop(sub_id, None)
@@ -588,12 +597,25 @@ class AsyncFlowPushSubscription:
             self._inbox.put_nowait(item)
         self._notify_state_waiters()
 
-    async def _on_pool_partitions_changed(self, partitions: tuple[str | bytes, ...]) -> None:
+    async def _on_pool_assignment_adopted(self, partitions: tuple[str | bytes, ...]) -> None:
         if self._is_stopping():
+            return
+        switch_running = self._pool_switch_task is not None and not self._pool_switch_task.done()
+        desired_payload = _pool_desired_claim_payload(
+            self._base_claim_options,
+            partitions,
+            self._prefer_states,
+            self._prefer_window_ms,
+        )
+        if desired_payload is None:
+            return
+        if not switch_running and desired_payload == self._claim_payload:
+            self._pool_switch_warning_logged = False
+            self._pending_pool_partitions = None
             return
         self._pending_pool_partitions = partitions
         self._notify_state_waiters()
-        if self._pool_switch_task is None or self._pool_switch_task.done():
+        if not switch_running:
             loop = asyncio.get_running_loop()
             task = loop.create_task(
                 self._run_pool_switches(),
@@ -611,38 +633,41 @@ class AsyncFlowPushSubscription:
                 if partitions is None:
                     return
                 self._pending_pool_partitions = None
-                cap = max_preferred_partitions_for_states(len(self._prefer_states))
+                prefer_states = self._prefer_states
+                prefer_window_ms = self._prefer_window_ms
+                desired_payload = _pool_desired_claim_payload(
+                    self._base_claim_options,
+                    partitions,
+                    prefer_states,
+                    prefer_window_ms,
+                )
+                if desired_payload is None or desired_payload == self._claim_payload:
+                    self._pool_switch_warning_logged = False
+                    continue
+                cap = max_preferred_partitions_for_states(len(prefer_states))
                 try:
-                    switched = await self.resubscribe(
+                    await self.resubscribe(
                         prefer_partitions=partitions[:cap],
-                        prefer_states=self._prefer_states or None,
-                        prefer_window_ms=self._prefer_window_ms,
-                        _wait_timeout=_POOL_SWITCH_WAIT_TIMEOUT_S,
-                        _raise_on_timeout=False,
+                        prefer_states=prefer_states or None,
+                        prefer_window_ms=prefer_window_ms,
+                        _wait_timeout=_resolve_pool_switch_wait_timeout(
+                            self._draining_wait_timeout_s
+                        ),
+                        _raise_on_timeout=True,
                     )
                 except asyncio.CancelledError:
                     return
-                except Exception:
-                    _logger.warning(
-                        "async push subscription pool resubscribe failed",
-                        exc_info=True,
-                    )
-                    continue
-                if (
-                    not switched
-                    and not self._is_stopping()
-                    and self._pending_pool_partitions is None
-                    and self._base_claim_options
-                ):
-                    desired_payload = build_push_claim_payload(
-                        **self._base_claim_options,
-                        prefer_partitions=partitions[:cap],
-                        prefer_states=self._prefer_states or None,
-                        prefer_window_ms=self._prefer_window_ms,
-                    )
-                    if desired_payload != self._claim_payload:
-                        self._pending_pool_partitions = partitions
-                        await self._wait_for_state_change(_POOL_SWITCH_WAIT_TIMEOUT_S)
+                except Exception as exc:
+                    self._pending_pool_partitions = None
+                    if not self._is_stopping() and not self._pool_switch_warning_logged:
+                        self._pool_switch_warning_logged = True
+                        _logger.warning(
+                            "async push subscription pool resubscribe failed; keeping active "
+                            "subscription and retrying on next worker heartbeat: %s",
+                            exc,
+                        )
+                    return
+                self._pool_switch_warning_logged = False
         except asyncio.CancelledError:
             return
         except Exception:
@@ -740,18 +765,41 @@ class AsyncFlowPushSubscription:
             self._subs_by_id[new_sub_id] = new_sub
             subs = async_push_registry(self._adapter)
             subs[new_sub_id] = self._make_sink(new_sub_id)  # type: ignore[assignment]
+            request_on_lane = getattr(self._adapter, "_request_on_lane", self._adapter._request)
+            subscribe_settled = False
             try:
-                response = await self._adapter._request(
+                response = await request_on_lane(
                     _OP_FLOW_PUSH_SUBSCRIBE,
                     self._lane_id,
                     body,
                     _FLAG_CUSTOM_PAYLOAD,
                 )
                 self._adapter._response_value(response)
-            except BaseException:
+                subscribe_settled = True
+            except asyncio.CancelledError:
+                subscribe_settled = True
                 subs.pop(new_sub_id, None)
                 self._subs_by_id.pop(new_sub_id, None)
+                if not self._is_stopping() and not _adapter_transport_closed(self._adapter):
+                    self._schedule_bg_op("unsub", new_sub_id)
                 raise
+            except Exception as exc:
+                subscribe_settled = True
+                subs.pop(new_sub_id, None)
+                self._subs_by_id.pop(new_sub_id, None)
+                if (
+                    _is_unknown_subscribe_outcome(exc, extra_timeout_types=(asyncio.TimeoutError,))
+                    and not self._is_stopping()
+                    and not _adapter_transport_closed(self._adapter)
+                ):
+                    self._schedule_bg_op("unsub", new_sub_id)
+                raise
+            finally:
+                if not subscribe_settled:
+                    subs.pop(new_sub_id, None)
+                    self._subs_by_id.pop(new_sub_id, None)
+                    if not self._is_stopping() and not _adapter_transport_closed(self._adapter):
+                        self._schedule_bg_op("unsub", new_sub_id)
 
             if self._is_stopping():
                 new_sub.unsubscribing = True

@@ -11,7 +11,12 @@ from typing import Any
 
 import pytest
 
-from ferricstore import FerricStoreError, WorkerHeartbeatResult, WorkerPoolConfig
+from ferricstore import (
+    FerricStoreError,
+    RequestOutcomeUnknownError,
+    WorkerHeartbeatResult,
+    WorkerPoolConfig,
+)
 from ferricstore.protocol_constants import (
     _OP_FLOW_PUSH_BATCH,
     _OP_FLOW_PUSH_CREDIT,
@@ -909,3 +914,628 @@ def _run_capture(fn: Any, errors: list[Exception]) -> None:
         fn()
     except Exception as exc:
         errors.append(exc)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Finding 3: Refused & draining-timeout pool switches retry per heartbeat
+# and log ONCE per continuous failure streak (sync & async)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_refused_pool_switch_retries_per_heartbeat_logs_once_and_recovers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refuse_subscribes = True
+    attempt_ids: list[int] = []
+
+    def _hook(adapter: _SyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+        if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+            sub_id, credits = _decode_sub_request(body)
+            with adapter.lock:
+                adapter.subscribes.append((sub_id, credits))
+            if sub_id > 1:
+                attempt_ids.append(sub_id)
+                if refuse_subscribes:
+                    raise FerricStoreError("ERR too many active push subscriptions")
+            return b"OK"
+        return None
+
+    assigned_ref: list[tuple[str, ...]] = [("p0", "p1", "p2", "p3")]
+
+    class _ManualHbClient:
+        def worker_heartbeat(self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any) -> Any:
+            return WorkerHeartbeatResult(assigned_ref[0], epoch=1, settling=False, workers=2)
+
+        def worker_leave(self, _pool: str, _worker: str) -> None:
+            return None
+
+    adapter = _SyncFakePushAdapter(request_hook=_hook)
+    with (
+        caplog.at_level(logging.WARNING, logger="ferricstore.protocol_push"),
+        sync_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=1,
+            # Large TTL so only manual heartbeat_once() drives heartbeats deterministically.
+            worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2", "p3"], ttl_ms=60_000),
+            _heartbeat_client=_ManualHbClient(),
+        ) as sub,
+    ):
+        assert sub._pool_keeper is not None
+        initial_id = sub.subscription_id
+
+        # Rebalance to ("p1", "p3") while connection is full -> 4 heartbeats => exact 4 tries,
+        # exact 1 warning log, active subscription untouched, NO tight loop!
+        assigned_ref[0] = ("p1", "p3")
+        for expected_tries in range(1, 5):
+            sub._pool_keeper.heartbeat_once()
+            assert _wait_until(lambda n=expected_tries: len(attempt_ids) == n)
+            # Confirm no background spin creates extra tries after the single heartbeat attempt.
+            time.sleep(0.03)
+            assert len(attempt_ids) == expected_tries
+
+        assert sub.subscription_id == initial_id
+        assert sub._claim_payload is not None
+        assert sub._claim_payload.get("prefer_partitions") == ["p0", "p1", "p2", "p3"]
+        refusal_warnings = [
+            r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+        ]
+        assert len(refusal_warnings) == 1
+        # Subscription IDs were strictly monotonic and never reused on refusal.
+        assert attempt_ids == [2, 3, 4, 5]
+        # Definitive server refusal must NOT send UNSUBSCRIBE for failed IDs.
+        assert adapter.unsubscribes == []
+
+        # Free room -> next heartbeat with the SAME ("p1", "p3") switches!
+        refuse_subscribes = False
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(lambda: sub.subscription_id == 6)
+        assert sub._claim_payload.get("prefer_partitions") == ["p1", "p3"]
+
+        # Subsequent heartbeats with already-applied ("p1", "p3") are no-ops (0 extra tries).
+        sub._pool_keeper.heartbeat_once()
+        sub._pool_keeper.heartbeat_once()
+        time.sleep(0.03)
+        assert len(attempt_ids) == 5
+
+        # Warning flag was reset on success -> a later new failure logs ONCE again (total 2).
+        refuse_subscribes = True
+        assigned_ref[0] = ("p0", "p2")
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(lambda: len(attempt_ids) == 6)
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(lambda: len(attempt_ids) == 7)
+        refusal_warnings = [
+            r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+        ]
+        assert len(refusal_warnings) == 2
+
+        # Adopting already-applied partitions ("p1", "p3") clears warning flag with 0 tries.
+        assigned_ref[0] = ("p1", "p3")
+        sub._pool_keeper.heartbeat_once()
+        time.sleep(0.03)
+        assert len(attempt_ids) == 7
+        assigned_ref[0] = ("p0", "p2")
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(lambda: len(attempt_ids) == 8)
+        refusal_warnings = [
+            r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+        ]
+        assert len(refusal_warnings) == 3
+
+
+def test_async_refused_pool_switch_retries_per_heartbeat_logs_once_and_recovers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _run() -> None:
+        refuse_subscribes = True
+        attempt_ids: list[int] = []
+
+        async def _hook(adapter: _AsyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+            if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                sub_id, credits = _decode_sub_request(body)
+                adapter.subscribes.append((sub_id, credits))
+                if sub_id > 1:
+                    attempt_ids.append(sub_id)
+                    if refuse_subscribes:
+                        raise FerricStoreError("ERR too many active push subscriptions")
+                return b"OK"
+            return None
+
+        assigned_ref: list[tuple[str, ...]] = [("p0", "p1", "p2", "p3")]
+
+        class _ManualAsyncHbClient:
+            async def worker_heartbeat(
+                self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any
+            ) -> Any:
+                return WorkerHeartbeatResult(assigned_ref[0], epoch=1, settling=False, workers=2)
+
+            async def worker_leave(self, _pool: str, _worker: str) -> None:
+                return None
+
+        adapter = _AsyncFakePushAdapter(request_hook=_hook)
+        async with await async_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=1,
+            worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2", "p3"], ttl_ms=60_000),
+            _heartbeat_client=_ManualAsyncHbClient(),
+        ) as sub:
+            assert sub._pool_keeper is not None
+            initial_id = sub.subscription_id
+
+            assigned_ref[0] = ("p1", "p3")
+            for expected_tries in range(1, 5):
+                await sub._pool_keeper.heartbeat_once()
+                assert await _async_wait_until(lambda n=expected_tries: len(attempt_ids) == n)
+                await asyncio.sleep(0.03)
+                assert len(attempt_ids) == expected_tries
+
+            assert sub.subscription_id == initial_id
+            assert sub._claim_payload is not None
+            assert sub._claim_payload.get("prefer_partitions") == ["p0", "p1", "p2", "p3"]
+            refusal_warnings = [
+                r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+            ]
+            assert len(refusal_warnings) == 1
+            assert attempt_ids == [2, 3, 4, 5]
+            assert adapter.unsubscribes == []
+
+            refuse_subscribes = False
+            await sub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(lambda: sub.subscription_id == 6)
+            assert sub._claim_payload.get("prefer_partitions") == ["p1", "p3"]
+
+            # Already-applied heartbeats are no-ops.
+            await sub._pool_keeper.heartbeat_once()
+            await sub._pool_keeper.heartbeat_once()
+            await asyncio.sleep(0.03)
+            assert len(attempt_ids) == 5
+
+            # Flag reset on success -> new failure logs once again (total 2).
+            refuse_subscribes = True
+            assigned_ref[0] = ("p0", "p2")
+            await sub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(lambda: len(attempt_ids) == 6)
+            await sub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(lambda: len(attempt_ids) == 7)
+            refusal_warnings = [
+                r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+            ]
+            assert len(refusal_warnings) == 2
+
+            # Adopting already-applied partitions clears flag with 0 tries.
+            assigned_ref[0] = ("p1", "p3")
+            await sub._pool_keeper.heartbeat_once()
+            await asyncio.sleep(0.03)
+            assert len(attempt_ids) == 7
+            assigned_ref[0] = ("p0", "p2")
+            await sub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(lambda: len(attempt_ids) == 8)
+            refusal_warnings = [
+                r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+            ]
+            assert len(refusal_warnings) == 3
+
+    with caplog.at_level(logging.WARNING, logger="ferricstore.protocol_push_async"):
+        asyncio.run(_run())
+
+
+def test_sync_and_async_pool_switch_applies_newer_assignment_after_inflight_success() -> None:
+    # Sync: while switch to ("p1",) is in flight and succeeds, a newer ("p2",) arrives -> applied!
+    switch_entered = threading.Event()
+    allow_switch_finish = threading.Event()
+
+    def _sync_hook(adapter: _SyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+        if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+            sub_id, credits = _decode_sub_request(body)
+            with adapter.lock:
+                adapter.subscribes.append((sub_id, credits))
+            if sub_id == 2:
+                switch_entered.set()
+                allow_switch_finish.wait(timeout=2.0)
+            return b"OK"
+        return None
+
+    assigned_sync: list[tuple[str, ...]] = [("p0",)]
+
+    class _SyncHb:
+        def worker_heartbeat(self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any) -> Any:
+            return WorkerHeartbeatResult(assigned_sync[0], epoch=1, settling=False, workers=1)
+
+        def worker_leave(self, _pool: str, _worker: str) -> None:
+            return None
+
+    with sync_open_push_subscription(
+        _SyncFakePushAdapter(request_hook=_sync_hook),
+        flow_type="orders",
+        worker="w1",
+        partition_key="ANY",
+        initial_credits=0,
+        worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2"], ttl_ms=60_000),
+        _heartbeat_client=_SyncHb(),
+    ) as sub:
+        assert sub._pool_keeper is not None
+        assigned_sync[0] = ("p1",)
+        sub._pool_keeper.heartbeat_once()
+        assert switch_entered.wait(timeout=2.0)
+
+        assigned_sync[0] = ("p2",)
+        sub._pool_keeper.heartbeat_once()
+        allow_switch_finish.set()
+        assert _wait_until(
+            lambda: (
+                sub._claim_payload is not None
+                and sub._claim_payload.get("prefer_partitions") == ["p2"]
+            ),
+            timeout=2.0,
+        )
+
+    # Async: same invariant.
+    async def _run_async() -> None:
+        a_entered = asyncio.Event()
+        a_allow = asyncio.Event()
+
+        async def _async_hook(adapter: _AsyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+            if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                sub_id, credits = _decode_sub_request(body)
+                adapter.subscribes.append((sub_id, credits))
+                if sub_id == 2:
+                    a_entered.set()
+                    await a_allow.wait()
+                return b"OK"
+            return None
+
+        assigned_async: list[tuple[str, ...]] = [("p0",)]
+
+        class _AsyncHb:
+            async def worker_heartbeat(
+                self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any
+            ) -> Any:
+                return WorkerHeartbeatResult(assigned_async[0], epoch=1, settling=False, workers=1)
+
+            async def worker_leave(self, _pool: str, _worker: str) -> None:
+                return None
+
+        async with await async_open_push_subscription(
+            _AsyncFakePushAdapter(request_hook=_async_hook),
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=0,
+            worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2"], ttl_ms=60_000),
+            _heartbeat_client=_AsyncHb(),
+        ) as asub:
+            assert asub._pool_keeper is not None
+            assigned_async[0] = ("p1",)
+            await asub._pool_keeper.heartbeat_once()
+            await asyncio.wait_for(a_entered.wait(), timeout=2.0)
+
+            assigned_async[0] = ("p2",)
+            await asub._pool_keeper.heartbeat_once()
+            a_allow.set()
+            assert await _async_wait_until(
+                lambda: (
+                    asub._claim_payload is not None
+                    and asub._claim_payload.get("prefer_partitions") == ["p2"]
+                ),
+                timeout=2.0,
+            )
+
+    asyncio.run(_run_async())
+
+
+def test_sync_and_async_draining_slot_timeout_logs_once_and_retries_on_next_heartbeat(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Sync
+    sync_assigned: list[tuple[str, ...]] = [("p0",)]
+
+    class _SyncManualHb:
+        def worker_heartbeat(self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any) -> Any:
+            return WorkerHeartbeatResult(sync_assigned[0], epoch=1, settling=False, workers=1)
+
+        def worker_leave(self, _pool: str, _worker: str) -> None:
+            return None
+
+    sync_adapter = _SyncFakePushAdapter()
+    with (
+        caplog.at_level(logging.WARNING, logger="ferricstore.protocol_push"),
+        sync_open_push_subscription(
+            sync_adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=1,
+            worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2"], ttl_ms=60_000),
+            _heartbeat_client=_SyncManualHb(),
+            _max_draining=1,
+            _draining_wait_timeout_s=0.04,
+        ) as sub,
+    ):
+        assert sub._pool_keeper is not None
+        assert sub.resubscribe(prefer_partitions=["p1"]) is True
+        sub.grant_credits(1, no_reply=False)
+        assert list(sub._draining) == [1]
+
+        # Heartbeat #1 while draining slot is full -> times out -> logs exact 1 warning!
+        sync_assigned[0] = ("p2",)
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(
+            lambda: any("pool resubscribe failed" in r.getMessage() for r in caplog.records)
+        )
+        assert _wait_until(lambda: sub._pool_switch_thread is None)
+        assert sub.subscription_id == 2
+
+        # Heartbeat #2 while still full -> times out again -> still exact 1 warning (suppressed)!
+        sub._pool_keeper.heartbeat_once()
+        time.sleep(0.08)
+        assert _wait_until(lambda: sub._pool_switch_thread is None)
+        sync_warnings = [r for r in caplog.records if "pool resubscribe failed" in r.getMessage()]
+        assert len(sync_warnings) == 1
+
+        # Free draining slot 1 -> next heartbeat switches cleanly to ("p2",)!
+        sync_dispatch_push_batch(sync_adapter, (1, "jobs", [["j1", "p0", b"t1", 1]]))
+        assert _wait_until(lambda: sub._draining == {})
+        sub._pool_keeper.heartbeat_once()
+        assert _wait_until(lambda: sub.subscription_id == 3)
+        assert sub._claim_payload is not None
+        assert sub._claim_payload.get("prefer_partitions") == ["p2"]
+        assert sub._pool_switch_warning_logged is False
+
+    # Async
+    caplog.clear()
+
+    async def _run_async() -> None:
+        async_assigned: list[tuple[str, ...]] = [("p0",)]
+
+        class _AsyncManualHb:
+            async def worker_heartbeat(
+                self, _pool: str, _worker: str, _parts: Any, *, ttl_ms: Any
+            ) -> Any:
+                return WorkerHeartbeatResult(async_assigned[0], epoch=1, settling=False, workers=1)
+
+            async def worker_leave(self, _pool: str, _worker: str) -> None:
+                return None
+
+        async_adapter = _AsyncFakePushAdapter()
+        async with await async_open_push_subscription(
+            async_adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            initial_credits=1,
+            worker_pool=WorkerPoolConfig("orders", ["p0", "p1", "p2"], ttl_ms=60_000),
+            _heartbeat_client=_AsyncManualHb(),
+            _max_draining=1,
+            _draining_wait_timeout_s=0.04,
+        ) as asub:
+            assert asub._pool_keeper is not None
+            assert await asub.resubscribe(prefer_partitions=["p1"]) is True
+            await asub.grant_credits(1, no_reply=False)
+            assert list(asub._draining) == [1]
+
+            async_assigned[0] = ("p2",)
+            await asub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(
+                lambda: any("pool resubscribe failed" in r.getMessage() for r in caplog.records)
+            )
+            assert await _async_wait_until(lambda: asub._pool_switch_task is None)
+            assert asub.subscription_id == 2
+
+            await asub._pool_keeper.heartbeat_once()
+            await asyncio.sleep(0.08)
+            assert await _async_wait_until(lambda: asub._pool_switch_task is None)
+            async_warnings = [
+                r for r in caplog.records if "pool resubscribe failed" in r.getMessage()
+            ]
+            assert len(async_warnings) == 1
+
+            async_dispatch_push_batch(async_adapter, (1, "jobs", [["j1", "p0", b"t1", 1]]))
+            assert await _async_wait_until(lambda: asub._draining == {})
+            await asub._pool_keeper.heartbeat_once()
+            assert await _async_wait_until(lambda: asub.subscription_id == 3)
+            assert asub._claim_payload is not None
+            assert asub._claim_payload.get("prefer_partitions") == ["p2"]
+            assert asub._pool_switch_warning_logged is False
+
+    with caplog.at_level(logging.WARNING, logger="ferricstore.protocol_push_async"):
+        asyncio.run(_run_async())
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Finding 4: Unknown-outcome / timed-out replacement SUBSCRIBE must
+# never reuse subscription IDs and must send best-effort UNSUBSCRIBE(new_sub_id)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_replacement_subscribe_unknown_outcome_unsubscribes_and_never_reuses_id() -> None:
+    mode = "ok"
+
+    def _hook(adapter: _SyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+        if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+            sub_id, credits = _decode_sub_request(body)
+            with adapter.lock:
+                adapter.subscribes.append((sub_id, credits))
+            if mode == "timeout":
+                raise RequestOutcomeUnknownError(
+                    "protocol request timed out; mutation outcome is unknown",
+                    raw=TimeoutError(),
+                )
+            if mode == "bare_timeout":
+                raise TimeoutError("socket timed out")
+            if mode == "refusal":
+                raise FerricStoreError("ERR too many active push subscriptions")
+            if mode == "broken_transport":
+                raise RequestOutcomeUnknownError(
+                    "protocol connection closed; mutation outcome is unknown",
+                    raw=FerricStoreError("protocol connection closed"),
+                )
+            if mode == "write_failed":
+                raise RequestOutcomeUnknownError(
+                    "protocol write failed; mutation outcome is unknown",
+                    raw=BrokenPipeError("broken pipe"),
+                )
+            return b"OK"
+        if opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
+            sub_id = _decode_unsub_request(body)
+            with adapter.lock:
+                adapter.unsubscribes.append(sub_id)
+            if sub_id == 3:
+                # Server may report unknown subscription if timed-out SUBSCRIBE never landed.
+                raise FerricStoreError("ERR unknown flow push subscription_id")
+            return b"OK"
+        return None
+
+    adapter = _SyncFakePushAdapter(request_hook=_hook)
+    with sync_open_push_subscription(
+        adapter,
+        flow_type="orders",
+        worker="w1",
+        partition_key="ANY",
+        prefer_partitions=["p0"],
+        initial_credits=0,
+    ) as sub:
+        assert sub.subscription_id == 1
+
+        # 1. RequestOutcomeUnknownError (timeout) -> allocates ID 2, sends best-effort UNSUB(2)!
+        mode = "timeout"
+        with pytest.raises(RequestOutcomeUnknownError):
+            sub.resubscribe(prefer_partitions=["p1"])
+        assert sub.subscription_id == 1
+        assert _wait_until(lambda: 2 in adapter.unsubscribes)
+
+        # 2. Bare TimeoutError -> allocates ID 3 (never reuses 2), sends UNSUB(3) ignoring unknown!
+        mode = "bare_timeout"
+        with pytest.raises(TimeoutError):
+            sub.resubscribe(prefer_partitions=["p1"])
+        assert sub.subscription_id == 1
+        assert _wait_until(lambda: 3 in adapter.unsubscribes)
+
+        # 3. Definitive server refusal -> allocates ID 4, does NOT send UNSUB(4)!
+        mode = "refusal"
+        with pytest.raises(FerricStoreError, match="too many"):
+            sub.resubscribe(prefer_partitions=["p1"])
+        time.sleep(0.03)
+        assert 4 not in adapter.unsubscribes
+
+        # 4. Broken/closed TCP transport -> allocates ID 5 & 6, does NOT send UNSUB(5/6)!
+        mode = "broken_transport"
+        with pytest.raises(RequestOutcomeUnknownError, match="connection closed"):
+            sub.resubscribe(prefer_partitions=["p1"])
+        mode = "write_failed"
+        with pytest.raises(RequestOutcomeUnknownError, match="write failed"):
+            sub.resubscribe(prefer_partitions=["p1"])
+        time.sleep(0.03)
+        assert 5 not in adapter.unsubscribes
+        assert 6 not in adapter.unsubscribes
+
+        # 5. Next healthy switch uses monotonic ID 7 and succeeds cleanly!
+        mode = "ok"
+        assert sub.resubscribe(prefer_partitions=["p1"]) is True
+        assert sub.subscription_id == 7
+        assert [sid for sid, _ in adapter.subscribes] == [1, 2, 3, 4, 5, 6, 7]
+        assert adapter.unsubscribes == [2, 3, 1]
+
+
+def test_async_replacement_subscribe_unknown_outcome_unsubscribes_and_never_reuses_id() -> None:
+    async def _run() -> None:
+        mode = "ok"
+        hang_started = asyncio.Event()
+
+        async def _hook(adapter: _AsyncFakePushAdapter, opcode: int, body: bytes) -> Any:
+            if opcode == _OP_FLOW_PUSH_SUBSCRIBE:
+                sub_id, credits = _decode_sub_request(body)
+                adapter.subscribes.append((sub_id, credits))
+                if mode == "timeout":
+                    raise RequestOutcomeUnknownError(
+                        "protocol request timed out; mutation outcome is unknown",
+                        raw=asyncio.TimeoutError(),
+                    )
+                if mode == "asyncio_timeout":
+                    raise asyncio.TimeoutError()
+                if mode == "hang":
+                    hang_started.set()
+                    await asyncio.sleep(10.0)
+                if mode == "refusal":
+                    raise FerricStoreError("ERR too many active push subscriptions")
+                if mode == "broken_transport":
+                    raise RequestOutcomeUnknownError(
+                        "protocol connection closed; mutation outcome is unknown",
+                        raw=FerricStoreError("protocol connection closed"),
+                    )
+                if mode == "write_failed":
+                    raise RequestOutcomeUnknownError(
+                        "protocol write failed; mutation outcome is unknown",
+                        raw=ConnectionResetError("reset by peer"),
+                    )
+                return b"OK"
+            if opcode == _OP_FLOW_PUSH_UNSUBSCRIBE:
+                sub_id = _decode_unsub_request(body)
+                adapter.unsubscribes.append(sub_id)
+                if sub_id == 3:
+                    raise FerricStoreError("ERR unknown flow push subscription_id")
+                return b"OK"
+            return None
+
+        adapter = _AsyncFakePushAdapter(request_hook=_hook)
+        async with await async_open_push_subscription(
+            adapter,
+            flow_type="orders",
+            worker="w1",
+            partition_key="ANY",
+            prefer_partitions=["p0"],
+            initial_credits=0,
+        ) as sub:
+            assert sub.subscription_id == 1
+
+            # 1. RequestOutcomeUnknownError (timeout) -> ID 2, best-effort UNSUB(2).
+            mode = "timeout"
+            with pytest.raises(RequestOutcomeUnknownError):
+                await sub.resubscribe(prefer_partitions=["p1"])
+            assert sub.subscription_id == 1
+            assert await _async_wait_until(lambda: 2 in adapter.unsubscribes)
+
+            # 2. asyncio.TimeoutError -> ID 3, best-effort UNSUB(3) ignoring unknown error.
+            mode = "asyncio_timeout"
+            with pytest.raises(asyncio.TimeoutError):
+                await sub.resubscribe(prefer_partitions=["p1"])
+            assert await _async_wait_until(lambda: 3 in adapter.unsubscribes)
+
+            # 3. Cancelled replacement SUBSCRIBE (e.g. asyncio.wait_for) -> ID 4, UNSUB(4)!
+            mode = "hang"
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(sub.resubscribe(prefer_partitions=["p1"]), timeout=0.05)
+            assert hang_started.is_set()
+            assert await _async_wait_until(lambda: 4 in adapter.unsubscribes)
+
+            # 4. Definitive server refusal -> ID 5, NO UNSUB(5).
+            mode = "refusal"
+            with pytest.raises(FerricStoreError, match="too many"):
+                await sub.resubscribe(prefer_partitions=["p1"])
+            await asyncio.sleep(0.03)
+            assert 5 not in adapter.unsubscribes
+
+            # 5. Closed/broken TCP transport -> ID 6 & 7, NO UNSUB(6/7).
+            mode = "broken_transport"
+            with pytest.raises(RequestOutcomeUnknownError, match="connection closed"):
+                await sub.resubscribe(prefer_partitions=["p1"])
+            mode = "write_failed"
+            with pytest.raises(RequestOutcomeUnknownError, match="write failed"):
+                await sub.resubscribe(prefer_partitions=["p1"])
+            await asyncio.sleep(0.03)
+            assert 6 not in adapter.unsubscribes
+            assert 7 not in adapter.unsubscribes
+
+            # 6. Next healthy switch uses monotonic ID 8 and succeeds!
+            mode = "ok"
+            assert await sub.resubscribe(prefer_partitions=["p1"]) is True
+            assert sub.subscription_id == 8
+            assert [sid for sid, _ in adapter.subscribes] == [1, 2, 3, 4, 5, 6, 7, 8]
+            assert adapter.unsubscribes == [2, 3, 4, 1]
+
+    asyncio.run(_run())
