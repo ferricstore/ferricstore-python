@@ -30,6 +30,14 @@ __version__ = "0.23.0"
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ApprovalResult": ("ferricstore.types", "ApprovalResult"),
+    "ArchiveClassStatus": ("ferricstore.archive_types", "ArchiveClassStatus"),
+    "ArchiveEraseNodeState": ("ferricstore.archive_types", "ArchiveEraseNodeState"),
+    "ArchiveEraseResult": ("ferricstore.archive_types", "ArchiveEraseResult"),
+    "ArchiveListPage": ("ferricstore.archive_types", "ArchiveListPage"),
+    "ArchiveLocation": ("ferricstore.archive_types", "ArchiveLocation"),
+    "ArchiveStatus": ("ferricstore.archive_types", "ArchiveStatus"),
+    "ArchivedFlow": ("ferricstore.archive_types", "ArchivedFlow"),
+    "ArchivedFlowSummary": ("ferricstore.archive_types", "ArchivedFlowSummary"),
     "AsyncCommandExecutor": ("ferricstore.adapters", "AsyncCommandExecutor"),
     "AsyncFlowQueryCommandExecutor": (
         "ferricstore.adapters",
@@ -176,6 +184,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "OverloadedError": ("ferricstore.errors", "OverloadedError"),
     "PartitionKey": ("ferricstore.types", "PartitionKey"),
     "PolicySnapshot": ("ferricstore.policy_types", "PolicySnapshot"),
+    "PoolWorkerInfo": ("ferricstore.worker_heartbeat", "PoolWorkerInfo"),
     "RequestOutcomeUnknownError": (
         "ferricstore.errors",
         "RequestOutcomeUnknownError",
@@ -216,9 +225,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "TransactionSession": ("ferricstore.client_sessions", "TransactionSession"),
     "Transition": ("ferricstore.workflow_types", "Transition"),
+    "UnreadablePack": ("ferricstore.archive_types", "UnreadablePack"),
     "ValueConfig": ("ferricstore.worker_config", "ValueConfig"),
     "Worker": ("ferricstore.worker", "Worker"),
     "WorkerConfig": ("ferricstore.worker_config", "WorkerConfig"),
+    "WorkerHeartbeatResult": ("ferricstore.worker_heartbeat", "WorkerHeartbeatResult"),
+    "WorkerPoolConfig": ("ferricstore.worker_heartbeat", "WorkerPoolConfig"),
+    "WorkerPoolList": ("ferricstore.worker_heartbeat", "WorkerPoolList"),
     "Workflow": ("ferricstore.workflow_runtime", "Workflow"),
     "WorkflowBudget": ("ferricstore.workflow_budget", "WorkflowBudget"),
     "WorkflowClient": ("ferricstore.workflow_client", "WorkflowClient"),
@@ -258,6 +271,17 @@ if TYPE_CHECKING:
         AsyncFlowQueryCommandExecutor,
         CommandExecutor,
         FlowQueryCommandExecutor,
+    )
+    from ferricstore.archive_types import (
+        ArchiveClassStatus,
+        ArchivedFlow,
+        ArchivedFlowSummary,
+        ArchiveEraseNodeState,
+        ArchiveEraseResult,
+        ArchiveListPage,
+        ArchiveLocation,
+        ArchiveStatus,
+        UnreadablePack,
     )
     from ferricstore.async_client import (
         AsyncCommandPipeline,
@@ -388,6 +412,12 @@ if TYPE_CHECKING:
     from ferricstore.worker_config import ExceptionPolicy as ExceptionPolicy
     from ferricstore.worker_config import ValueConfig as ValueConfig
     from ferricstore.worker_config import WorkerConfig as WorkerConfig
+    from ferricstore.worker_heartbeat import (
+        PoolWorkerInfo,
+        WorkerHeartbeatResult,
+        WorkerPoolConfig,
+        WorkerPoolList,
+    )
     from ferricstore.workflow import (
         Complete,
         Fail,
@@ -418,6 +448,14 @@ if TYPE_CHECKING:
 __all__ = [
     "MINIMUM_SERVER_VERSION",
     "ApprovalResult",
+    "ArchiveClassStatus",
+    "ArchiveEraseNodeState",
+    "ArchiveEraseResult",
+    "ArchiveListPage",
+    "ArchiveLocation",
+    "ArchiveStatus",
+    "ArchivedFlow",
+    "ArchivedFlowSummary",
     "AsyncCommandExecutor",
     "AsyncCommandPipeline",
     "AsyncFlowClient",
@@ -513,6 +551,7 @@ __all__ = [
     "OverloadedError",
     "PartitionKey",
     "PolicySnapshot",
+    "PoolWorkerInfo",
     "ProtocolAdapter",
     "ProtocolAdapterPool",
     "ProtocolCommand",
@@ -543,9 +582,13 @@ __all__ = [
     "TransactionAbortedError",
     "TransactionSession",
     "Transition",
+    "UnreadablePack",
     "ValueConfig",
     "Worker",
     "WorkerConfig",
+    "WorkerHeartbeatResult",
+    "WorkerPoolConfig",
+    "WorkerPoolList",
     "Workflow",
     "WorkflowBudget",
     "WorkflowClient",

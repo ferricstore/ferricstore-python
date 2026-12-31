@@ -5,7 +5,7 @@ import re
 import sys
 from pathlib import Path
 
-FERRICSTORE2_VERSION = "0.2.17"
+FERRICSTORE2_VERSION = "0.2.18"
 SHA256_PATTERN = re.compile(r'"[0-9a-f]{64}"')
 
 

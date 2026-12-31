@@ -14,12 +14,64 @@ from ferricstore.config_validation import (
     validate_optional_positive_int,
     validate_string_sequence,
 )
+from ferricstore.errors import FerricStoreError
 from ferricstore.governance_validation import validate_nonempty_string
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import FlowStatePolicy, normalize_flow_state_mode
 
 if TYPE_CHECKING:
     from ferricstore.types import FlowStatePolicyLike
+
+_MAX_ARCHIVE_CLASS_LEN = 32
+
+
+class _ArchiveUnset:
+    """Sentinel distinguishing an omitted ``archive`` parameter from ``archive=None``."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_ARCHIVE_UNSET = _ArchiveUnset()
+
+
+def validate_archive_class(value: object) -> str:
+    """Validate an archive class name: 1..32 ASCII ``[a-z0-9-]``, never ``'none'``."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("archive must be a non-empty class name or None")
+    if len(value) > _MAX_ARCHIVE_CLASS_LEN:
+        raise ValueError(f"archive class cannot exceed {_MAX_ARCHIVE_CLASS_LEN} characters")
+    if value.lower() == "none":
+        raise ValueError("archive class cannot be 'none'; pass archive=None to clear archiving")
+    if not all(("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "-" for ch in value):
+        raise ValueError("archive class may only contain lowercase ASCII letters, digits, and '-'")
+    return value
+
+
+def translate_policy_archive_error(
+    exc: FerricStoreError, *, archive_sent: bool
+) -> FerricStoreError:
+    """Translate an older server's rejection of ``ARCHIVE`` into a v0.2.18 hint."""
+    if not archive_sent or "0.2.18" in exc.message:
+        return exc
+    lower = f"{exc.message} {exc.raw or ''}".lower()
+    if any(
+        marker in lower
+        for marker in (
+            "has no option archive",
+            "unknown option",
+            "unsupported option",
+            "unrecognized option",
+        )
+    ):
+        return FerricStoreError(
+            "this server does not support flow archive policy; "
+            "it needs ferricstore2 0.2.18 or newer",
+            raw=exc.raw,
+            retryable=False,
+            safe_to_retry=False,
+        )
+    return exc
 
 
 def install_policy_args(
@@ -33,6 +85,7 @@ def install_policy_args(
     indexed_state_meta: str | None,
     max_active_ms: int | float | str | None,
     max_releases: int | None,
+    archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
     replace: bool,
     expected_generation: int | None,
 ) -> list[Any]:
@@ -49,6 +102,10 @@ def install_policy_args(
     _append_bool(args, "REPLACE", validate_bool(replace, name="replace"))
     _append(args, "MAX_ACTIVE_MS", normalize_optional_max_active_ms(max_active_ms))
     _append(args, "MAX_RELEASES", validate_optional_max_releases(max_releases))
+    if archive is None:
+        args.extend(["ARCHIVE", "NONE"])
+    elif not isinstance(archive, _ArchiveUnset):
+        args.extend(["ARCHIVE", validate_archive_class(archive)])
     _append(args, "INDEXED_STATE_META", indexed_state_meta)
     _append(args, "INDEXED_ATTRIBUTES", indexed_attributes)
     # The command has a text form and a map form, and no form takes every option.
@@ -135,4 +192,11 @@ def _merge_state(base: FlowStatePolicyLike, policy: FlowStatePolicyLike) -> Flow
     )
 
 
-__all__ = ["install_policy_args", "merge_state_policies"]
+__all__ = [
+    "_ARCHIVE_UNSET",
+    "_ArchiveUnset",
+    "install_policy_args",
+    "merge_state_policies",
+    "translate_policy_archive_error",
+    "validate_archive_class",
+]

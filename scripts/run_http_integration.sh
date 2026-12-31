@@ -182,7 +182,8 @@ if [ "$#" -eq 0 ]; then
     tests/integration/test_policy_rewind_contract_regressions.py \
     tests/integration/test_child_groups_integration.py \
     tests/integration/test_workflow_crashed_state_integration.py \
-    tests/integration/test_temporary_logins_integration.py
+    tests/integration/test_temporary_logins_integration.py \
+    tests/integration/test_v0218_features_integration.py
 fi
 
 env \

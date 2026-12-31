@@ -373,6 +373,48 @@ def _build_flow_governance_protocol_command(
     raise InvalidCommandError(f"unsupported flow governance command {name}")
 
 
+def _build_flow_worker_protocol_command(
+    name: str, args: tuple[Any, ...], opcode: int
+) -> ProtocolCommand:
+    if name == "FLOW.WORKER_HEARTBEAT":
+        payload: dict[str, Any] = {
+            "pool": _require_arg(args, 0, name),
+            "worker": _require_arg(args, 1, name),
+        }
+        payload.update(_option_map(args[2:]))
+        return ProtocolCommand(opcode, payload)
+    if name == "FLOW.WORKER_LEAVE":
+        if len(args) > 2:
+            raise InvalidCommandError(f"wrong number of arguments for {name}")
+        return ProtocolCommand(
+            opcode,
+            {"pool": _require_arg(args, 0, name), "worker": _require_arg(args, 1, name)},
+        )
+    if name == "FLOW.WORKERS":
+        payload = {"pool": _require_arg(args, 0, name)}
+        payload.update(_option_map(args[1:]))
+        return ProtocolCommand(opcode, payload)
+    raise InvalidCommandError(f"unsupported flow worker command {name}")
+
+
+def _build_flow_archive_protocol_command(
+    name: str, args: tuple[Any, ...], opcode: int
+) -> ProtocolCommand:
+    if name == "FLOW.ARCHIVE.STATUS":
+        return ProtocolCommand(opcode, _option_map(args))
+    if name == "FLOW.ARCHIVE.LIST":
+        payload: dict[str, Any] = {"type": _require_arg(args, 0, name)}
+        payload.update(_option_map(args[1:]))
+        return ProtocolCommand(opcode, payload)
+    if name in {"FLOW.ARCHIVE.GET", "FLOW.ARCHIVE.RESTORE", "FLOW.ARCHIVE.ERASE"}:
+        payload = {"id": _require_arg(args, 0, name)}
+        payload.update(_option_map(args[1:]))
+        if name == "FLOW.ARCHIVE.GET" and "payload_max_bytes" in payload:
+            payload["max_bytes"] = payload.pop("payload_max_bytes")
+        return ProtocolCommand(opcode, payload)
+    raise InvalidCommandError(f"unsupported flow archive command {name}")
+
+
 _FLOW_COMMAND_FAMILIES: tuple[tuple[frozenset[str], _FlowCommandBuilder], ...] = (
     (
         frozenset({"FLOW.CREATE", "FLOW.CREATE_MANY", "FLOW.CLAIM_DUE"}),
@@ -436,6 +478,22 @@ _FLOW_COMMAND_FAMILIES: tuple[tuple[frozenset[str], _FlowCommandBuilder], ...] =
     (
         frozenset({"FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL"}),
         _build_flow_fork_protocol_command,
+    ),
+    (
+        frozenset({"FLOW.WORKER_HEARTBEAT", "FLOW.WORKER_LEAVE", "FLOW.WORKERS"}),
+        _build_flow_worker_protocol_command,
+    ),
+    (
+        frozenset(
+            {
+                "FLOW.ARCHIVE.STATUS",
+                "FLOW.ARCHIVE.GET",
+                "FLOW.ARCHIVE.LIST",
+                "FLOW.ARCHIVE.RESTORE",
+                "FLOW.ARCHIVE.ERASE",
+            }
+        ),
+        _build_flow_archive_protocol_command,
     ),
     (
         _FLOW_ID_SCOPED_COMMANDS
@@ -566,6 +624,13 @@ def _flow_policy_option_map(args: tuple[Any, ...]) -> dict[str, Any]:
             continue
         if token == "GOVERNANCE":
             payload["governance"] = _policy_governance(value)
+            idx += 2
+            continue
+        if token == "ARCHIVE":
+            if value is None or _text(value).upper() == "NONE":
+                payload["archive"] = None
+            else:
+                payload["archive"] = value
             idx += 2
             continue
 

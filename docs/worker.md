@@ -361,6 +361,45 @@ worker_client.close()
 You can also set `on_login_expiring` once on `WorkerConfig` to apply it across every worker
 created by a client.
 
+## Preferred states and worker pool rendezvous
+
+Needs `ferricstore2` 0.2.18 or newer.
+
+- **`prefer_states`**: when a worker claims from multiple states (`states=["urgent", "normal"]`),
+  pass `prefer_states=["urgent"]` (up to 16 unique non-empty states; `"running"` and `"any"`
+  are refused) to take Flows from those states first before falling back to other states.
+  `prefer_states` shares `prefer_window_ms` (server default 60,000 ms) with `prefer_partitions`,
+  and the combined footprint `max(1, len(prefer_partitions)) * max(1, len(prefer_states))` must
+  not exceed 64.
+- **Opt-in worker pool (`worker_pool`)**: pass `worker_pool=WorkerPoolConfig(pool=..., partition_keys=...)`
+  to let `ferricstore2` divide a pool's partitions across live workers via periodic
+  `FLOW.WORKER_HEARTBEAT` calls (every `ttl_ms / 3`). Off by default — workers without
+  `worker_pool` send zero heartbeat commands. `worker_pool` cannot be combined with an explicit
+  `prefer_partitions`. While the server reports `settling=True`, a worker keeps its previously
+  held partitions (adopting an initial assignment if it had none yet); once `settling=False`, it
+  always adopts the server's answer. On clean stop/drain, held Flows finish or are released first,
+  then the heartbeat loop stops and `FLOW.WORKER_LEAVE` is sent with a short timeout.
+
+<!-- not run: illustrates multi-worker pool coordination -->
+```python
+from ferricstore import FlowClient, QueueFlowWorker, WorkerPoolConfig
+
+flow_client = FlowClient.from_url("ferric://127.0.0.1:6388")
+pool = WorkerPoolConfig(
+    pool="render",
+    partition_keys=["anime", "photo", "comic", "sketch"],
+    ttl_ms=30_000,
+)
+worker = QueueFlowWorker(
+    flow_client,
+    type="render",
+    states=["urgent", "normal"],
+    partition_key="ANY",
+    prefer_states=["urgent"],
+    worker_pool=pool,
+)
+```
+
 ## The older `Worker` class
 
 `Worker` runs the handlers of one [workflow](workflow.md) in a small loop.

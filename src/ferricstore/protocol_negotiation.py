@@ -68,6 +68,9 @@ class NegotiatedProtocolCapabilities:
     compact_pubsub_publish: bool
     compact_stream_xadd: bool
     claim_preference: bool
+    claim_state_preference: bool = False
+    worker_heartbeat: bool = False
+    flow_archive: bool = False
     max_frame_bytes: int | None = None
     server_now_ms: int | None = None
 
@@ -144,6 +147,9 @@ def parse_hello_capabilities(value: Any) -> NegotiatedProtocolCapabilities:
         compact_pubsub_publish=compact_pubsub_publish,
         compact_stream_xadd=compact_stream_xadd,
         claim_preference=_map_get(capabilities, "claim_preference") is True,
+        claim_state_preference=_map_get(capabilities, "claim_state_preference") is True,
+        worker_heartbeat=_map_get(capabilities, "worker_heartbeat") is True,
+        flow_archive=_map_get(capabilities, "flow_archive") is True,
         max_frame_bytes=server_max_frame_bytes,
         server_now_ms=server_now_ms,
     )
@@ -174,6 +180,9 @@ def apply_hello_negotiation(adapter: Any, value: Any) -> NegotiatedProtocolCapab
     adapter._compact_pubsub_publish = negotiated.compact_pubsub_publish
     adapter._compact_stream_xadd = negotiated.compact_stream_xadd
     adapter._claim_preference = negotiated.claim_preference
+    adapter._claim_state_preference = negotiated.claim_state_preference
+    adapter._worker_heartbeat = negotiated.worker_heartbeat
+    adapter._flow_archive = negotiated.flow_archive
     if negotiated.server_now_ms is not None:
         adapter._server_clock_sample = (
             negotiated.server_now_ms,
@@ -200,6 +209,9 @@ def reset_hello_negotiation(adapter: Any) -> None:
     adapter._compact_pubsub_publish = False
     adapter._compact_stream_xadd = False
     adapter._claim_preference = False
+    adapter._claim_state_preference = False
+    adapter._worker_heartbeat = False
+    adapter._flow_archive = False
     adapter._server_clock_sample = None
     assembler = getattr(adapter, "_response_frame_assembler", None)
     if assembler is not None:

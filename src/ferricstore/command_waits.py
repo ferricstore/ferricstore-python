@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from typing import Any, cast
 
 from ferricstore.command_grammar import command_token, parse_stream_read
 from ferricstore.flow_options import FlowOptionPlan
 from ferricstore.protocol_constants import _USE_ADAPTER_TIMEOUT
+
+_REQUEST_TIMEOUT_OVERRIDE: ContextVar[float | object | None] = ContextVar(
+    "ferricstore_request_timeout_override",
+    default=_USE_ADAPTER_TIMEOUT,
+)
 
 WAITING_COMMANDS = frozenset(
     {
@@ -74,10 +81,28 @@ def timeout_with_wait(timeout: float | None, wait_s: float) -> float | None:
     return min(timeout + wait_s, threading.TIMEOUT_MAX)
 
 
+@contextlib.contextmanager
+def command_timeout_override(timeout: float | None) -> Iterator[None]:
+    """Override the per-request wait timeout for commands executed inside this block."""
+    token = _REQUEST_TIMEOUT_OVERRIDE.set(timeout)
+    try:
+        yield
+    finally:
+        _REQUEST_TIMEOUT_OVERRIDE.reset(token)
+
+
+def current_command_timeout_override() -> float | object | None:
+    """Return the active per-request timeout override, or ``_USE_ADAPTER_TIMEOUT``."""
+    return _REQUEST_TIMEOUT_OVERRIDE.get()
+
+
 def request_timeout(adapter: Any, timeout: float | object | None, wait_s: float) -> float | None:
     """Return how long to wait for one request: ``timeout``, or the adapter's with ``wait_s``."""
     if timeout is not _USE_ADAPTER_TIMEOUT:
         return cast(float | None, timeout)
+    override = _REQUEST_TIMEOUT_OVERRIDE.get()
+    if override is not _USE_ADAPTER_TIMEOUT:
+        return timeout_with_wait(cast(float | None, override), wait_s)
     return timeout_with_wait(getattr(adapter, "timeout", None), wait_s)
 
 
@@ -111,4 +136,11 @@ def _duration(value: Any, unit: float) -> float | None:
     return number * unit
 
 
-__all__ = ["WAITING_COMMANDS", "request_timeout", "server_wait_s", "timeout_with_wait"]
+__all__ = [
+    "WAITING_COMMANDS",
+    "command_timeout_override",
+    "current_command_timeout_override",
+    "request_timeout",
+    "server_wait_s",
+    "timeout_with_wait",
+]

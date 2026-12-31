@@ -13,6 +13,7 @@ from ferricstore.async_ownership import (
 )
 from ferricstore.async_queue_runtime import _client_from
 from ferricstore.lifecycle_core import AsyncCloseCoordinator, close_resources_async
+from ferricstore.policy_args import _ARCHIVE_UNSET, _ArchiveUnset
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -320,6 +321,7 @@ class AsyncWorkflowClient:
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -344,6 +346,9 @@ class AsyncWorkflowClient:
                 ``"infinity"`` never gives up.
             max_releases: How often in a row a Flow may be released before a release counts
                 as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             expected_generation: Write only when the policy still has this ``generation``,
                 from ``policy_get``. Use it when several programs change the policy.
             replace: ``True`` (the default here) takes away settings of an earlier policy
@@ -373,6 +378,7 @@ class AsyncWorkflowClient:
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )

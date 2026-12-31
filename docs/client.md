@@ -237,5 +237,7 @@ use one of those. [What a query costs](queries.md#what-a-query-costs) shows how 
 ## See also
 
 - [Which API to use](sdk.md): the clients compared.
+- [Archive](archive.md): `archive_status`, `archive_get`, `archive_list`, `iter_archive_list`, `archive_restore`, `archive_erase`.
+- [Queue workers](worker.md#preferred-states-and-worker-pool-rendezvous): `prefer_states`, `worker_heartbeat`, `worker_leave`, `list_workers`, and `WorkerPoolConfig`.
 - [Connect to a server](transports.md): addresses, users, TLS, timeouts.
 - [Production](production.md): shutdown, monitoring, repeated work.

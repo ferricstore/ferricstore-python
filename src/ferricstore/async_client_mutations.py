@@ -14,7 +14,10 @@ from ferricstore.batch_core import (
     refused_batch_results,
     require_batch_items,
 )
-from ferricstore.client_claim_options import _claim_due_command_args
+from ferricstore.client_claim_options import (
+    _claim_due_command_args,
+    _translate_prefer_states_refusal,
+)
 from ferricstore.client_helpers import (
     _append,
     _append_attributes,
@@ -680,6 +683,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -721,6 +725,9 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
@@ -762,6 +769,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
                     reclaim_expired=reclaim_expired,
                     reclaim_ratio=reclaim_ratio,
                     prefer_partitions=prefer_partitions,
+                    prefer_states=prefer_states,
                     prefer_window_ms=prefer_window_ms,
                     include_state=include_state,
                     include_attributes=include_attributes,
@@ -792,6 +800,7 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=False,
             include_state=include_state,
@@ -800,7 +809,14 @@ class _AsyncClientMutationsMixin(_AsyncClientMixinBase):
         try:
             answers = await self._execute_command_batch([tuple(complete_args), tuple(claim_args)])
         except FerricStoreError as error:
+            translated = _translate_prefer_states_refusal(error, claim_args)
+            if translated is not error:
+                raise translated from error
             answers = refused_batch_results(error, 2)
+        if len(answers) == 2 and isinstance(answers[1], FerricStoreError):
+            translated = _translate_prefer_states_refusal(answers[1], claim_args)
+            if translated is not answers[1]:
+                answers = [answers[0], translated]
         return claims_after_completion(
             answers, len(jobs), partial(ClaimedFlow.from_compact_rows, type=type)
         )

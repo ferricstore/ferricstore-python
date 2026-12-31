@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from ferricstore.client_core import FlowClient
 from ferricstore.lifecycle_core import SyncCloseCoordinator, close_resources_sync
+from ferricstore.policy_args import _ARCHIVE_UNSET, _ArchiveUnset
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.producer_commands import create_items
 from ferricstore.retry_policy import RetryPolicy
@@ -225,6 +226,7 @@ class Queue:
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -248,6 +250,9 @@ class Queue:
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
                 ferricstore2.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             replace: ``True`` puts everything you leave out back to the default.
             expected_generation: Change it only when the policy still has this
                 ``generation``.
@@ -280,6 +285,7 @@ class Queue:
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )
@@ -528,6 +534,7 @@ class QueueClient:
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = False,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -551,6 +558,9 @@ class QueueClient:
                 ``"infinity"``.
             max_releases: How often a Flow may be released before it fails. Needs
                 ferricstore2.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             replace: ``True`` puts everything you leave out back to the default.
             expected_generation: Change it only when the policy still has this
                 ``generation``.
@@ -578,6 +588,7 @@ class QueueClient:
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )

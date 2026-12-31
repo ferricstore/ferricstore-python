@@ -23,6 +23,7 @@ from ferricstore.worker_drain import DrainProgress, HeldJobs, WorkerDrain
 from ferricstore.worker_lease import LeaseKeeper
 from ferricstore.worker_login import LoginKeeper
 from ferricstore.worker_models import QueueFlowWorkerResult
+from ferricstore.worker_pool_runtime import SyncWorkerPoolKeeper
 
 _DRAIN_TIMED_OUT: Final = "worker drain timed out"
 
@@ -39,6 +40,7 @@ class QueueWorkerRunLifecycleHost(Protocol):
     _invocations: WorkerInvocationTracker
     _terminal_state: WorkerTerminalState
     _login_keeper: LoginKeeper | None
+    _pool_keeper: SyncWorkerPoolKeeper | None
 
 
 class QueueWorkerResourceOwnerHost(Protocol):
@@ -238,6 +240,8 @@ def close_queue_worker(self: QueueWorkerCloseHost, timeout: float | None = 5.0) 
             else max(0.0, deadline.expires_at - time.monotonic())
         )
         self._login_keeper.close(timeout=keeper_timeout)
+    if self._pool_keeper is not None:
+        self._pool_keeper.stop_and_leave()
     for attribute in ("_executor", "_completion_executor"):
         executor = cast(ThreadPoolExecutor | None, getattr(self, attribute))
         if executor is None:
@@ -385,6 +389,8 @@ def drain_queue_worker(
         self._totals = self._merge_results(
             self._totals, QueueFlowWorkerResult(released=progress.released)
         )
+        if self._pool_keeper is not None:
+            self._pool_keeper.stop_and_leave()
     progress.raise_if_failed()
     return self._totals
 

@@ -42,6 +42,7 @@ def _claim_due_command_args(
     reclaim_expired: bool | None = None,
     reclaim_ratio: int | None = None,
     prefer_partitions: Sequence[str | bytes] | None = None,
+    prefer_states: Sequence[str] | None = None,
     prefer_window_ms: int | None = None,
     fork: tuple[str, str] | None = None,
     include_record: bool = True,
@@ -110,7 +111,14 @@ def _claim_due_command_args(
     _append_value_return(args, values=values, value_max_bytes=value_max_bytes)
     _append_bool(args, "RECLAIM_EXPIRED", reclaim_expired)
     _append(args, "RECLAIM_RATIO", reclaim_ratio)
-    append_claim_preference(args, prefer_partitions, prefer_window_ms)
+    append_claim_preference(
+        args,
+        prefer_partitions,
+        prefer_window_ms,
+        prefer_states,
+        state=state,
+        states=resolved_states,
+    )
     _append_fork_lane(args, fork, partition_key, partition_keys)
     return args
 
@@ -202,6 +210,26 @@ def _resolve_include_record(include_record: bool | None, job_only: bool | None) 
 def _claim_return_mode_unsupported(exc: FerricStoreError) -> bool:
     message = f"{exc.message} {exc.raw or ''}".lower()
     return "flow claim return must be records, jobs, or jobs_compact" in message
+
+
+def _translate_prefer_states_refusal(
+    exc: FerricStoreError,
+    args: Sequence[Any],
+) -> FerricStoreError:
+    if "PREFER_STATES" not in args or "0.2.18" in exc.message:
+        return exc
+    lower = f"{exc.message} {exc.raw or ''}".lower()
+    if (
+        "prefer_states" in lower
+        and any(token in lower for token in ("unknown", "no option", "unsupported", "unexpected"))
+    ) or "syntax error" in lower:
+        return FerricStoreError(
+            "this server does not support prefer_states; it needs ferricstore2 0.2.18 or newer",
+            raw=exc.raw,
+            retryable=False,
+            safe_to_retry=False,
+        )
+    return exc
 
 
 def _claim_return_compat_args(args: builtins.list[Any]) -> builtins.list[Any] | None:

@@ -19,6 +19,7 @@ from ferricstore.client_claim_options import (
     _claim_return_mode_unsupported,
     _reclaim_command_args,
     _resolve_include_record,
+    _translate_prefer_states_refusal,
 )
 from ferricstore.client_helpers import (
     _complete_jobs_command_args,
@@ -89,6 +90,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_record: bool | None = None,
         job_only: bool | None = None,
@@ -140,6 +142,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_record: ``False`` returns the small :class:`ClaimedFlow` rows of
@@ -204,6 +209,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=include_record,
             payload=payload,
@@ -242,6 +248,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_record: bool | None = None,
         job_only: bool | None = None,
@@ -284,6 +291,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_record: ``False`` returns the small :class:`ClaimedFlow` rows of
@@ -337,6 +347,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=include_record,
             payload=payload,
@@ -377,7 +388,12 @@ class _ClientClaimsMixin(_ClientMixinBase):
                             lambda compat_done: complete(compat_done, allow_compat=False)
                         )
                     return
-                try_set_future_exception(future, error)
+                try_set_future_exception(
+                    future,
+                    _translate_prefer_states_refusal(error, args)
+                    if isinstance(error, FerricStoreError)
+                    else error,
+                )
             else:
                 settle_claim_future(
                     future,
@@ -400,7 +416,16 @@ class _ClientClaimsMixin(_ClientMixinBase):
         except FerricStoreError as exc:
             compat_args = _claim_return_compat_args(args)
             if compat_args is not None and _claim_return_mode_unsupported(exc):
-                return self.executor.execute_command(*compat_args)
+                try:
+                    return self.executor.execute_command(*compat_args)
+                except FerricStoreError as compat_exc:
+                    translated = _translate_prefer_states_refusal(compat_exc, compat_args)
+                    if translated is not compat_exc:
+                        raise translated from compat_exc
+                    raise
+            translated = _translate_prefer_states_refusal(exc, args)
+            if translated is not exc:
+                raise translated from exc
             raise
 
     def _decode_claim_due_response(
@@ -430,6 +455,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -468,6 +494,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -518,6 +547,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
                 prefer_partitions=prefer_partitions,
+                prefer_states=prefer_states,
                 prefer_window_ms=prefer_window_ms,
                 include_record=False,
                 include_state=include_state,
@@ -562,6 +592,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -596,6 +627,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             prefer_partitions: Partitions to take from first, best first, up to 16. The
                 others follow when these have nothing. For example the model a GPU has
                 already loaded. Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
@@ -633,6 +667,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
                 prefer_partitions=prefer_partitions,
+                prefer_states=prefer_states,
                 prefer_window_ms=prefer_window_ms,
                 include_record=False,
                 include_state=include_state,
@@ -1466,6 +1501,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -1507,6 +1543,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
@@ -1546,6 +1585,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 reclaim_expired=reclaim_expired,
                 reclaim_ratio=reclaim_ratio,
                 prefer_partitions=prefer_partitions,
+                prefer_states=prefer_states,
                 prefer_window_ms=prefer_window_ms,
                 include_state=include_state,
                 include_attributes=include_attributes,
@@ -1574,6 +1614,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=False,
             include_state=include_state,
@@ -1582,7 +1623,14 @@ class _ClientClaimsMixin(_ClientMixinBase):
         try:
             answers = self._execute_command_batch([tuple(complete_args), tuple(claim_args)])
         except FerricStoreError as error:
+            translated = _translate_prefer_states_refusal(error, claim_args)
+            if translated is not error:
+                raise translated from error
             answers = refused_batch_results(error, 2)
+        if len(answers) == 2 and isinstance(answers[1], FerricStoreError):
+            translated = _translate_prefer_states_refusal(answers[1], claim_args)
+            if translated is not answers[1]:
+                answers = [answers[0], translated]
         return claims_after_completion(
             answers,
             len(jobs),
@@ -1635,6 +1683,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         include_state: bool = False,
         include_attributes: bool = True,
@@ -1675,6 +1724,9 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. With both
+                lists, partitions count first and their lengths multiplied may be at most 64.
+                Needs ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one.
             include_state: ``True`` fills ``run_state``, the state each Flow was claimed
                 from. ``advance`` and ``step`` need it.
@@ -1722,6 +1774,7 @@ class _ClientClaimsMixin(_ClientMixinBase):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
             include_record=False,
             include_state=include_state,
@@ -1762,7 +1815,10 @@ class _ClientClaimsMixin(_ClientMixinBase):
                 )
             except Exception as exc:
                 mapped = map_exception(exc)
-                try_set_future_exception(claim_future, mapped if mapped is not exc else exc)
+                error = mapped if mapped is not exc else exc
+                if isinstance(error, FerricStoreError):
+                    error = _translate_prefer_states_refusal(error, claim_args)
+                try_set_future_exception(claim_future, error)
             else:
                 try_set_future_result(claim_future, value)
 

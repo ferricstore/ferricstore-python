@@ -24,6 +24,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "CORRELATION_ID": "correlation_id",
     "COUNT": "count",
     "CRON": "cron",
+    "CURSOR": "cursor",
     "DELAY_MS": "delay_ms",
     "ERROR": "error",
     "ERROR_CLASS": "error_class",
@@ -43,6 +44,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "FENCING_TOKEN": "fencing_token",
     "FAILURE": "failure",
     "FAILURE_RATE_PCT": "failure_rate_pct",
+    "FROM": "from_ms",
     "FROM_EVENT": "from_event",
     "FROM_MS": "from_ms",
     "FROM_STATE": "from_state",
@@ -58,6 +60,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "GOVERNANCE_SCOPE": "governance_scope",
     "HALF_OPEN_MAX_PROBES": "half_open_max_probes",
     "HALF_OPEN_SUCCESS_THRESHOLD": "half_open_success_threshold",
+    "HISTORY": "history",
     "HISTORY_HOT_MAX_EVENTS": "history_hot_max_events",
     "HISTORY_MAX_EVENTS": "history_max_events",
     "IDEMPOTENT": "idempotent",
@@ -88,6 +91,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "MIN_CALLS": "min_calls",
     "NAME": "name",
     "NOW": "now_ms",
+    "OBJECTS": "objects",
     "OLDER_THAN": "older_than_ms",
     "ON_CHILD_FAILED": "on_child_failed",
     "ON_PARENT_CLOSED": "on_parent_closed",
@@ -135,6 +139,7 @@ FLOW_OPTION_FIELD_NAMES = {
     "SUCCESS": "success",
     "TERMINAL_ONLY": "terminal_only",
     "TERMINAL_LOCAL_ONLY": "terminal_local_only",
+    "TO": "to_ms",
     "TO_EVENT": "to_event",
     "TO_MS": "to_ms",
     "TO_STATE": "to_state",
@@ -178,6 +183,7 @@ FLOW_OPTION_TOKENS = frozenset(FLOW_OPTION_FIELD_NAMES) | frozenset(
         "OVERRIDE_VALUE",
         "PARTITIONS",
         "PREFER_PARTITIONS",
+        "PREFER_STATES",
         "RETURN",
         "VALUE",
         "VALUE_REF",
@@ -186,6 +192,7 @@ FLOW_OPTION_TOKENS = frozenset(FLOW_OPTION_FIELD_NAMES) | frozenset(
 FLOW_COUNTED_OPTIONS = {
     "PARTITIONS": "partition_keys",
     "PREFER_PARTITIONS": "prefer_partitions",
+    "PREFER_STATES": "prefer_states",
 }
 _MAX_FLOW_OPTION_TOKEN_BYTES = max(len(token) for token in FLOW_OPTION_TOKENS)
 _FLOW_OPTION_BYTES = {token.encode("ascii"): token for token in FLOW_OPTION_TOKENS}

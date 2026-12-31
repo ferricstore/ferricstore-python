@@ -9,9 +9,15 @@ import uuid
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 
 from ferricstore.claim_limits import claim_within_limit
-from ferricstore.claim_preference import ClaimPreference, PreferredPartitions, own_partition_scope
+from ferricstore.claim_preference import (
+    ClaimPreference,
+    PreferredPartitions,
+    PreferredStates,
+    own_partition_scope,
+)
 from ferricstore.config_validation import (
     validate_bool,
     validate_bounded_nonnegative_int,
@@ -51,8 +57,10 @@ from ferricstore.worker_drain import (
     release_settled_on_error,
 )
 from ferricstore.worker_execution import wait_for_worker
+from ferricstore.worker_heartbeat import WorkerPoolConfig
 from ferricstore.worker_lease import LeaseKeeper, keeps_leases
 from ferricstore.worker_login import LoginKeeper
+from ferricstore.worker_pool_runtime import SyncWorkerPoolKeeper, validate_worker_pool_option
 from ferricstore.worker_recovery import ServerPauses, Settlement, concerns_one_batch
 from ferricstore.workflow_execution import apply_taken_batch, handle_held_batch, settled_result
 from ferricstore.workflow_routing import (
@@ -104,7 +112,9 @@ class WorkflowWorker:
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: PreferredPartitions | None = None,
+        prefer_states: PreferredStates | None = None,
         prefer_window_ms: int | None = None,
+        worker_pool: WorkerPoolConfig | None = None,
         partition_key: str | bytes | None = None,
         partition_keys: Sequence[str | bytes] | None = None,
         claim_partition_batch_size: int | None = None,
@@ -134,8 +144,13 @@ class WorkflowWorker:
             reclaim_ratio: How much of a claim goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
+            worker_pool: Opt-in :class:`WorkerPoolConfig` for server-coordinated preferred
+                partition rendezvous (ADR-067). Off by default; cannot be combined with
+                ``prefer_partitions``. Needs ferricstore2 0.2.18 or newer.
             partition_key: Only this partition, or ``"ANY"`` for all of them. When left out,
                 only Flows created without a partition.
             partition_keys: Only these partitions. Give this or ``partition_key``.
@@ -223,15 +238,58 @@ class WorkflowWorker:
         self.partition_key = partition_key
         self.partition_keys = resolved_partition_keys
         self._own_partitions = own_partition_scope(self.partition_key, self.partition_keys)
-        self._claim_preference = ClaimPreference.build(prefer_partitions, prefer_window_ms)
+        resolved_worker_pool = validate_worker_pool_option(
+            worker_pool,
+            prefer_partitions=prefer_partitions,
+        )
+        base_preference = ClaimPreference.build(
+            (
+                resolved_worker_pool.partition_keys
+                if resolved_worker_pool is not None
+                else prefer_partitions
+            ),
+            prefer_window_ms,
+            prefer_states,
+            states=self.states,
+            cap_partitions=resolved_worker_pool is not None,
+        )
+        if base_preference.has_states and len(self.states) > 1:
+            first, *others = (workflow._states[name] for name in self.states)
+            if not all(claims_same(config, first) for config in others):
+                raise ValueError(
+                    "prefer_states requires all claimed workflow states to share "
+                    "compatible claim settings"
+                )
+        self._pool_keeper: SyncWorkerPoolKeeper | None = (
+            SyncWorkerPoolKeeper(
+                workflow.client,
+                resolved_worker_pool,
+                default_worker=self.worker,
+            )
+            if resolved_worker_pool is not None
+            else None
+        )
+        self._claim_preference = (
+            replace(
+                base_preference,
+                partitions=self._pool_keeper.assigned_partitions,
+                cap_partitions=True,
+            )
+            if self._pool_keeper is not None
+            else base_preference
+        )
+        self.block_ms = block_ms
         self.claim_partition_batch_size = self._claim_preference.page_size(
             claim_partition_batch_size
             if claim_partition_batch_size is not None
             else len(self.partition_keys or []) or 1,
             self.partition_keys,
-            state_count=1,
+            state_count=(
+                len(self.states)
+                if self._claim_preference.has_states and len(self.states) > 1
+                else 1
+            ),
         )
-        self.block_ms = block_ms
         self.idle_sleep_s = idle_sleep_s
         self.max_idle_sleep_s = max_idle_sleep_s
         self.apply_async_depth = apply_async_depth
@@ -435,6 +493,8 @@ class WorkflowWorker:
         if self._login_keeper is not None:
             self._login_keeper.start()
         try:
+            if self._pool_keeper is not None:
+                self._pool_keeper.start()
             while self._running and not self._stop_event.is_set():
                 try:
                     result = self.run_once()
@@ -456,6 +516,8 @@ class WorkflowWorker:
         finally:
             if self._login_keeper is not None:
                 self._login_keeper.stop()
+            if self._pool_keeper is not None:
+                self._pool_keeper.stop_and_leave()
 
             def finish_loop() -> None:
                 self._running = False
@@ -563,6 +625,8 @@ class WorkflowWorker:
             self._totals = self._merge_results(
                 self._totals, WorkflowWorkerResult(released=progress.released)
             )
+            if self._pool_keeper is not None:
+                self._pool_keeper.stop_and_leave()
         progress.raise_if_failed()
         return self._totals
 
@@ -635,6 +699,8 @@ class WorkflowWorker:
                 else max(0.0, deadline.expires_at - time.monotonic())
             )
             self._login_keeper.close(timeout=keeper_timeout)
+        if self._pool_keeper is not None:
+            self._pool_keeper.stop_and_leave()
         if self._apply_executor is not None:
             try:
                 deadline.check(timeout_message)
@@ -718,6 +784,8 @@ class WorkflowWorker:
         return True
 
     def _run_once(self) -> WorkflowWorkerResult:
+        if self._pool_keeper is not None and not self._pool_keeper.initialized:
+            self._pool_keeper.heartbeat_once()
         result = self._drain_pending_applies(block=False)
         if self._should_claim_any_state():
             return self._merge_results(result, self._run_once_any_state())
@@ -734,7 +802,10 @@ class WorkflowWorker:
                 reclaim_expired=self.reclaim_expired,
                 reclaim_ratio=self.reclaim_ratio,
                 **self._claim_preference.options_for_scope(
-                    self._own_partitions, partition_key, partition_keys
+                    self._own_partitions,
+                    partition_key,
+                    partition_keys,
+                    within_states=(state_name,),
                 ),
                 block_ms=self.block_ms,
             ),
@@ -748,27 +819,52 @@ class WorkflowWorker:
 
     def _run_once_any_state(self) -> WorkflowWorkerResult:
         partition_key, partition_keys = self._next_claim_partition()
+        first = self.workflow._states[self.states[0]]
         lease_ms = self.workflow.lease_ms(self.states[0])
-        jobs = claim_within_limit(
-            lambda limit: self.workflow.claim_client.claim_flows(
-                self.workflow.type,
-                states=list(self.states),
-                worker=self.worker,
-                partition_key=partition_key,
-                partition_keys=partition_keys,
-                lease_ms=lease_ms,
-                limit=limit,
-                priority=self.priority,
-                reclaim_expired=self.reclaim_expired,
-                reclaim_ratio=self.reclaim_ratio,
-                **self._claim_preference.options_for_scope(
-                    self._own_partitions, partition_key, partition_keys
-                ),
-                block_ms=self.block_ms,
-                include_state=True,
-            ),
-            self.batch_size,
+        preference = self._claim_preference.options_for_scope(
+            self._own_partitions, partition_key, partition_keys
         )
+
+        def claim(limit: int) -> builtins.list[FlowRecord | ClaimedFlow]:
+            if first.claim_record or first.claim_payload or first.claim_values:
+                return list(
+                    self.workflow.claim_client.claim_due(
+                        self.workflow.type,
+                        states=list(self.states),
+                        worker=self.worker,
+                        partition_key=partition_key,
+                        partition_keys=partition_keys,
+                        lease_ms=lease_ms,
+                        limit=limit,
+                        priority=self.priority,
+                        reclaim_expired=self.reclaim_expired,
+                        reclaim_ratio=self.reclaim_ratio,
+                        **preference,
+                        block_ms=self.block_ms,
+                        payload=first.claim_payload,
+                        values=first.claim_values,
+                        value_max_bytes=first.value_max_bytes,
+                    )
+                )
+            return list(
+                self.workflow.claim_client.claim_flows(
+                    self.workflow.type,
+                    states=list(self.states),
+                    worker=self.worker,
+                    partition_key=partition_key,
+                    partition_keys=partition_keys,
+                    lease_ms=lease_ms,
+                    limit=limit,
+                    priority=self.priority,
+                    reclaim_expired=self.reclaim_expired,
+                    reclaim_ratio=self.reclaim_ratio,
+                    **preference,
+                    block_ms=self.block_ms,
+                    include_state=True,
+                )
+            )
+
+        jobs = claim_within_limit(claim, self.batch_size)
         if jobs and self._login_keeper is not None:
             self._login_keeper.observe_claimed_jobs(jobs, lease_ms=lease_ms)
         stamp_jobs(jobs, self.workflow.type, None)
@@ -846,11 +942,13 @@ class WorkflowWorker:
         return settled_result(settlement, released)
 
     def _should_claim_any_state(self) -> bool:
-        if not self.block_ms or len(self.states) <= 1:
-            return False
-        if set(self.states) != set(self.workflow._states):
+        if len(self.states) <= 1:
             return False
         first, *others = (self.workflow._states[name] for name in self.states)
+        if self._claim_preference.has_states:
+            return all(claims_same(config, first) for config in others)
+        if not self.block_ms or set(self.states) != set(self.workflow._states):
+            return False
         return (
             not first.claim_record
             and not first.claim_payload

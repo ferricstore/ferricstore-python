@@ -38,6 +38,7 @@ you deploy.
 | --- | --- |
 | [Find Flows](queries.md) | What failed, what waits, how many. Queries of your own. |
 | [History](history.md) | What happened to one Flow. Go back, or try another way with copies. |
+| [Archive](archive.md) | Keep finished Flows in S3, read, list, restore and erase them. |
 | [Troubleshooting](troubleshooting.md) | By what you see, and by error message. |
 
 ## Connect and run

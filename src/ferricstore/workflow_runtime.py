@@ -19,7 +19,7 @@ from ferricstore.lifecycle_core import (
     raise_primary_with_cleanup,
 )
 from ferricstore.mutation_core import JobMutation
-from ferricstore.policy_args import merge_state_policies
+from ferricstore.policy_args import _ARCHIVE_UNSET, _ArchiveUnset, merge_state_policies
 from ferricstore.policy_types import PolicySnapshot, build_install_policy_kwargs
 from ferricstore.retry_policy import RetryPolicy
 from ferricstore.types import (
@@ -248,6 +248,7 @@ class Workflow(_WorkflowProducerMixin):
         indexed_state_meta: str | None = None,
         max_active_ms: int | float | str | None = None,
         max_releases: int | None = None,
+        archive: str | _ArchiveUnset | None = _ARCHIVE_UNSET,
         replace: bool = True,
         expected_generation: int | None = None,
     ) -> PolicySnapshot:
@@ -273,6 +274,9 @@ class Workflow(_WorkflowProducerMixin):
                 ``"infinity"`` never gives up.
             max_releases: How often in a row a Flow may be released before a release counts
                 as a failed attempt. Needs ferricstore2 0.2.11 or newer.
+            archive: Archive class name for finished Flows when retention ends, or
+                ``None`` to clear archiving. Omit to leave unchanged. Needs ferricstore2
+                0.2.18 or newer.
             expected_generation: Write only when the policy still has this ``generation``,
                 from ``policy_get``. Use it when several programs change the policy.
             replace: ``True`` (the default here) takes away settings of an earlier policy
@@ -314,6 +318,7 @@ class Workflow(_WorkflowProducerMixin):
             indexed_state_meta=indexed_state_meta,
             max_active_ms=max_active_ms,
             max_releases=max_releases,
+            archive=archive,
             replace=replace,
             expected_generation=expected_generation,
         )
@@ -423,6 +428,7 @@ class Workflow(_WorkflowProducerMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
         block_ms: int | None = None,
     ) -> builtins.list[FlowRecord | ClaimedFlow]:
@@ -446,6 +452,8 @@ class Workflow(_WorkflowProducerMixin):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
             block_ms: When nothing is due, wait up to this many milliseconds for something.
@@ -473,7 +481,7 @@ class Workflow(_WorkflowProducerMixin):
         """
         config = self._states[state_name]
         claim_client = getattr(self, "claim_client", self.client)
-        preference = given_preference(prefer_partitions, prefer_window_ms)
+        preference = given_preference(prefer_partitions, prefer_window_ms, prefer_states)
         if not config.claim_record and not config.claim_payload and not config.claim_values:
             jobs = claim_client.claim_flows(
                 self.type,
@@ -568,6 +576,7 @@ class Workflow(_WorkflowProducerMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
         """Claim Flows of one state and handle them, one after the other.
@@ -592,6 +601,8 @@ class Workflow(_WorkflowProducerMixin):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
 
@@ -623,6 +634,7 @@ class Workflow(_WorkflowProducerMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
         )
         here = self._put_back_others(jobs, state_name)
@@ -640,6 +652,7 @@ class Workflow(_WorkflowProducerMixin):
         reclaim_expired: bool | None = None,
         reclaim_ratio: int | None = None,
         prefer_partitions: Sequence[str | bytes] | None = None,
+        prefer_states: Sequence[str] | None = None,
         prefer_window_ms: int | None = None,
     ) -> builtins.list[FlowRecord | bytes]:
         """Claim Flows of one state, handle them, and store all answers together.
@@ -664,6 +677,8 @@ class Workflow(_WorkflowProducerMixin):
             reclaim_ratio: How much of ``limit`` goes to those first, in percent.
             prefer_partitions: Partitions to take from first, best first, up to 16.
                 Needs ferricstore2 0.2.12 or newer.
+            prefer_states: States to take from first, best first, up to 16. Needs
+                ferricstore2 0.2.18 or newer.
             prefer_window_ms: How long a Flow may be passed over for a preferred one, in
                 milliseconds; the server uses 60,000.
 
@@ -695,6 +710,7 @@ class Workflow(_WorkflowProducerMixin):
             reclaim_expired=reclaim_expired,
             reclaim_ratio=reclaim_ratio,
             prefer_partitions=prefer_partitions,
+            prefer_states=prefer_states,
             prefer_window_ms=prefer_window_ms,
         )
         here = self._put_back_others(jobs, state_name)

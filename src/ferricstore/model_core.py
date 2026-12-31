@@ -37,6 +37,26 @@ def _int(value: Any, default: int = 0) -> int:
     return int(value)
 
 
+def _bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="ignore").strip().lower()
+    elif isinstance(value, str):
+        text = value.strip().lower()
+    else:
+        return bool(value)
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return bool(value)
+
+
 def _optional_int(value: Any) -> int | None:
     if value is None:
         return None
@@ -130,6 +150,7 @@ class _MappingResult(Mapping[str, Any]):
 
 __all__ = [
     "_MappingResult",
+    "_bool",
     "_bytes",
     "_get",
     "_int",
