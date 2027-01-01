@@ -48,6 +48,7 @@ pytestmark = pytest.mark.skipif(
 
 URL = os.environ.get("FERRICSTORE_URL", "ferric://127.0.0.1:6388")
 PARTITIONS = ("p-0", "p-1", "p-2", "p-3")
+REFUSED_SWITCH_PARTITIONS = tuple(f"p-{i}" for i in range(24))
 
 
 def _require_native_v0218() -> str:
@@ -974,7 +975,7 @@ def test_sync_refused_pool_switch_retries_logs_once_and_switches_when_room_opens
                     partition_key="ANY",
                     worker_pool=WorkerPoolConfig(
                         pool=pool_name,
-                        partition_keys=PARTITIONS,
+                        partition_keys=REFUSED_SWITCH_PARTITIONS,
                         ttl_ms=1_000,
                     ),
                 )
@@ -1004,10 +1005,14 @@ def test_sync_refused_pool_switch_retries_logs_once_and_switches_when_room_opens
             seq_before = int(getattr(sub._adapter, "_push_subscription_seq", 0))
 
             # Join a second pool worker so our subscription's assigned partitions shrink while full.
-            peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+            peer_client.worker_heartbeat(
+                pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
+            )
             for _ in range(6):
                 time.sleep(0.3)
-                peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+                peer_client.worker_heartbeat(
+                    pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
+                )
 
             seq_after = int(getattr(sub._adapter, "_push_subscription_seq", 0))
             tries_while_refused = seq_after - seq_before
@@ -1026,7 +1031,9 @@ def test_sync_refused_pool_switch_retries_logs_once_and_switches_when_room_opens
             fillers[0].close()
             switch_deadline = time.monotonic() + 3.0
             while time.monotonic() < switch_deadline and sub.subscription_id == initial_id:
-                peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+                peer_client.worker_heartbeat(
+                    pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
+                )
                 time.sleep(0.15)
 
             assert sub.subscription_id != initial_id, (
@@ -1034,8 +1041,9 @@ def test_sync_refused_pool_switch_retries_logs_once_and_switches_when_room_opens
             )
             assert sub._pool_keeper is not None
             assert sub._claim_payload is not None
-            assert tuple(sub._claim_payload.get("prefer_partitions", ())) == (
-                sub._pool_keeper.assigned_partitions()
+            assert (
+                tuple(sub._claim_payload.get("prefer_partitions", ()))
+                == (sub._pool_keeper.assigned_partitions()[:16])
             )
             with contextlib.suppress(Exception):
                 peer_client.worker_leave(pool_name, "other-peer")
@@ -1070,7 +1078,7 @@ async def _run_async_refused_pool_switch(url: str) -> None:
                     partition_key="ANY",
                     worker_pool=WorkerPoolConfig(
                         pool=pool_name,
-                        partition_keys=PARTITIONS,
+                        partition_keys=REFUSED_SWITCH_PARTITIONS,
                         ttl_ms=1_000,
                     ),
                 )
@@ -1096,11 +1104,13 @@ async def _run_async_refused_pool_switch(url: str) -> None:
             ]
             seq_before = int(getattr(sub._adapter, "_push_subscription_seq", 0))
 
-            await peer_client.worker_heartbeat(pool_name, "other-peer", PARTITIONS, ttl_ms=1_000)
+            await peer_client.worker_heartbeat(
+                pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
+            )
             for _ in range(6):
                 await asyncio.sleep(0.3)
                 await peer_client.worker_heartbeat(
-                    pool_name, "other-peer", PARTITIONS, ttl_ms=1_000
+                    pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
                 )
 
             seq_after = int(getattr(sub._adapter, "_push_subscription_seq", 0))
@@ -1121,7 +1131,7 @@ async def _run_async_refused_pool_switch(url: str) -> None:
                 if sub.subscription_id != initial_id:
                     break
                 await peer_client.worker_heartbeat(
-                    pool_name, "other-peer", PARTITIONS, ttl_ms=1_000
+                    pool_name, "other-peer", REFUSED_SWITCH_PARTITIONS, ttl_ms=1_000
                 )
                 await asyncio.sleep(0.15)
 
@@ -1130,8 +1140,9 @@ async def _run_async_refused_pool_switch(url: str) -> None:
             )
             assert sub._pool_keeper is not None
             assert sub._claim_payload is not None
-            assert tuple(sub._claim_payload.get("prefer_partitions", ())) == (
-                sub._pool_keeper.assigned_partitions()
+            assert (
+                tuple(sub._claim_payload.get("prefer_partitions", ()))
+                == (sub._pool_keeper.assigned_partitions()[:16])
             )
             with contextlib.suppress(Exception):
                 await peer_client.worker_leave(pool_name, "other-peer")
