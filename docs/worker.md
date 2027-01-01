@@ -383,6 +383,14 @@ Needs `ferricstore2` 0.2.18 or newer.
   server's answer. On clean stop/drain, held Flows finish or are released first, then the
   heartbeat loop stops and `FLOW.WORKER_LEAVE` is sent with a short timeout.
 
+- **Direct pool membership commands**: for custom worker loops or operator tooling, `FlowClient`
+  and `AsyncFlowClient` expose `worker_heartbeat(pool, worker, partition_keys, ttl_ms=...)`,
+  `worker_leave(pool, worker)`, and `list_workers(pool, limit=...)`.
+- **Push subscriptions**: `open_push_subscription` also accepts `prefer_states`,
+  `prefer_window_ms`, and `worker_pool=WorkerPoolConfig(...)`. See
+  [Push](push.md#what-to-know) for how draining old subscriptions preserves leased Flows while
+  switching preferences.
+
 <!-- not run: illustrates multi-worker pool coordination -->
 ```python
 from ferricstore import FlowClient, QueueFlowWorker, WorkerPoolConfig

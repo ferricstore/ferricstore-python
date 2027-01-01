@@ -6,24 +6,53 @@ The project is currently public alpha. APIs may change before `1.0`.
 
 ## Unreleased
 
-- Added **Preferred States** (`ferricstore2` `0.2.18`+, ADR-066): `prefer_states` on sync and
-  async `claim_due`, `claim_flows`, `complete_flows_and_claim_flows`, `open_push_subscription`,
-  queue workers, and workflow workers (automatically enabling multi-state workflow claiming),
-  compact binary claim/push encoding (`PREFERS_STATES` bit `0x40`), combined preference
-  footprint validation (`<= 64`), and fail-fast capability gating on `claim_state_preference`.
-- Added **Worker Heartbeat & Pool Rendezvous** (`ferricstore2` `0.2.18`+, ADR-067): typed sync
-  and async client methods `worker_heartbeat`, `worker_leave`, and `list_workers` with models
-  `WorkerHeartbeatResult`, `WorkerPoolList`, `PoolWorkerInfo`, and `WorkerPoolConfig`; leader
-  routing and `worker_heartbeat` capability gating; opt-in `worker_pool` support across queue
-  workers, workflow workers, and push subscriptions (with subscribe-new-before-unsubscribe-old
-  resubscription and finish/release-before-leave shutdown).
-- Added **S3 Flow Archive** (`ferricstore2` `0.2.18`+, ADR-068): type-level `archive` policy
-  support (preserving existing settings when omitted, `archive=None` to clear, and
-  `PolicySnapshot.archive`), typed sync and async methods `archive_status`, `archive_get`,
-  `archive_list`, `iter_archive_list` / `aiter_archive_list`, `archive_restore`, and
-  `archive_erase` (default 60s timeout, non-retryable), typed archive models, and `flow_archive`
-  capability gating. See [Archive](docs/archive.md).
-- Updated `scripts/ensure_ferricstore2.sh` to pin `ferricstore2` `0.2.18`.
+## 0.24.0 - 2027-01-01
+
+- Added **Preferred States** (`ferricstore2` `0.2.18`+, ADR-066):
+  - Added `prefer_states` (and shared `prefer_window_ms`) on sync and async `claim_due`,
+    `claim_flows`, `complete_flows_and_claim_flows` (plus sync `*_future` and `submit_*`
+    variants), `open_push_subscription`, queue workers (`QueueFlowWorker`, `AsyncQueueFlow`,
+    `AsyncQueueFlowWorker`), and workflow workers (`WorkflowWorker`, `AsyncWorkflow`,
+    automatically enabling multi-state claiming so preferences apply across states).
+  - Added compact binary claim/push encoding (`PREFERS_STATES` bit `0x40`), validation for
+    up to 16 unique non-empty states (refusing `"running"` and `"any"`) and combined
+    preference footprint (`max(1, len(prefer_partitions)) * max(1, len(prefer_states)) <= 64`),
+    handshake `claim_state_preference` capability gating, and older-server refusal
+    translation (`requires ferricstore2 0.2.18 or newer`).
+- Added **Worker Heartbeat & Opt-in Worker Pool Rendezvous** (`ferricstore2` `0.2.18`+, ADR-067):
+  - Added typed sync and async client methods `worker_heartbeat`, `worker_leave`, and
+    `list_workers` (`FLOW.WORKER_HEARTBEAT`, `FLOW.WORKER_LEAVE`, `FLOW.WORKERS`) with models
+    `WorkerHeartbeatResult`, `WorkerPoolList`, `PoolWorkerInfo`, and `WorkerPoolConfig`,
+    leader routing, and `worker_heartbeat` handshake capability gating (`requires ferricstore2
+    0.2.18 or newer`).
+  - Added opt-in `worker_pool=WorkerPoolConfig(...)` across sync and async queue workers,
+    workflow workers, and push subscriptions: sends zero heartbeat commands when omitted;
+    generates a unique pool member name per worker instance when `WorkerPoolConfig(worker=...)`
+    is not set explicitly so multiple workers sharing a deployment label do not overwrite each
+    other; keeps previously held non-empty partitions while `settling=True` (adopting an
+    assignment when currently empty, and always adopting once `settling=False`); and finishes
+    or releases held Flows before stopping heartbeats and sending `FLOW.WORKER_LEAVE`.
+  - Hardened sync and async push preference switches and subscribe lifecycles: zero-leak
+    per-subscription-ID draining switches (opening the replacement subscription with `0`
+    initial credits, routing subsequent `grant_credits(...)` to the new subscription, and
+    unsubscribing the previous subscription only after its remaining credits drain to `0` or
+    close); per-heartbeat retry with deduplicated warnings when a pool push switch is refused
+    or draining slots are temporarily full; and best-effort `UNSUBSCRIBE` cleanup (never
+    reusing ambiguous subscription IDs) when an initial or replacement `SUBSCRIBE` times out,
+    is cancelled, or fails with an unknown outcome. See
+    [Queue Workers](docs/worker.md#preferred-states-and-worker-pool-rendezvous) and
+    [Push](docs/push.md#what-to-know).
+- Added **Finished Flow S3 Archive** (`ferricstore2` `0.2.18`+, ADR-068):
+  - Added type-level `archive` policy support on `install_policy` (preserving existing settings
+    when omitted, `archive=None` to clear, and `PolicySnapshot.archive`).
+  - Added typed sync and async client methods `archive_status`, `archive_get`, `archive_list`,
+    deduplicating iterators `iter_archive_list` / `aiter_archive_list`, `archive_restore`, and
+    `archive_erase` (60s default timeout, never retried automatically), typed archive models
+    (`ArchiveStatus`, `ArchiveClassStatus`, `ArchivedFlow`, `ArchiveLocation`,
+    `ArchivedFlowSummary`, `ArchiveListPage`, `ArchiveEraseResult`, `ArchiveEraseNodeState`,
+    `UnreadablePack`), leader/shard routing, and `flow_archive` handshake capability gating
+    (`requires ferricstore2 0.2.18 or newer`). See [Archive](docs/archive.md).
+- Updated `scripts/ensure_ferricstore2.sh` and documentation to target `ferricstore2` `v0.2.18`.
 
 ## 0.23.0 - 2026-12-31
 

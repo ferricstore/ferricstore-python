@@ -285,7 +285,8 @@ worker = orders.worker(states=["charge", "ship"], batch_size=20, block_ms=5_000)
 | `batch_size` | 10 | How many Flows to take at once. They are handled one after the other. |
 | `block_ms` | off | With nothing to do, let the server answer the moment there is work. `0` waits without a server-side timeout (`BLOCK 0`), so `run_once()` waits until work arrives instead of returning on an idle queue. |
 | `partition_key` | none | One partition, or `"ANY"` for all. Without it the worker sees only Flows made without a partition. |
-| `prefer_states` | none | States to take Flows from first (up to 16; needs `ferricstore2` 0.2.18+). Automatically uses multi-state claiming so preferences apply across states. |
+| `prefer_states` | none | States to take Flows from first (up to 16; needs `ferricstore2` 0.2.18+). Shares `prefer_window_ms` with `prefer_partitions` and automatically uses multi-state claiming so preferences apply across states. |
+| `prefer_window_ms` | 60,000 | How long a Flow may be passed over for a preferred partition or state, in milliseconds. |
 | `worker_pool` | none | Opt-in `WorkerPoolConfig` for server-coordinated preferred partition rendezvous (`ferricstore2` 0.2.18+). Cannot be combined with `prefer_partitions`. |
 | `priority` | all, highest first | Only this priority. |
 | `apply_async_depth` | 0 | Handle this many batches at the same time as the next is claimed. |

@@ -145,11 +145,13 @@ when the id is all you need. `claim_due` returns whole records with the payload.
 | Limits | `limit_lease`, `limit_spend`, `limit_release`, `limit_get`, `limit_list` |
 | Circuits | `circuit_open`, `circuit_close`, `circuit_get` |
 | Governance as a whole | `governance_ledger`, `governance_overview` |
+| Worker pools | `worker_heartbeat`, `worker_leave`, `list_workers` |
+| Archive | `archive_status`, `archive_get`, `archive_list`, `iter_archive_list` (`aiter_archive_list` on `AsyncFlowClient`), `archive_restore`, `archive_erase` |
 | Policies and cleaning up | `install_policy`, `policy_get`, `retention_cleanup` |
 | Connection | `from_url`, `from_urls`, `close`, `capabilities`, `route`, `refresh_topology`, `command`, `pipeline`, `autobatch` |
 | Send now, wait later | `submit_create_many`, `claim_due_future`, `claim_flows_future`, `submit_complete_flows_and_claim_flows` |
 | Older names | `claim_jobs`, `claim_jobs_future`, `complete_jobs_and_claim_jobs`, `submit_complete_jobs_and_claim_jobs` |
-| Users | `acl_set_user`, `acl_get_user`, `acl_list_users`, `acl_del_user`, `acl_save` |
+| Users | `acl_set_user`, `acl_get_user`, `acl_list_users`, `acl_del_user`, `acl_save`, `issue_temporary_login`, `renew_temporary_login`, `list_temporary_logins`, `revoke_temporary_logins` |
 | Roles in a cluster | `cluster_role`, `cluster_promote`, `cluster_demote` |
 
 The guides show most of these at work: [workflows](workflow.md), [data](data.md),
