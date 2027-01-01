@@ -93,9 +93,10 @@ out is given to somebody else, and your `complete` is then refused with `StaleLe
   another worker of the type claim them.
 - **Partitions:** without `partition_key` you get the Flows that were created without a
   partition. `"ANY"` gives you all.
-- **Preferred states and worker pools (`ferricstore2` 0.2.18+):** pass `prefer_states` to prefer
-  specific states on multi-state push subscriptions, or pass `worker_pool=WorkerPoolConfig(...)`
-  to coordinate preferred partitions automatically via `FLOW.WORKER_HEARTBEAT`. When the
+- **Preferred states and worker pools (`ferricstore2` 0.2.18+):** pass `prefer_states` (and
+  optionally `prefer_window_ms`) to prefer specific states on multi-state push subscriptions,
+  or pass `worker_pool=WorkerPoolConfig(...)` to coordinate preferred partitions automatically
+  via `FLOW.WORKER_HEARTBEAT`. When the
   effective preferences change (or when you call `resubscribe(...)`), the SDK opens the new
   push subscription with `0` initial credits, routes all subsequent `grant_credits(...)` calls
   to the new subscription, and keeps the previous subscription open until its remaining credits

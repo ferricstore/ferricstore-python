@@ -6,16 +6,16 @@ servers it was tested with. The FerricStore Python SDK is public alpha.
 Current version:
 
 ```text
-0.23.0
+0.24.0
 ```
 
-Python SDK `0.23.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
-(`v0.2.17`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
-HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.17`. Native
+Python SDK `0.24.0` targets Rust [`ferricstore2`](https://github.com/ferricstore/ferricstore2)
+(`v0.2.18`) and validates the native TCP (`ferric://`, `ferrics://`) and authenticated TLS
+HTTP/1.1 (JSON and MessagePack) transports directly against `ferricstore2 v0.2.18`. Native
 wire protocol v1 is unchanged.
 
 Rust `ferricstore2` is workflow-only and serves Flows, schedules, governance, queries, ACLs,
-and push delivery. Deprecated legacy key-value/data-structure helper modules remain in the
+push delivery, worker pools, and S3 archive. Deprecated legacy key-value/data-structure helper modules remain in the
 Python package for backwards compatibility but are not served by `ferricstore2`.
 
 ## What alpha means
@@ -39,7 +39,8 @@ The SDK includes:
 - Worker runtimes.
 - Retry/backoff policy helpers.
 - Named values and value refs.
-- Query/history helpers.
+- Query/history helpers and S3 archive operations.
+- Preferred states and opt-in worker pool rendezvous.
 - LangGraph checkpoint persistence and cross-thread memory stores.
 - LangChain agent memory and FerricFlow-to-LangGraph execution bridges.
 - Tests for command construction and SDK runtime behavior.
